@@ -150,6 +150,7 @@ class ParsedAssertionMetadata:
     temporal_scope: ParsedTemporalScope
     domain_metadata: tuple[ParsedDomainMetadataEntry, ...]
     lifecycle: Literal["active", "retracted"] | None = None
+    explicit_release_allowed: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

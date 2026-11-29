@@ -592,6 +592,9 @@ def _parse_assertion_metadata(
         claim_mode=str(meta.claim_mode),
         standing=meta.standing if isinstance(meta, AssertionMetadata) else None,
         lifecycle=meta.lifecycle if isinstance(meta, AssertionMetadataV2) else None,
+        explicit_release_allowed=(
+            meta.explicit_release_allowed if isinstance(meta, AssertionMetadataV2) else None
+        ),
         evidence_ref_ids=tuple(sorted(str(eid) for eid in meta.evidence_ref_ids)),
         temporal_scope=parsed_temporal,
         domain_metadata=dm_entries,

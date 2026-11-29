@@ -844,7 +844,11 @@ def _assertion_from_parsed(assertion: ParsedAssertion) -> Assertion | AssertionV
             subject_entity_id=assertion.subject_entity_id,
             predicate=assertion.predicate,
             value=value,
-            metadata=AssertionMetadataV2(**metadata_fields, lifecycle=lifecycle),
+            metadata=AssertionMetadataV2(
+                **metadata_fields,
+                lifecycle=lifecycle,
+                explicit_release_allowed=assertion.metadata.explicit_release_allowed is True,
+            ),
         )
     standing = KnowledgeStanding(str(assertion.metadata.standing))
     metadata = AssertionMetadata(**metadata_fields, standing=standing)

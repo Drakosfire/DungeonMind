@@ -343,7 +343,7 @@ def _normalized_assertion_metadata(m: ParsedAssertionMetadata) -> dict[str, obje
         **(
             {"standing": str(m.standing)}
             if m.lifecycle is None
-            else {"lifecycle": m.lifecycle}
+            else {"lifecycle": m.lifecycle, "explicit_release_allowed": m.explicit_release_allowed}
         ),
         "evidence_ref_ids": list(m.evidence_ref_ids),
         "temporal_scope": temporal,
