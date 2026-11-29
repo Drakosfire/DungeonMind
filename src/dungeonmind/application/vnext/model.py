@@ -32,6 +32,7 @@ from .records import (
     ParsedPublicVisibility,
     ParsedSemanticProfileRef,
     ParsedUtcIntervalTemporalScope,
+    ParsedVisibility,
 )
 
 PARSED_REVISION_FORMAT_VERSION = "vnext_parsed_revision_v1"
@@ -222,8 +223,13 @@ def _semantic_payload(
                 "entity_id": al.entity_id,
                 "alias_text": al.alias_text,
                 "evidence_ref_ids": list(al.evidence_ref_ids),
-                "standing": str(
-                    al.standing.value if hasattr(al.standing, "value") else al.standing
+                **(
+                    {"standing": str(al.standing)}
+                    if al.lifecycle is None
+                    else {
+                        "lifecycle": al.lifecycle,
+                        "visibility": _normalized_visibility(al.visibility),
+                    }
                 ),
             }
         )
@@ -290,17 +296,21 @@ def compute_compatibility_key(identity: ParsedKnowledgeRevisionIdentity) -> str:
     return _sha256(canonical_json_bytes(payload))
 
 
-def _normalized_assertion_metadata(m: ParsedAssertionMetadata) -> dict[str, object]:
+def _normalized_visibility(visibility: ParsedVisibility | None) -> dict[str, object]:
     vis: dict[str, object]
-    if isinstance(m.visibility, ParsedPublicVisibility):
+    if isinstance(visibility, ParsedPublicVisibility):
         vis = {"kind": "public"}
-    elif isinstance(m.visibility, ParsedLabelsAnyVisibility):
-        vis = {"kind": "labels_any", "labels": list(m.visibility.labels)}
-    elif isinstance(m.visibility, ParsedLabelsAllVisibility):
-        vis = {"kind": "labels_all", "labels": list(m.visibility.labels)}
+    elif isinstance(visibility, ParsedLabelsAnyVisibility):
+        vis = {"kind": "labels_any", "labels": list(visibility.labels)}
+    elif isinstance(visibility, ParsedLabelsAllVisibility):
+        vis = {"kind": "labels_all", "labels": list(visibility.labels)}
     else:
         vis = {"kind": "unknown"}
 
+    return vis
+
+
+def _normalized_assertion_metadata(m: ParsedAssertionMetadata) -> dict[str, object]:
     temporal: dict[str, object]
     if isinstance(m.temporal_scope, ParsedUtcIntervalTemporalScope):
         valid_from_iso = (
@@ -325,10 +335,14 @@ def _normalized_assertion_metadata(m: ParsedAssertionMetadata) -> dict[str, obje
 
     return {
         "scope": [{"axis": b.axis, "value": b.value} for b in m.scope],
-        "visibility": vis,
+        "visibility": _normalized_visibility(m.visibility),
         "epistemic_basis": m.epistemic_basis,
         "claim_mode": m.claim_mode,
-        "standing": str(m.standing.value if hasattr(m.standing, "value") else m.standing),
+        **(
+            {"standing": str(m.standing)}
+            if m.lifecycle is None
+            else {"lifecycle": m.lifecycle}
+        ),
         "evidence_ref_ids": list(m.evidence_ref_ids),
         "temporal_scope": temporal,
         "domain_metadata": [

@@ -145,10 +145,11 @@ class ParsedAssertionMetadata:
     visibility: ParsedVisibility
     epistemic_basis: str
     claim_mode: str
-    standing: KnowledgeStanding
+    standing: KnowledgeStanding | None
     evidence_ref_ids: tuple[str, ...]
     temporal_scope: ParsedTemporalScope
     domain_metadata: tuple[ParsedDomainMetadataEntry, ...]
+    lifecycle: Literal["active", "retracted"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +171,9 @@ class ParsedIdentityAlias:
     entity_id: str
     alias_text: str
     evidence_ref_ids: tuple[str, ...]
-    standing: KnowledgeStanding
+    standing: KnowledgeStanding | None
+    visibility: ParsedVisibility | None = None
+    lifecycle: Literal["active", "retracted"] | None = None
 
 
 @dataclass(frozen=True, slots=True)

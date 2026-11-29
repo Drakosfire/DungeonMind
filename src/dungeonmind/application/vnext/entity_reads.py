@@ -252,7 +252,7 @@ def _compute_result_digest(
                 "alias_id": item.alias_id,
                 "entity_id": item.entity_id,
                 "alias_text": item.alias_text,
-                "standing": item.standing.value,
+                "standing": str(item.standing),
                 "evidence_ref_ids": list(item.evidence_ref_ids),
             }
             for item in aliases
