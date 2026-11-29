@@ -112,7 +112,12 @@ from .prospective import (
     ProspectiveKnowledgeContributionV2,
     ProspectiveResultBinding,
 )
-from .prospective_aliases import ProspectiveAliasContributionV1, ProspectiveCreateAliasV1
+from .prospective_aliases import (
+    ProspectiveAliasContributionV1,
+    ProspectiveAliasContributionV2,
+    ProspectiveCreateAliasV1,
+    ProspectiveCreateAliasV2,
+)
 from .publication import KnowledgePublicationReceipt
 from .source import EvidenceRefV3, SourceArtifactV3, SourceRevisionV2
 from .space_provisioning import KnowledgeSpaceProvisioningReceipt
@@ -202,9 +207,11 @@ __all__ = [
     "ProposeIdentityDecision",
     "ProposeIdentityDecisionV2",
     "ProspectiveAliasContributionV1",
+    "ProspectiveAliasContributionV2",
     "ProspectiveAssertionValue",
     "ProspectiveContributionItem",
     "ProspectiveCreateAliasV1",
+    "ProspectiveCreateAliasV2",
     "ProspectiveCreateAssertion",
     "ProspectiveCreateAssertionV2",
     "ProspectiveCreateEntity",

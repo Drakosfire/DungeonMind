@@ -6,11 +6,20 @@ import time
 from collections.abc import Sequence
 from dataclasses import replace
 
+from dungeonmind.contracts.vnext.common import PublicVisibility
 from dungeonmind.contracts.vnext.contribution import ContributionDisposition
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor, SemanticProfileDescriptorV2
-from dungeonmind.contracts.vnext.knowledge import IdentityAlias, PublishKnowledgeRevisionCommand
+from dungeonmind.contracts.vnext.knowledge import (
+    IdentityAlias,
+    IdentityAliasV2,
+    PublishKnowledgeRevisionCommand,
+)
 from dungeonmind.contracts.vnext.prospective import KnowledgeProspectivePublication
-from dungeonmind.contracts.vnext.prospective_aliases import ProspectiveAliasContributionV1
+from dungeonmind.contracts.vnext.prospective_aliases import (
+    ProspectiveAliasContributionV1,
+    ProspectiveAliasContributionV2,
+    ProspectiveCreateAliasV2,
+)
 from dungeonmind.contracts.vnext.source import EvidenceRefV3
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 
@@ -35,7 +44,7 @@ from .prospective import (
 def _plan_prospective_alias_contribution(
     *,
     parent: ParsedKnowledgeRevision,
-    request: ProspectiveAliasContributionV1,
+    request: ProspectiveAliasContributionV1 | ProspectiveAliasContributionV2,
     dispositions: Sequence[ContributionDisposition],
     publication: GovernedPublicationIdentity,
     publication_id: str,
@@ -46,7 +55,7 @@ def _plan_prospective_alias_contribution(
     GovernedMaterializationResult, ResolvedProspectiveContribution, PublishKnowledgeRevisionCommand
 ]:
     # Snapshot and revalidate nested mutable wire models before doing any work.
-    request = ProspectiveAliasContributionV1.model_validate(request.model_dump(mode="json"))
+    request = type(request).model_validate(request.model_dump(mode="json"))
     decisions = [
         ContributionDisposition.model_validate(d.model_dump(mode="json")) for d in dispositions
     ]
@@ -87,18 +96,33 @@ def _plan_prospective_alias_contribution(
         if item.alias_id in aliases or item.alias_id in parent.aliases_by_id:
             _fail("alias_create_identity_collision", alias_id=item.alias_id)
         if any(
-            identifier not in parent.evidence_by_id
-            and identifier not in admitted_evidence_ids
+            identifier not in parent.evidence_by_id and identifier not in admitted_evidence_ids
             for identifier in item.evidence_ref_ids
         ):
             _fail("alias_evidence_not_in_parent", item_id=item.item_id)
-        aliases[item.alias_id] = IdentityAlias(
-            alias_id=item.alias_id,
-            entity_id=target.durable_id,
-            alias_text=item.alias_text,
-            evidence_ref_ids=list(item.evidence_ref_ids),
-            standing=item.standing,
-        ).model_dump(mode="json")
+        if isinstance(item, ProspectiveCreateAliasV2):
+            visibility = item.visibility
+            if not isinstance(visibility, PublicVisibility) and not set(visibility.labels).issubset(
+                domain_contract.visibility_labels
+            ):
+                _fail("alias_visibility_undeclared", item_id=item.item_id)
+            alias = IdentityAliasV2(
+                alias_id=item.alias_id,
+                entity_id=target.durable_id,
+                alias_text=item.alias_text,
+                evidence_ref_ids=list(item.evidence_ref_ids),
+                visibility=visibility,
+                lifecycle="active",
+            )
+        else:
+            alias = IdentityAlias(
+                alias_id=item.alias_id,
+                entity_id=target.durable_id,
+                alias_text=item.alias_text,
+                evidence_ref_ids=list(item.evidence_ref_ids),
+                standing=item.standing,
+            )
+        aliases[item.alias_id] = alias.model_dump(mode="json")
         accepted.append(item.item_id)
     payload["aliases"] = [aliases[key] for key in sorted(aliases)]
     payload_sha = canonical_sha256(payload)
@@ -143,7 +167,7 @@ def _plan_prospective_alias_contribution(
 def publish_prospective_alias_contribution(
     *,
     parent: ParsedKnowledgeRevision,
-    request: ProspectiveAliasContributionV1,
+    request: ProspectiveAliasContributionV1 | ProspectiveAliasContributionV2,
     dispositions: Sequence[ContributionDisposition],
     publication: GovernedPublicationIdentity,
     publication_id: str,
