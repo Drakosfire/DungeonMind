@@ -96,6 +96,7 @@ def commit_expected_parent(
     read_revision: Callable[[str], StoredKnowledgeRevision | None],
     insert_revision: Callable[[StoredKnowledgeRevision], None],
     advance_head: Callable[[KnowledgeHead, KnowledgeHeadEvent], None],
+    read_parent_schema: Callable[[str], str | None] | None = None,
 ) -> StoredKnowledgeRevision:
     """Compare expected parent to the locked head, then insert and advance."""
     if command.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}:
@@ -119,6 +120,26 @@ def commit_expected_parent(
                 command.graph_payload, graph_schema=command.graph_schema
             ),
         )
+    if actual_head_id is not None:
+        if read_parent_schema is not None:
+            old_schema = read_parent_schema(actual_head_id)
+        else:
+            parent = read_revision(actual_head_id)
+            old_schema = None if parent is None else parent.revision.graph_schema
+        if old_schema is None:
+            raise PersistenceIntegrityError("publication parent revision is missing")
+        new_schema = command.graph_schema
+        if old_schema != new_schema:
+            prefix = {
+                (NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA): "audience-migration:",
+                (NATIVE_AUDIENCE_GRAPH_SCHEMA, NATIVE_VNEXT_GRAPH_SCHEMA): "audience-rollback:",
+            }.get((old_schema, new_schema))
+            if (
+                prefix is None
+                or len(command.operation_ids) != 1
+                or not command.operation_ids[0].startswith(prefix)
+            ):
+                raise PersistenceIntegrityError("Graph schema differs from pinned parent")
     existing = read_revision(expected.revision_id)
     if existing is not None:
         verify_stored_revision(

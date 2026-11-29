@@ -8,7 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from dungeonmind.application.vnext.builder import build_parsed_knowledge_revision
+from dungeonmind.application.vnext.builder import (
+    NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    build_parsed_knowledge_revision,
+)
 from dungeonmind.application.vnext.errors import GovernedMaterializationIntegrityError
 from dungeonmind.application.vnext.materialization import (
     NATIVE_VNEXT_GRAPH_SCHEMA,
@@ -31,15 +34,19 @@ from dungeonmind.contracts.vnext.common import (
 from dungeonmind.contracts.vnext.contribution import (
     ContributionDisposition,
     KnowledgeContribution,
+    KnowledgeContributionV2,
     ProposeAssertion,
+    ProposeAssertionV2,
     ProposeEntity,
     ProposeIdentityDecision,
+    ProposeIdentityDecisionV2,
     RetractAssertion,
     SupersedeAssertion,
 )
 from dungeonmind.contracts.vnext.domain import (
     Assertion,
     AssertionMetadata,
+    AssertionV2,
     DomainContractDescriptor,
     DomainContractRef,
     Entity,
@@ -164,7 +171,7 @@ def _call(**kwargs):
 def _parent(
     *,
     entities: list[Entity] | None = None,
-    assertions: list[Assertion] | None = None,
+    assertions: list[Assertion | AssertionV2] | None = None,
     aliases: list[IdentityAlias] | None = None,
     evidence: list[EvidenceRefV3] | None = None,
     space_id: str = "space:lab",
@@ -1375,3 +1382,66 @@ def test_v3_authored_predicate_namespace_publishes_without_opening_other_terms()
         with pytest.raises(GovernedMaterializationIntegrityError) as exc:
             publish(rejected)
         assert _reason(exc.value) == "undeclared_semantic_profile"
+
+
+def test_materialize_v2_writes_and_retraction_use_explicit_policy():
+    def assertion(assertion_id, value):
+        payload = _literal(assertion_id, "ent:alice", value).model_dump(mode="json")
+        payload["schema_version"] = "dm_assertion_v2"
+        payload["metadata"].pop("standing")
+        payload["metadata"]["lifecycle"] = "active"
+        return AssertionV2.model_validate(payload)
+
+    parent = _parent(
+        assertions=[assertion("asrt:previous", "Former title")],
+        graph_schema=NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    )
+    alias = ProposeIdentityDecisionV2.model_validate({
+        "item_id": "item:alias",
+        "decision": {
+            "decision_id": "alias:one",
+            "space_id": parent.space_id,
+            "decision_kind": "alias_add",
+            "subject_entity_ids": ["ent:alice"],
+            "alias": "The Architect",
+            "status": "active",
+            "created_at": NOW,
+        },
+        "alias_visibility": {"kind": "labels_all", "labels": ["lab:hidden"]},
+    })
+    contribution = KnowledgeContributionV2(
+        contribution_id="contrib:audience",
+        space_id=parent.space_id,
+        producer="producer:lab",
+        produced_at=NOW,
+        status="finalized",
+        items=[
+            RetractAssertion(item_id="item:retract", target_assertion_id="asrt:previous"),
+            ProposeAssertionV2(
+                item_id="item:add",
+                assertion=assertion("asrt:current", "Current title"),
+            ),
+            alias,
+        ],
+    )
+    result = _call(
+        parent=parent,
+        contribution=contribution,
+        dispositions=_accepted("item:retract", "item:add", "item:alias"),
+    )
+    assert result.command.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA
+    assertions = {item["assertion_id"]: item for item in result.graph_payload["assertions"]}
+    assert assertions["asrt:previous"]["metadata"]["lifecycle"] == "retracted"
+    assert assertions["asrt:previous"]["metadata"]["evidence_ref_ids"] == ["ev:lab"]
+    assert assertions["asrt:current"]["metadata"]["lifecycle"] == "active"
+    assert all("standing" not in item["metadata"] for item in assertions.values())
+    assert result.graph_payload["aliases"][0]["visibility"] == {
+        "kind": "labels_all", "labels": ["lab:hidden"],
+    }
+    with pytest.raises(GovernedMaterializationIntegrityError) as exc:
+        _call(
+            parent=parent,
+            contribution=_contribution(parent, [_bob_item()]),
+            dispositions=_accepted(_bob_item().item_id),
+        )
+    assert _reason(exc.value) == "contribution_graph_schema_mismatch"

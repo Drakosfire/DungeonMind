@@ -18,7 +18,7 @@ from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import ImmutableRevisionConflictError, PersistenceIntegrityError
 
 from .authority import revision_from_command
-from .builder import build_parsed_knowledge_revision
+from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
 from .errors import (
     KnowledgePublicationIdempotencyConflictError,
     KnowledgePublicationIntegrityError,
@@ -42,7 +42,7 @@ def publish_governed_materialization(
 ) -> KnowledgePublicationReceipt:
     """Publish one sealed V5.1 command under repository CAS."""
     command = materialization.command
-    if command.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA:
+    if command.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}:
         raise KnowledgePublicationIntegrityError(
             "graph_schema_not_native",
             details={"graph_schema": command.graph_schema},
@@ -52,7 +52,15 @@ def publish_governed_materialization(
         raise KnowledgePublicationIntegrityError("payload_digest_mismatch")
     if command.parent_revision_id != command.expected_parent_revision_id:
         raise KnowledgePublicationIntegrityError("parent_binding_mismatch")
-    decoded = decode_native_graph_payload(command.graph_payload)
+    if any(
+        operation.startswith(("audience-migration:", "audience-rollback:"))
+        for operation in command.operation_ids
+    ):
+        raise KnowledgePublicationIntegrityError("reserved_schema_transition_operation")
+    decoded = decode_native_graph_payload(
+        command.graph_payload,
+        graph_schema=command.graph_schema,
+    )
     expected: KnowledgeRevision = revision_from_command(command)
     build_parsed_knowledge_revision(revision=expected, decoded_content=decoded)
     if not publication_id.strip():
@@ -105,9 +113,7 @@ def _publish_validated_command(
             expected_published_revision_id=expected.revision_id,
             reason=f"publish={type(exc).__name__}; receipt=missing",
         ) from exc
-    return _verify_receipt(
-        receipt, command, publication_id=publication_id, repository=repository
-    )
+    return _verify_receipt(receipt, command, publication_id=publication_id, repository=repository)
 
 
 def _command_from_stored(stored: StoredKnowledgeRevision) -> PublishKnowledgeRevisionCommand:

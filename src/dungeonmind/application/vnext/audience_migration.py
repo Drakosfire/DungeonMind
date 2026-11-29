@@ -171,7 +171,7 @@ def rollback_audience_graph_migration(
         space_id=space_id,
         parent_revision_id=migrated.revision.revision_id,
         expected_parent_revision_id=migrated.revision.revision_id,
-        operation_ids=[publication_id],
+        operation_ids=[f"audience-rollback:{publication_id}"],
         graph_schema=parent.revision.graph_schema,
         graph_payload=parent.graph_payload,
         domain_contract_ref=parent.revision.domain_contract_ref,
