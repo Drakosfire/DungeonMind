@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import NoReturn
 
 from dungeonmind.contracts.evidence import SourceArtifactRecord, SourceRevision, SourceStatus
-from dungeonmind.contracts.vnext.common import LabelsAllVisibility
+from dungeonmind.contracts.vnext.common import KnowledgeStanding, LabelsAllVisibility
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor
 from dungeonmind.contracts.vnext.operator_source import (
     OperatorSourceCommandV1,
@@ -17,7 +17,7 @@ from dungeonmind.contracts.vnext.operator_source import (
 from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
-from .builder import build_parsed_knowledge_revision
+from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
 from .operator_approval import OperatorApprovalVerifier
 from .records import StoredKnowledgeRevision
@@ -66,10 +66,11 @@ def validate_operator_source_selection(
     prepared_at: datetime | None = None,
 ) -> PreparedOperatorSourceV1:
     """Reject every unknown policy, stale identity and ambiguous passage before prepare."""
+    graph_schema = head_revision.revision.graph_schema
     if (
         head_revision.revision.space_id != selection.space_id
         or head_revision.revision.revision_id != selection.expected_head_revision_id
-        or head_revision.revision.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA
+        or graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}
     ):
         _reject("expected native head mismatch")
     descriptor_sha = canonical_sha256(domain_contract.model_dump(mode="json"))
@@ -99,20 +100,22 @@ def validate_operator_source_selection(
         _reject("body SHA differs from legacy revision")
     parsed = build_parsed_knowledge_revision(
         revision=head_revision.revision,
-        decoded_content=decode_native_graph_payload(head_revision.graph_payload),
+        decoded_content=decode_native_graph_payload(
+            head_revision.graph_payload, graph_schema=graph_schema
+        ),
     )
     if selection.claim_kind == "assertion":
         claim = parsed.get_assertion(selection.claim_id)
-        memberships = () if claim is None else claim.metadata.evidence_ref_ids
-        standing = None if claim is None else claim.metadata.standing
+        claim_policy = None if claim is None else claim.metadata
     else:
         claim = parsed.get_alias(selection.claim_id)
-        memberships = () if claim is None else claim.evidence_ref_ids
-        standing = None if claim is None else claim.standing
+        claim_policy = claim
     evidence = parsed.get_evidence(selection.evidence_ref_id)
     if (
-        claim is None or str(standing) == "retracted"
-        or selection.evidence_ref_id not in memberships
+        claim_policy is None
+        or claim_policy.lifecycle == "retracted"
+        or claim_policy.standing == KnowledgeStanding.RETRACTED
+        or selection.evidence_ref_id not in claim_policy.evidence_ref_ids
         or evidence is None
         or evidence.source_artifact_id != selection.source_artifact_id
         or evidence.source_revision_id != selection.source_revision_id

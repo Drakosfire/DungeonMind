@@ -9,6 +9,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from dungeonmind.application.vnext.audience_migration import publish_audience_graph_migration
 from dungeonmind.application.vnext.materialization import (
     NATIVE_VNEXT_GRAPH_SCHEMA,
     encode_native_graph_payload,
@@ -85,7 +86,7 @@ class _TestAuthenticatedHostIssuer:
         return replace(unsigned, signature=signature)
 
 
-def _fixture():
+def _fixture(*, standing=KnowledgeStanding.ESTABLISHED):
     domain = DomainContractDescriptor(
         domain_id="test.operator", domain_revision="1",
         visibility_labels=[GM, PLAYER],
@@ -129,7 +130,7 @@ def _fixture():
         metadata=AssertionMetadata(
             scope=[], visibility=PublicVisibility(),
             epistemic_basis=EpistemicBasis.ASSERTED,
-            claim_mode="test:fact", standing=KnowledgeStanding.ESTABLISHED,
+            claim_mode="test:fact", standing=standing,
             evidence_ref_ids=["ev:amber"], temporal_scope=TimelessTemporalScope(),
         ),
     )
@@ -471,3 +472,27 @@ def test_later_binding_cannot_replace_artifact_wide_policy() -> None:
     assert repo.open_native_source_view(selection.space_id).epoch == 1
     assert repo.get_operator_source_receipt(selection.space_id, selection.operation_id) == original
     assert repo.get_operator_source_receipt(later.space_id, later.operation_id) is None
+
+
+@pytest.mark.parametrize("standing", [KnowledgeStanding.ESTABLISHED, KnowledgeStanding.RETRACTED])
+def test_operator_source_binding_respects_v2_retraction(standing):
+    repo, _, domain, _, selection = _fixture(standing=standing)
+    migration = publish_audience_graph_migration(
+        repo,
+        space_id=selection.space_id,
+        expected_parent_revision_id=selection.expected_head_revision_id,
+        domain_contract=domain,
+        publication_id="test:audience-migration",
+        created_at=NOW,
+        gm_label=GM,
+        player_label=PLAYER,
+    )
+    current = selection.model_copy(update={
+        "expected_head_revision_id": migration.published_revision_id,
+    })
+    if standing == KnowledgeStanding.RETRACTED:
+        with pytest.raises(PersistenceIntegrityError, match="claim/evidence/span"):
+            repo.prepare_operator_source_span(selection=current, domain_contract=domain)
+    else:
+        prepared = repo.prepare_operator_source_span(selection=current, domain_contract=domain)
+        assert prepared.command.start_byte == BODY.encode().find(b"amber gate")
