@@ -184,6 +184,9 @@ class PostgresKnowledgeRevisionRepository:
             return commit_expected_parent(
                 command,
                 read_head=lambda: _read_head(conn, command.space_id),
+                read_parent_schema=lambda revision_id: _read_parent_graph_schema(
+                    conn, command.space_id, revision_id,
+                ),
                 read_revision=lambda revision_id: _read_revision(
                     conn, command.space_id, revision_id
                 ),
@@ -213,6 +216,9 @@ class PostgresKnowledgeRevisionRepository:
             stored = commit_expected_parent(
                 command,
                 read_head=lambda: _read_head(conn, command.space_id),
+                read_parent_schema=lambda revision_id: _read_parent_graph_schema(
+                    conn, command.space_id, revision_id,
+                ),
                 read_revision=lambda revision_id: _read_revision(
                     conn, command.space_id, revision_id
                 ),
@@ -290,6 +296,9 @@ class PostgresKnowledgeRevisionRepository:
             stored = commit_expected_parent(
                 command,
                 read_head=lambda: _read_head(conn, space_id),
+                read_parent_schema=lambda revision_id: _read_parent_graph_schema(
+                    conn, space_id, revision_id,
+                ),
                 read_revision=lambda revision_id: _read_revision(
                     conn, space_id, revision_id
                 ),
@@ -427,6 +436,9 @@ class PostgresKnowledgeRevisionRepository:
             stored = commit_expected_parent(
                 command,
                 read_head=lambda: _read_head(conn, command.space_id),
+                read_parent_schema=lambda revision_id: _read_parent_graph_schema(
+                    conn, command.space_id, revision_id,
+                ),
                 read_revision=lambda revision_id: _read_revision(
                     conn, command.space_id, revision_id
                 ),
@@ -905,6 +917,38 @@ def _insert_prospective_result(
             canonical_sha256(payload),
         ),
     )
+
+
+def _read_parent_graph_schema(
+    conn: Connection[Any], space_id: str, revision_id: str
+) -> str | None:
+    """Authenticate the small immutable envelope without loading the Graph payload."""
+    row = conn.execute(
+        f"""SELECT graph_schema, revision_payload FROM {SCHEMA}.knowledge_revisions
+            WHERE space_id = %s AND revision_id = %s""",
+        (space_id, revision_id),
+    ).fetchone()
+    if row is None:
+        return None
+    revision = KnowledgeRevision.model_validate(row["revision_payload"])
+    expected = compute_knowledge_revision_id(
+        space_id=revision.space_id,
+        parent_revision_id=revision.parent_revision_id,
+        operation_ids=revision.operation_ids,
+        graph_schema=revision.graph_schema,
+        graph_payload_sha256=revision.graph_payload_sha256,
+        domain_contract_ref=revision.domain_contract_ref,
+        semantic_profile_ref=revision.semantic_profile_ref,
+        migration_origin_ref=revision.migration_origin_ref,
+    )
+    if (
+        revision.space_id != space_id
+        or revision.revision_id != revision_id
+        or expected != revision_id
+        or revision.graph_schema != row["graph_schema"]
+    ):
+        raise PersistenceIntegrityError("publication parent Graph header drift")
+    return revision.graph_schema
 
 
 def _reconstruct(row: dict[str, Any]) -> StoredKnowledgeRevision:
