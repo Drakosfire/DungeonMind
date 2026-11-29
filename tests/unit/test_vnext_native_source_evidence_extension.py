@@ -474,11 +474,23 @@ def test_extension_contract_artifact_is_reproducible():
     assert path.read_text() == json.dumps(contract_bundle(), sort_keys=True, indent=2) + "\n"
 
 
-def governed_extension(repo, root):
+def governed_extension(repo, root, *, domain=None):
     from dungeonmind.application.vnext.native_source_admission import allocate_native_source_id
-    from dungeonmind.contracts.vnext.native_source import GovernedNativeSourceEvidenceExtensionV1
+    from dungeonmind.application.vnext.audience_migration import publish_audience_graph_migration
+    from dungeonmind.contracts.vnext.native_source import (
+        GovernedNativeSourceEvidenceExtensionV1, GovernedNativeSourceEvidenceExtensionV2,
+    )
 
     stored = seed_semantic_content(repo, root)
+    model = GovernedNativeSourceEvidenceExtensionV1
+    if domain is not None:
+        migrated = publish_audience_graph_migration(
+            repo, space_id=root.space_id, expected_parent_revision_id=stored.revision.revision_id,
+            domain_contract=domain, publication_id="extension-audience-migration",
+            created_at=stored.revision.created_at, gm_label="role:gm", player_label="role:player",
+        )
+        stored = repo.get_revision(root.space_id, migrated.published_revision_id)
+        model = GovernedNativeSourceEvidenceExtensionV2
     request = extension(repo, root)
     evidence_id = allocate_native_source_id(
         space_id=root.space_id,
@@ -488,9 +500,9 @@ def governed_extension(repo, root):
     )
     assertion = deepcopy(stored.graph_payload["assertions"][0])
     assertion["metadata"]["evidence_ref_ids"] = [evidence_id]
-    return GovernedNativeSourceEvidenceExtensionV1.model_validate(
+    return model.model_validate(
         {
-            **request.model_dump(),
+            **request.model_dump(exclude={"schema_version"}),
             "contribution": {
                 "contribution_id": "contribution:combined",
                 "space_id": root.space_id,
@@ -517,9 +529,9 @@ def governed_extension(repo, root):
     )
 
 
-def exercise_governed_extension(repo, reopen):
-    domain, profile, _, root = setup_source(repo)
-    request = governed_extension(repo, root)
+def exercise_governed_extension(repo, reopen, *, migrated=False):
+    domain, profile, _, root = setup_source(repo, migrated=migrated)
+    request = governed_extension(repo, root, domain=domain if migrated else None)
     receipt = publish(repo, domain, profile, request)
     evidence_id = receipt.bindings[0].evidence_ref_id
     child = repo.get_revision(root.space_id, receipt.publication_receipt.published_revision_id)
@@ -536,9 +548,10 @@ def exercise_governed_extension(repo, reopen):
     assert repo.get_head(root.space_id).head_revision_id == child.revision.revision_id
 
 
-def test_governed_extension_commits_one_child_and_replays():
+@pytest.mark.parametrize("migrated", [False, True])
+def test_governed_extension_commits_one_child_and_replays(migrated):
     repo = InMemoryNativeSourceEvidenceRepository()
-    exercise_governed_extension(repo, lambda: repo)
+    exercise_governed_extension(repo, lambda: repo, migrated=migrated)
 
 
 def test_extension_preview_is_read_only_and_matches_committed_evidence():

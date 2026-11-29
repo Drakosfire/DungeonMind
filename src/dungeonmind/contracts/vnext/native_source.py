@@ -17,7 +17,9 @@ from .common import (
     _unique,
 )
 from .contribution import ContributionDisposition
-from .prospective import ProspectiveKnowledgeContribution, ProspectiveResultBinding
+from .prospective import (
+    ProspectiveKnowledgeContribution, ProspectiveKnowledgeContributionV2, ProspectiveResultBinding,
+)
 from .publication import KnowledgePublicationReceipt
 
 MAX_NATIVE_TEXT_BYTES = 1_048_576
@@ -228,6 +230,16 @@ class GovernedNativeSourceEvidenceExtensionV1(NativeSourceEvidenceExtensionV1):
     """An exact evidence extension committed with a governed graph change."""
 
     contribution: ProspectiveKnowledgeContribution
+    dispositions: list[ContributionDisposition] = Field(min_length=1)
+
+
+class GovernedNativeSourceEvidenceExtensionV2(NativeSourceEvidenceExtensionV1):
+    """An evidence extension with a governed audience-schema Graph change."""
+
+    schema_version: Literal["dm_governed_native_source_evidence_extension_v2"] = (
+        "dm_governed_native_source_evidence_extension_v2"
+    )
+    contribution: ProspectiveKnowledgeContributionV2
     dispositions: list[ContributionDisposition] = Field(min_length=1)
 
 
