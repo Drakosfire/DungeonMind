@@ -73,6 +73,7 @@ def test_audience_bundle_advertises_the_new_wire_records() -> None:
         "AssertionV2",
         "IdentityAliasV2",
         "KnowledgeContributionV2",
+        "ProspectiveAliasContributionV2",
         "ProspectiveKnowledgeContributionV2",
         "ProjectionRequestV2",
         "ProjectionSnapshotV2",

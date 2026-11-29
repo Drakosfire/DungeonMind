@@ -9,11 +9,13 @@ import pytest
 from pydantic import ValidationError
 
 from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy
+from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from dungeonmind.application.vnext.entity_reads import EntityReadService
 from dungeonmind.application.vnext.errors import (
     KnowledgePublicationIdempotencyConflictError,
     ProspectivePublicationIntegrityError,
 )
+from dungeonmind.application.vnext.native_source_access import NativeParsedRevisionCache
 from dungeonmind.application.vnext.prospective_aliases import (
     _plan_prospective_alias_contribution,
     publish_prospective_alias_contribution,
@@ -35,12 +37,14 @@ from dungeonmind.contracts.vnext.prospective import (
 )
 from dungeonmind.contracts.vnext.prospective_aliases import (
     ProspectiveAliasContributionV1,
+    ProspectiveAliasContributionV2,
     ProspectiveCreateAliasV1,
 )
 from dungeonmind.contracts.vnext.source import SourceArtifactV3, SourceRevisionV2
 from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from tests.unit.test_vnext_cas_publication import SPACE, _parsed_parent
+from dungeonmind.infrastructure.memory.vnext_knowledge import InMemoryKnowledgeRevisionRepository
+from tests.unit.test_vnext_cas_publication import SPACE, _parsed_parent, genesis_command
 from tests.unit.test_vnext_governed_materialization import _lab_descriptors
 from tests.unit.test_vnext_prospective_publication import (
     NOW,
@@ -442,3 +446,36 @@ def test_changed_accepted_alias_target_or_valid_evidence_conflicts(change):
         request.aliases[0].evidence_ref_ids.reverse()
     with pytest.raises(KnowledgePublicationIdempotencyConflictError):
         publish_alias(repo, parent, request, dispositions)
+
+
+def test_publish_v2_alias_preserves_explicit_audience_and_evidence():
+    repo = InMemoryKnowledgeRevisionRepository()
+    seed = genesis_command()
+    payload = seed.graph_payload
+    for item in payload["assertions"]:
+        item["schema_version"] = "dm_assertion_v2"
+        item["metadata"].pop("standing")
+        item["metadata"]["lifecycle"] = "active"
+    stored = repo.publish_revision(seed.model_copy(update={
+        "graph_schema": NATIVE_AUDIENCE_GRAPH_SCHEMA,
+        "graph_payload": payload,
+    }))
+    parent = NativeParsedRevisionCache().parse(stored)
+    request = alias_request().model_dump(mode="json")
+    request["schema_version"] = "dm_prospective_alias_contribution_v2"
+    request["contribution"]["schema_version"] = "dm_prospective_knowledge_contribution_v2"
+    metadata = request["contribution"]["items"][1]["metadata"]
+    metadata.pop("standing")
+    metadata["lifecycle"] = "active"
+    alias = request["aliases"][0]
+    alias.pop("standing")
+    alias["visibility"] = {"kind": "labels_all", "labels": ["lab:hidden"]}
+    request_v2 = ProspectiveAliasContributionV2.model_validate(request)
+    first = publish_alias(repo, parent, request=request_v2)
+    assert publish_alias(repo, parent, request=request_v2) == first
+    child = repo.get_revision(SPACE, first.prospective_result.published_revision_id)
+    saved = child.graph_payload["aliases"][0]
+    assert saved["visibility"] == alias["visibility"]
+    assert saved["lifecycle"] == "active"
+    assert saved["evidence_ref_ids"] == ["ev:lab"]
+    assert "standing" not in saved
