@@ -12,7 +12,7 @@ from dungeonmind.contracts.vnext.domain import (
     SemanticProfileDescriptorV2,
     SemanticProfileDescriptorV3,
 )
-from dungeonmind.contracts.vnext.projection import ProjectionRequest
+from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
 from dungeonmind.contracts.vnext.source import SourceArtifactV3
 from dungeonmind.domain.canonical import canonical_sha256
 
@@ -69,7 +69,7 @@ class DomainAdmissionPolicy(Protocol):
         self,
         *,
         assertion: ParsedAssertion,
-        request: ProjectionRequest,
+        request: ProjectionRequest | ProjectionRequestV2,
         domain_contract: DomainContractDescriptor,
         semantic_profile: SemanticProfileDescriptorV2,
         provenance: KnowledgeProvenanceSnapshot,
@@ -84,7 +84,7 @@ class AlwaysAdmitPolicy:
         self,
         *,
         assertion: ParsedAssertion,
-        request: ProjectionRequest,
+        request: ProjectionRequest | ProjectionRequestV2,
         domain_contract: DomainContractDescriptor,
         semantic_profile: SemanticProfileDescriptorV2,
         provenance: KnowledgeProvenanceSnapshot,
@@ -101,7 +101,7 @@ class ExcludeByAssertionIdPolicy:
         self,
         *,
         assertion: ParsedAssertion,
-        request: ProjectionRequest,
+        request: ProjectionRequest | ProjectionRequestV2,
         domain_contract: DomainContractDescriptor,
         semantic_profile: SemanticProfileDescriptorV2,
         provenance: KnowledgeProvenanceSnapshot,
@@ -118,7 +118,7 @@ class ClaimModeFilterPolicy:
         self,
         *,
         assertion: ParsedAssertion,
-        request: ProjectionRequest,
+        request: ProjectionRequest | ProjectionRequestV2,
         domain_contract: DomainContractDescriptor,
         semantic_profile: SemanticProfileDescriptorV2,
         provenance: KnowledgeProvenanceSnapshot,
@@ -212,7 +212,7 @@ def standing_passes(
 def scope_passes(
     assertion: ParsedAssertion,
     *,
-    request: ProjectionRequest,
+    request: ProjectionRequest | ProjectionRequestV2,
     declared_axes: frozenset[str],
 ) -> str | None:
     bindings = assertion.metadata.scope
@@ -319,7 +319,7 @@ def semantic_profile_passes(
 
 
 def validate_request_vocabulary(
-    request: ProjectionRequest,
+    request: ProjectionRequest | ProjectionRequestV2,
     *,
     domain_contract: DomainContractDescriptor,
 ) -> None:

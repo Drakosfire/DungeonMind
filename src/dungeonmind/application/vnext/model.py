@@ -223,14 +223,7 @@ def _semantic_payload(
                 "entity_id": al.entity_id,
                 "alias_text": al.alias_text,
                 "evidence_ref_ids": list(al.evidence_ref_ids),
-                **(
-                    {"standing": str(al.standing)}
-                    if al.lifecycle is None
-                    else {
-                        "lifecycle": al.lifecycle,
-                        "visibility": _normalized_visibility(al.visibility),
-                    }
-                ),
+                **_alias_policy_payload(al),
             }
         )
 
@@ -308,6 +301,15 @@ def _normalized_visibility(visibility: ParsedVisibility | None) -> dict[str, obj
         vis = {"kind": "unknown"}
 
     return vis
+
+
+def _alias_policy_payload(alias: ParsedIdentityAlias) -> dict[str, object]:
+    if alias.lifecycle is None:
+        return {"standing": str(alias.standing)}
+    return {
+        "lifecycle": alias.lifecycle,
+        "visibility": _normalized_visibility(alias.visibility),
+    }
 
 
 def _normalized_assertion_metadata(m: ParsedAssertionMetadata) -> dict[str, object]:

@@ -18,7 +18,10 @@ from dungeonmind.application.vnext.admission import (
     ClaimModeFilterPolicy,
     ExcludeByAssertionIdPolicy,
 )
-from dungeonmind.application.vnext.builder import build_parsed_knowledge_revision
+from dungeonmind.application.vnext.builder import (
+    NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    build_parsed_knowledge_revision,
+)
 from dungeonmind.application.vnext.entity_reads import EntityReadCompleteness, EntityReadService
 from dungeonmind.application.vnext.errors import (
     CandidateAdmissionIntegrityError,
@@ -43,6 +46,8 @@ from dungeonmind.contracts.vnext.common import (
 from dungeonmind.contracts.vnext.domain import (
     Assertion,
     AssertionMetadata,
+    AssertionMetadataV2,
+    AssertionV2,
     DomainContractDescriptor,
     DomainContractRef,
     Entity,
@@ -51,8 +56,8 @@ from dungeonmind.contracts.vnext.domain import (
     SemanticProfileDescriptorV2,
     SemanticProfilePredicate,
 )
-from dungeonmind.contracts.vnext.knowledge import IdentityAlias, KnowledgeRevision
-from dungeonmind.contracts.vnext.projection import FocusRef, ProjectionRequest
+from dungeonmind.contracts.vnext.knowledge import IdentityAlias, IdentityAliasV2, KnowledgeRevision
+from dungeonmind.contracts.vnext.projection import FocusRef, ProjectionRequest, ProjectionRequestV2
 from dungeonmind.contracts.vnext.source import EvidenceRefV3, SourceArtifactV3, SourceRevisionV2
 from dungeonmind.domain.canonical import canonical_sha256
 from tests.unit.test_vnext_knowledge_read_context import (
@@ -114,13 +119,14 @@ def _lab_profile() -> SemanticProfileDescriptorV2:
 def _lab_context(
     *,
     entities: list[Entity],
-    assertions: list[Assertion],
+    assertions: list[Assertion | AssertionV2],
     evidence: list[EvidenceRefV3],
-    aliases: list[IdentityAlias] | None = None,
+    aliases: list[IdentityAlias | IdentityAliasV2] | None = None,
     artifacts: dict[str, SourceArtifactV3] | None = None,
     revisions: dict[str, SourceRevisionV2] | None = None,
-    request: ProjectionRequest | None = None,
+    request: ProjectionRequest | ProjectionRequestV2 | None = None,
     policy: AlwaysAdmitPolicy | ExcludeByAssertionIdPolicy | ClaimModeFilterPolicy | None = None,
+    graph_schema: str = "dm_vnext_graph_v1",
     space_id: str = "space:lab",
     revision_id: str = "rev:lab",
 ) -> tuple[KnowledgeReadContext, InMemoryKnowledgeSourceReader]:
@@ -154,7 +160,7 @@ def _lab_context(
         revision_id=revision_id,
         created_at=datetime(2026, 9, 15, tzinfo=UTC),
         operation_ids=["op:lab"],
-        graph_schema="dm_vnext_graph_v1",
+        graph_schema=graph_schema,
         graph_payload_sha256="0" * 64,
         domain_contract_ref=DomainContractRef(
             domain_id=domain_contract.domain_id,
@@ -2230,3 +2236,93 @@ def test_entity_batch_misses_do_not_load_provenance(org_context, complete):
     assert tuple(item.identity.entity_id for item in result) == ("missing-1", "missing-2")
     assert not any(item.found for item in result)
     assert context.source_reader.snapshot_call_count == before
+
+
+def test_audience_graph_admission_preserves_evidence_and_hides_retracted_records() -> None:
+    entity = Entity(entity_id="entity:organization:ada-lab")
+    evidence = EvidenceRefV3(
+        evidence_ref_id="evidence:lab",
+        source_artifact_id="src:lab",
+        source_revision_id="srcrev:lab",
+        evidence_role="support",
+        can_open_source=True,
+        can_highlight_span=False,
+    )
+    metadata = AssertionMetadataV2(
+        visibility=LabelsAnyVisibility(labels=["test:audience"]),
+        epistemic_basis=EpistemicBasis.ASSERTED,
+        claim_mode="test:fact",
+        lifecycle="active",
+        evidence_ref_ids=[evidence.evidence_ref_id],
+        temporal_scope=TimelessTemporalScope(),
+    )
+    assertion = AssertionV2(
+        assertion_id="assertion:active",
+        subject_entity_id=entity.entity_id,
+        predicate="test:title",
+        value=LiteralValue(value="Ada Lab"),
+        metadata=metadata,
+    )
+    retracted_assertion = assertion.model_copy(update={
+        "assertion_id": "assertion:retracted",
+        "metadata": metadata.model_copy(update={"lifecycle": "retracted"}),
+    })
+    alias = IdentityAliasV2(
+        alias_id="alias:active",
+        entity_id=entity.entity_id,
+        alias_text="Ada",
+        evidence_ref_ids=[evidence.evidence_ref_id],
+        visibility=metadata.visibility,
+        lifecycle="active",
+    )
+    retracted_alias = alias.model_copy(update={
+        "alias_id": "alias:retracted",
+        "lifecycle": "retracted",
+    })
+    request = ProjectionRequestV2(
+        space_id="space:lab",
+        revision_id="rev:lab",
+        scope_selector=ScopeSelector(include_unscoped=True),
+        audience_labels=["test:audience"],
+    )
+
+    def read(
+        projection: ProjectionRequest | ProjectionRequestV2,
+        *,
+        artifacts: dict[str, SourceArtifactV3] | None = None,
+    ) -> KnowledgeReadContext:
+        return _lab_context(
+            entities=[entity],
+            assertions=[assertion, retracted_assertion],
+            aliases=[alias, retracted_alias],
+            evidence=[evidence],
+            request=projection,
+            artifacts=artifacts,
+            graph_schema=NATIVE_AUDIENCE_GRAPH_SCHEMA,
+        )[0]
+
+    context = read(request)
+    admitted = context.admit_candidates(["assertion:active", "assertion:retracted"])
+    assert admitted.admitted_assertion_ids == ("assertion:active",)
+    assert [item.reason for item in admitted.excluded] == ["lifecycle"]
+    result = _SVC.get_complete_entity(context, str(entity.entity_id))
+    assert [item.alias_id for item in result.aliases] == ["alias:active"]
+    assert [item.evidence_ref_id for item in result.evidence] == ["evidence:lab"]
+
+    hidden = read(request.model_copy(update={"audience_labels": []}))
+    assert not hidden.admit_candidates(["assertion:active"]).admitted_assertion_ids
+    assert not _SVC.get_complete_entity(hidden, str(entity.entity_id)).aliases
+
+    missing_source = read(request, artifacts={})
+    assert not missing_source.admit_candidates(["assertion:active"]).admitted_assertion_ids
+    assert not _SVC.get_complete_entity(missing_source, str(entity.entity_id)).aliases
+
+    legacy = read(ProjectionRequest(
+        space_id=request.space_id,
+        revision_id=request.revision_id,
+        scope_selector=request.scope_selector,
+        audience_labels=request.audience_labels,
+        standing_selector=list(KnowledgeStanding),
+    ))
+    assert not legacy.admit_candidates(["assertion:active"]).admitted_assertion_ids
+    assert not _SVC.get_complete_entity(legacy, str(entity.entity_id)).aliases
