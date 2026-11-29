@@ -26,6 +26,7 @@ from dungeonmind.contracts.vnext.native_source import (
     NativeTextSourceAdmissionV1,
     NativeTextSourceOriginV1,
 )
+from dungeonmind.contracts.vnext.space_provisioning import KnowledgeSpaceProvisioningReceipt
 from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
@@ -237,6 +238,8 @@ def copy_native_world(
     if not callable(get_allocation):
         raise NativeWorldCopyError("repository does not support allocation recovery")
     existing = get_allocation(allocation)
+    if existing is not None and not isinstance(existing, KnowledgeSpaceProvisioningReceipt):
+        raise PersistenceIntegrityError("copy allocation receipt type is invalid")
     material = None
     if existing is None:
         material = _source_material(
