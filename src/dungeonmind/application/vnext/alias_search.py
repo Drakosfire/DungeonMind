@@ -25,6 +25,7 @@ from .alias_search_index import (
 )
 from .entity_reads import _authorize_aliases
 from .errors import SearchReadIntegrityError
+from .model import _alias_policy_payload
 from .read_context import KnowledgeReadContext
 from .records import ParsedIdentityAlias
 from .search import SearchCompleteness, SearchReadIdentity
@@ -98,7 +99,7 @@ def _hit_payload(hit: AliasSearchHit) -> dict[str, object]:
         "alias_id": alias.alias_id,
         "entity_id": alias.entity_id,
         "alias_text": alias.alias_text,
-        "standing": str(alias.standing),
+        **_alias_policy_payload(alias),
         "evidence_ref_ids": list(alias.evidence_ref_ids),
         "match_kinds": list(hit.match_kinds),
         "matched_tokens": list(hit.matched_tokens),

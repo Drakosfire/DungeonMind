@@ -12,7 +12,7 @@ from dungeonmind.contracts.vnext.domain import (
     SemanticProfileDescriptorV2,
     parse_semantic_profile_descriptor,
 )
-from dungeonmind.contracts.vnext.projection import ProjectionRequest
+from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
 from dungeonmind.domain.canonical import canonical_sha256
 
 from .admission import (
@@ -123,7 +123,7 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
         self,
         *,
         parsed: _ReadFactsT,
-        request: ProjectionRequest,
+        request: ProjectionRequest | ProjectionRequestV2,
         domain_contract: DomainContractDescriptor,
         semantic_profile: SemanticProfileDescriptorV2,
         domain_policy: DomainAdmissionPolicy,
@@ -158,8 +158,13 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
         object.__setattr__(self, "_evidence_memo", _EvidenceMemoBox())
 
     @property
-    def request(self) -> ProjectionRequest:
-        return ProjectionRequest.model_validate(thaw_json_value(self._request_dump))
+    def request(self) -> ProjectionRequest | ProjectionRequestV2:
+        payload = thaw_json_value(self._request_dump)
+        if isinstance(payload, dict) and payload.get("schema_version") == (
+            "dm_knowledge_projection_request_v2"
+        ):
+            return ProjectionRequestV2.model_validate(payload)
+        return ProjectionRequest.model_validate(payload)
 
     @property
     def domain_contract(self) -> DomainContractDescriptor:
@@ -235,7 +240,9 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
         audience = frozenset(request.audience_labels)
         declared_labels = frozenset(domain_contract.visibility_labels)
         declared_axes = frozenset(domain_contract.scope_axes)
-        standing_selector = tuple(request.standing_selector)
+        standing_selector = (
+            tuple(request.standing_selector) if isinstance(request, ProjectionRequest) else None
+        )
 
         admitted: list[str] = []
         excluded: list[CandidateExclusion] = []
@@ -246,7 +253,10 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
             assertion = self.parsed.get_assertion(assertion_id)
             assert assertion is not None
 
-            reason = standing_passes(assertion, standing_selector=standing_selector)
+            if standing_selector is None:
+                reason = None if assertion.metadata.lifecycle == "active" else "lifecycle"
+            else:
+                reason = standing_passes(assertion, standing_selector=standing_selector)
             if reason is None:
                 reason = scope_passes(
                     assertion,

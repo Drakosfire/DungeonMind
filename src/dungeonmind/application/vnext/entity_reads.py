@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Literal
 
+from dungeonmind.contracts.vnext.projection import ProjectionRequest
 from dungeonmind.domain.canonical import canonical_sha256
 
 from .admission import (
@@ -13,8 +14,10 @@ from .admission import (
     collect_evidence_dependencies,
     collect_evidence_ref_dependencies,
     evidence_refs_pass,
+    visibility_visible,
 )
 from .errors import EntityReadIntegrityError
+from .model import _alias_policy_payload
 from .provenance import (
     KnowledgeProvenanceSnapshot,
     _batch_provenance_projector,
@@ -252,7 +255,7 @@ def _compute_result_digest(
                 "alias_id": item.alias_id,
                 "entity_id": item.entity_id,
                 "alias_text": item.alias_text,
-                "standing": str(item.standing),
+                **_alias_policy_payload(item),
                 "evidence_ref_ids": list(item.evidence_ref_ids),
             }
             for item in aliases
@@ -379,12 +382,25 @@ def _authorize_aliases(
 ]:
     parsed = context.parsed
     request = context.request
-    standing = frozenset(request.standing_selector)
-    standing_eligible = tuple(alias for alias in candidates if alias.standing in standing)
+    audience = frozenset(request.audience_labels)
+    domain_contract = context.domain_contract
+    declared_labels = frozenset(domain_contract.visibility_labels)
+    if isinstance(request, ProjectionRequest):
+        standing = frozenset(request.standing_selector)
+        eligible = tuple(alias for alias in candidates if alias.standing in standing)
+    else:
+        eligible = tuple(
+            alias for alias in candidates
+            if alias.lifecycle == "active"
+            and alias.visibility is not None
+            and visibility_visible(
+                alias.visibility, audience=audience, declared_labels=declared_labels
+            )
+        )
     evidence_ids = _dedupe_sorted(
         [
             evidence_id
-            for alias in standing_eligible
+            for alias in eligible
             for evidence_id in alias.evidence_ref_ids
         ]
     )
@@ -411,7 +427,7 @@ def _authorize_aliases(
 
     admitted: list[ParsedIdentityAlias] = []
     memo: dict[str, str | None] = {}
-    for alias in standing_eligible:
+    for alias in eligible:
         if not alias.evidence_ref_ids:
             admitted.append(alias)
             continue
@@ -420,9 +436,9 @@ def _authorize_aliases(
             alias.evidence_ref_ids,
             parsed=parsed,
             provenance=provenance,
-            audience=frozenset(request.audience_labels),
-            declared_labels=frozenset(context.domain_contract.visibility_labels),
-            domain_contract=context.domain_contract,
+            audience=audience,
+            declared_labels=declared_labels,
+            domain_contract=domain_contract,
             memo=memo,
         )
         if reason is None:
