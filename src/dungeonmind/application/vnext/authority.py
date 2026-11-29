@@ -96,6 +96,7 @@ def commit_expected_parent(
     read_revision: Callable[[str], StoredKnowledgeRevision | None],
     insert_revision: Callable[[StoredKnowledgeRevision], None],
     advance_head: Callable[[KnowledgeHead, KnowledgeHeadEvent], None],
+    read_parent_schema: Callable[[str], str | None] | None = None,
 ) -> StoredKnowledgeRevision:
     """Compare expected parent to the locked head, then insert and advance."""
     if command.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}:
@@ -120,10 +121,13 @@ def commit_expected_parent(
             ),
         )
     if actual_head_id is not None:
-        parent = read_revision(actual_head_id)
-        if parent is None or parent.revision.revision_id != actual_head_id:
+        if read_parent_schema is not None:
+            old_schema = read_parent_schema(actual_head_id)
+        else:
+            parent = read_revision(actual_head_id)
+            old_schema = None if parent is None else parent.revision.graph_schema
+        if old_schema is None:
             raise PersistenceIntegrityError("publication parent revision is missing")
-        old_schema = parent.revision.graph_schema
         new_schema = command.graph_schema
         if old_schema != new_schema:
             prefix = {
