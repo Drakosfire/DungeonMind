@@ -7,6 +7,7 @@ from datetime import timedelta
 import pytest
 from pydantic import ValidationError
 
+from dungeonmind.application.vnext.audience_migration import publish_audience_graph_migration
 from dungeonmind.application.vnext.errors import (
     KnowledgePublicationIdempotencyConflictError,
     KnowledgePublicationOutcomeUnknownError,
@@ -34,8 +35,11 @@ from dungeonmind.infrastructure.memory.vnext_sources import InMemoryNativeSource
 from tests.unit.test_vnext_native_source_admission import BODY, NOW, _domain, _profile, _request
 
 
-def setup_source(repo, *, private=False):
-    domain = _domain(visibility_labels=["role:gm"] if private else None)
+def setup_source(repo, *, private=False, migrated=False):
+    labels = ["role:gm"] if private or migrated else []
+    if migrated:
+        labels.append("role:player")
+    domain = _domain(visibility_labels=labels)
     profile = _profile()
     domain.claim_modes = ["test:source"]
     from dungeonmind.contracts.vnext.domain import SemanticProfilePredicate
@@ -165,9 +169,21 @@ def seed_semantic_content(repo, root):
     return repo.publish_revision(command)
 
 
-def exercise_success(repo):
-    domain, profile, original, root = setup_source(repo)
+def exercise_success(repo, *, migrated=False):
+    domain, profile, original, root = setup_source(repo, migrated=migrated)
     semantic_parent = seed_semantic_content(repo, root)
+    if migrated:
+        migration = publish_audience_graph_migration(
+            repo,
+            space_id=root.space_id,
+            expected_parent_revision_id=semantic_parent.revision.revision_id,
+            domain_contract=domain,
+            publication_id="pub:audience-migration",
+            created_at=NOW + timedelta(minutes=1),
+            gm_label="role:gm",
+            player_label="role:player",
+        )
+        semantic_parent = repo.get_revision(root.space_id, migration.published_revision_id)
     old_view = repo.open_native_source_view(root.space_id)
     old_revision = repo.get_revision(root.space_id, root.published_revision_id)
     req = extension(repo, root)
@@ -184,6 +200,7 @@ def exercise_success(repo):
     assert repo.get_native_source_admission_receipt(root.space_id, root.admission_id) == root
     assert repo.get_revision(root.space_id, root.published_revision_id) == old_revision
     child = repo.get_revision(root.space_id, receipt.publication_receipt.published_revision_id)
+    assert child.revision.graph_schema == semantic_parent.revision.graph_schema
     for k in ["entities", "assertions", "aliases"]:
         assert child.graph_payload[k] == semantic_parent.graph_payload[k]
         assert child.graph_payload[k]
@@ -228,10 +245,11 @@ def exercise_success(repo):
     return domain, profile, root, req, receipt
 
 
-def test_memory_success_replay_overlap_and_prior_readers():
+@pytest.mark.parametrize("migrated", [False, True])
+def test_memory_success_replay_overlap_and_prior_readers(migrated):
     repo = InMemoryNativeSourceEvidenceRepository()
     original = deepcopy(repo._native_records)
-    exercise_success(repo)
+    exercise_success(repo, migrated=migrated)
     assert (
         original == {}
     )  # Genesis starts empty; source body remains in the single original record.

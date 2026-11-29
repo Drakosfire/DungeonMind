@@ -31,7 +31,7 @@ from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .authority import verify_stored_revision
-from .builder import build_parsed_knowledge_revision
+from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
 from .errors import KnowledgePublicationIdempotencyConflictError, KnowledgeStaleParentRevisionError
 from .materialization import (
     NATIVE_VNEXT_GRAPH_SCHEMA,
@@ -93,7 +93,9 @@ def _require_original_ancestor(
         if (
             stored is None
             or stored.revision.space_id != space_id
-            or stored.revision.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA
+            or stored.revision.graph_schema not in {
+                NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA,
+            }
             or stored.revision.revision_id != current
         ):
             _fail("extension_source_lineage_missing")
@@ -200,7 +202,9 @@ def _reconstruct_extension_plan(
 ) -> ExtensionPlan:
     """Reconstruct immutable intent; only publication revalidates source bytes."""
     parent = repository.get_revision(request.space_id, request.expected_parent_revision_id)
-    if parent is None or parent.revision.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA:
+    if parent is None or parent.revision.graph_schema not in {
+        NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    }:
         _fail("extension_parent_missing")
     if (parent.revision.space_id, parent.revision.revision_id) != (
         request.space_id,
@@ -222,7 +226,9 @@ def _reconstruct_extension_plan(
         or parent.revision.semantic_profile_ref != profile_ref
     ):
         _fail("extension_descriptor_mismatch")
-    content = decode_native_graph_payload(parent.graph_payload)
+    content = decode_native_graph_payload(
+        parent.graph_payload, graph_schema=parent.revision.graph_schema,
+    )
     evidence = {e.evidence_ref_id: e for e in content.evidence}
     if len(evidence) != len(content.evidence):
         _fail("extension_parent_evidence_duplicate")
@@ -279,7 +285,7 @@ def _reconstruct_extension_plan(
         parent_revision_id=request.expected_parent_revision_id,
         expected_parent_revision_id=request.expected_parent_revision_id,
         operation_ids=[request.extension_id],
-        graph_schema=NATIVE_VNEXT_GRAPH_SCHEMA,
+        graph_schema=parent.revision.graph_schema,
         graph_payload=encode_native_graph_payload(
             entities={e.entity_id: e for e in content.entities},
             assertions={a.assertion_id: a for a in content.assertions},
@@ -419,7 +425,9 @@ def preview_native_source_evidence_extension(
         _fail("extension_preview_already_published")
     evidence = {
         item.evidence_ref_id: item
-        for item in decode_native_graph_payload(plan.command.graph_payload).evidence
+        for item in decode_native_graph_payload(
+            plan.command.graph_payload, graph_schema=plan.command.graph_schema,
+        ).evidence
     }
     return tuple(evidence[binding.evidence_ref_id] for binding in plan.bindings)
 
