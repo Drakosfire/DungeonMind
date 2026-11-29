@@ -6,12 +6,15 @@ from hashlib import sha256
 
 import pytest
 
+from dungeonmind.application.vnext._read_artifact import _decode_authenticated_fact_rows
 from dungeonmind.application.vnext._selective_read_proof import (
+    build_selective_read_projection,
     build_selective_read_proof,
     open_selective_read_proof,
     verify_selective_buckets,
     verify_selective_records,
 )
+from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from dungeonmind.application.vnext.records import StoredKnowledgeRevision
 from dungeonmind.contracts.semantic_profile import SemanticProfileRef
 from dungeonmind.contracts.vnext.common import (
@@ -119,4 +122,42 @@ def test_selected_fact_integrity_and_absence(sample):
     with pytest.raises(PersistenceIntegrityError, match="seal mismatch"):
         verify_selective_records(
             proof, "assertions", ["ab"], [("ab", edge | {"subject_entity_id": "wrong"})]
+        )
+
+
+def test_audience_graph_proof_binds_revision_and_decodes_selected_records(sample):
+    v1_revision, edge, _ = sample
+    edge["schema_version"] = "dm_assertion_v2"
+    edge["metadata"].pop("standing")
+    edge["metadata"]["lifecycle"] = "retracted"
+    payload = {
+        "entities": [Entity(entity_id=name).model_dump(mode="json") for name in ("a", "b")],
+        "assertions": [edge],
+        "aliases": [],
+        "evidence": [],
+    }
+    revision = v1_revision.model_copy(update={
+        "graph_schema": NATIVE_AUDIENCE_GRAPH_SCHEMA,
+        "graph_payload_sha256": canonical_sha256(payload),
+    })
+    projection = build_selective_read_projection(StoredKnowledgeRevision.seal(revision, payload))
+    proof = open_trusted(revision, projection.proof)
+    selected = projection.records["assertions"]["ab"]
+    verify_selective_records(proof, "assertions", ["ab"], [("ab", selected)])
+    facts = _decode_authenticated_fact_rows(
+        {**payload, "assertions": [selected]}, graph_schema=revision.graph_schema,
+    )
+    assert facts is not None
+    assert facts.assertions[0].metadata.lifecycle == "retracted"
+    assert facts.assertions[0].metadata.standing is None
+
+    with pytest.raises(PersistenceIntegrityError, match="revision binding"):
+        open_trusted(
+            revision.model_copy(update={"graph_schema": v1_revision.graph_schema}),
+            projection.proof,
+        )
+    with pytest.raises(PersistenceIntegrityError, match="seal mismatch"):
+        verify_selective_records(
+            proof, "assertions", ["ab"],
+            [("ab", {**selected, "metadata": {**selected["metadata"], "lifecycle": "active"}})],
         )

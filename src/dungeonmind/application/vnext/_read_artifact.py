@@ -88,9 +88,14 @@ def _parse_authenticated_fact_rows(
     return _build_parsed_rows(revision, lambda consume: _feed_authenticated_facts(rows, consume))
 
 
-def _decode_authenticated_fact_rows(rows: dict[str, Any]) -> _DecodedFacts | None:
+def _decode_authenticated_fact_rows(
+    rows: dict[str, Any], *, graph_schema: str
+) -> _DecodedFacts | None:
     """Validate and freeze sealed facts without constructing Graph indexes."""
-    return _decode_rows(lambda consume: _feed_authenticated_facts(rows, consume))
+    return _decode_rows(
+        lambda consume: _feed_authenticated_facts(rows, consume),
+        audience_schema=graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    )
 
 
 def _feed_authenticated_facts(rows: dict[str, Any], consume: _ConsumeRow) -> bool:
@@ -155,7 +160,7 @@ def _build_parsed_rows(
 
 
 def _decode_rows(
-    feed: Callable[[_ConsumeRow], bool], *, audience_schema: bool = False
+    feed: Callable[[_ConsumeRow], bool], *, audience_schema: bool
 ) -> _DecodedFacts | None:
     assertion_model = AssertionV2 if audience_schema else Assertion
     metadata_model = AssertionMetadataV2 if audience_schema else AssertionMetadata
