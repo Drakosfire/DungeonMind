@@ -16,8 +16,12 @@ from .native_source import (
     NativeTextSourceAdmissionBindingV1,
     NativeUtf8SpanProofV1,
 )
-from .prospective import ProspectiveKnowledgeContribution, ProspectiveResultBinding
-from .prospective_aliases import ProspectiveCreateAliasV1
+from .prospective import (
+    ProspectiveKnowledgeContribution,
+    ProspectiveKnowledgeContributionV2,
+    ProspectiveResultBinding,
+)
+from .prospective_aliases import ProspectiveCreateAliasV1, ProspectiveCreateAliasV2
 from .publication import KnowledgePublicationReceipt
 
 
@@ -111,30 +115,49 @@ class GovernedNativeSourcePublicationV1(NativeSourcePublicationBasisV1):
 
     @model_validator(mode="after")
     def _governance(self) -> Self:
-        ids = [i.item_id for i in self.contribution.items] + [a.item_id for a in self.aliases]
-        decisions = [d.item_id for d in self.dispositions]
-        if (
-            len(set(ids)) != len(ids)
-            or len(set(decisions)) != len(decisions)
-            or set(ids) != set(decisions)
-        ):
-            raise ValueError("complete unique disposition inventory required")
-        if any(d.disposition == "unresolved" for d in self.dispositions):
-            raise ValueError("unresolved disposition")
-        if len({a.alias_id for a in self.aliases}) != len(self.aliases):
-            raise ValueError("duplicate alias identity")
-        accepted = {d.item_id for d in self.dispositions if d.disposition == "accepted"}
-        if any(
-            item.item_id in accepted
-            and item.kind
-            in {"retract_assertion", "supersede_assertion", "propose_identity_decision"}
-            for item in self.contribution.items
-        ):
-            raise ValueError("source publication is create-only; destructive governance refused")
-        if self.contribution.space_id != self.space_id:
-            raise ValueError("contribution space mismatch")
+        _validate_governance(self)
         return self
 
+
+class GovernedNativeSourcePublicationV2(NativeSourcePublicationBasisV1):
+    schema_version: Literal["dm_governed_native_source_publication_v2"] = (
+        "dm_governed_native_source_publication_v2"
+    )
+    contribution: ProspectiveKnowledgeContributionV2
+    aliases: list[ProspectiveCreateAliasV2] = Field(default_factory=list)
+    dispositions: list[ContributionDisposition] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _governance(self) -> Self:
+        _validate_governance(self)
+        return self
+
+
+def _validate_governance(
+    request: GovernedNativeSourcePublicationV1 | GovernedNativeSourcePublicationV2,
+) -> None:
+    ids = [i.item_id for i in request.contribution.items] + [a.item_id for a in request.aliases]
+    decisions = [d.item_id for d in request.dispositions]
+    if (
+        len(set(ids)) != len(ids)
+        or len(set(decisions)) != len(decisions)
+        or set(ids) != set(decisions)
+    ):
+        raise ValueError("complete unique disposition inventory required")
+    if any(d.disposition == "unresolved" for d in request.dispositions):
+        raise ValueError("unresolved disposition")
+    if len({a.alias_id for a in request.aliases}) != len(request.aliases):
+        raise ValueError("duplicate alias identity")
+    accepted = {d.item_id for d in request.dispositions if d.disposition == "accepted"}
+    if any(
+        item.item_id in accepted
+        and item.kind
+        in {"retract_assertion", "supersede_assertion", "propose_identity_decision"}
+        for item in request.contribution.items
+    ):
+        raise ValueError("source publication is create-only; destructive governance refused")
+    if request.contribution.space_id != request.space_id:
+        raise ValueError("contribution space mismatch")
 
 class GovernedNativeSourcePublicationReceiptV1(DungeonMindModel):
     schema_version: Literal["dm_governed_native_source_publication_receipt_v1"] = (

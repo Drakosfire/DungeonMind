@@ -8,6 +8,8 @@ from datetime import timedelta
 import pytest
 from pydantic import ValidationError
 
+from dungeonmind.application.vnext.audience_migration import publish_audience_graph_migration
+from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from dungeonmind.application.vnext.errors import (
     KnowledgePublicationIdempotencyConflictError,
     KnowledgeStaleParentRevisionError,
@@ -22,6 +24,7 @@ from dungeonmind.application.vnext.native_source_publication import (
 from dungeonmind.contracts.vnext.native_source_publication import (
     GovernedNativeSourcePublicationReceiptV1,
     GovernedNativeSourcePublicationV1,
+    GovernedNativeSourcePublicationV2,
     NativeSourcePublicationBasisV1,
 )
 from dungeonmind.domain.canonical import canonical_sha256
@@ -164,9 +167,31 @@ def snapshot(repo):
     return deepcopy({n: getattr(repo, n) for n in names})
 
 
-def exercise_success(repo, mode):
-    domain, profile, _, root = setup_source(repo)
+def exercise_success(repo, mode, *, migrated=False):
+    domain, profile, original, root = setup_source(repo, migrated=migrated)
+    if migrated:
+        publish_audience_graph_migration(
+            repo,
+            space_id=root.space_id,
+            expected_parent_revision_id=root.published_revision_id,
+            domain_contract=domain,
+            publication_id="pub:migrate",
+            created_at=original.created_at,
+            gm_label="role:gm",
+            player_label="role:player",
+        )
     request = request_for(repo, domain, profile, root, mode=mode)
+    if migrated:
+        wire = request.model_dump(mode="json")
+        wire["schema_version"] = "dm_governed_native_source_publication_v2"
+        wire["contribution"]["schema_version"] = "dm_prospective_knowledge_contribution_v2"
+        metadata = wire["contribution"]["items"][1]["metadata"]
+        metadata.pop("standing")
+        metadata["lifecycle"] = "active"
+        alias = wire["aliases"][0]
+        alias.pop("standing")
+        alias["visibility"] = {"kind": "labels_all", "labels": ["role:gm"]}
+        request = GovernedNativeSourcePublicationV2.model_validate(wire)
     before_epoch = repo.open_native_source_view(root.space_id).epoch
     oldview = repo.open_native_source_view(root.space_id)
     before_events = len(repo.head_events(root.space_id))
@@ -176,6 +201,13 @@ def exercise_success(repo, mode):
     assert repo.open_native_source_view(root.space_id).epoch == receipt.source_authority_epoch_after
     assert [b.result_kind for b in receipt.result_bindings] == ["entity", "assertion"]
     stored = repo.get_revision(root.space_id, receipt.publication_receipt.published_revision_id)
+    if migrated:
+        assert stored.revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA
+        fact = stored.graph_payload["assertions"][0]["metadata"]
+        alias = stored.graph_payload["aliases"][0]
+        assert "standing" not in fact and fact["lifecycle"] == "active"
+        assert "standing" not in alias and alias["lifecycle"] == "active"
+        assert alias["visibility"] == {"kind": "labels_all", "labels": ["role:gm"]}
     assert len(stored.graph_payload["entities"]) == 1
     assert stored.graph_payload["aliases"][0]["alias_text"] == "Exact 🐉 name"
     assert stored.graph_payload["assertions"][0]["value"]["value"] == "Exact 🐉 name"
@@ -214,8 +246,9 @@ def exercise_success(repo, mode):
 
 
 @pytest.mark.parametrize("mode", ["new_intervals", "existing_support"])
-def test_atomic_facts_aliases_and_epoch(mode):
-    exercise_success(InMemoryNativeSourceEvidenceRepository(), mode)
+@pytest.mark.parametrize("migrated", [False, True])
+def test_atomic_facts_aliases_and_epoch(mode, migrated):
+    exercise_success(InMemoryNativeSourceEvidenceRepository(), mode, migrated=migrated)
 
 
 @pytest.mark.parametrize("mode", ["new_intervals", "existing_support"])

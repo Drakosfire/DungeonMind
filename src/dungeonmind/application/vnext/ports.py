@@ -25,6 +25,7 @@ from dungeonmind.contracts.vnext.native_source import (
 from dungeonmind.contracts.vnext.native_source_publication import (
     GovernedNativeSourcePublicationReceiptV1,
     GovernedNativeSourcePublicationV1,
+    GovernedNativeSourcePublicationV2,
     NativeSourcePublicationSupportRefV1,
 )
 from dungeonmind.contracts.vnext.operator_source import (
@@ -265,7 +266,7 @@ class NativeSourcePublicationRepository(NativeSourceEvidenceRepository, Protocol
     def publish_governed_native_source_publication(
         self,
         *,
-        request: GovernedNativeSourcePublicationV1,
+        request: GovernedNativeSourcePublicationV1 | GovernedNativeSourcePublicationV2,
         domain_contract: DomainContractDescriptor,
         semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
         audience_labels: Sequence[str],

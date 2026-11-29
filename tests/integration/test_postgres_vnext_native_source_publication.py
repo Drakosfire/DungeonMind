@@ -31,9 +31,10 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.parametrize("mode", ["new_intervals", "existing_support"])
-def test_postgres_atomic_commit_reopen_and_recovery(pg, mode):
+@pytest.mark.parametrize("migrated", [False, True])
+def test_postgres_atomic_commit_reopen_and_recovery(pg, mode, migrated):
     repo = PostgresNativeSourceEvidenceRepository(pg.database)
-    domain, profile, root, request, receipt = exercise_success(repo, mode)
+    domain, profile, root, request, receipt = exercise_success(repo, mode, migrated=migrated)
     reopened = PostgresNativeSourceEvidenceRepository(pg.database)
     assert recover(reopened, domain, profile, request) == receipt
     assert publish(reopened, domain, profile, request) == receipt

@@ -24,11 +24,15 @@ from dungeonmind.contracts.vnext.native_source import (
 from dungeonmind.contracts.vnext.native_source_publication import (
     GovernedNativeSourcePublicationReceiptV1,
     GovernedNativeSourcePublicationV1,
+    GovernedNativeSourcePublicationV2,
     NativeSourcePublicationBasisV1,
     NativeSourcePublicationSupportRefV1,
 )
 from dungeonmind.contracts.vnext.prospective import ProspectiveResultBinding
-from dungeonmind.contracts.vnext.prospective_aliases import ProspectiveAliasContributionV1
+from dungeonmind.contracts.vnext.prospective_aliases import (
+    ProspectiveAliasContributionV1,
+    ProspectiveAliasContributionV2,
+)
 from dungeonmind.contracts.vnext.publication import KnowledgePublicationReceipt
 from dungeonmind.contracts.vnext.source import EvidenceRefV3
 from dungeonmind.domain.canonical import canonical_sha256
@@ -78,7 +82,11 @@ def snapshot_inputs(
     DomainContractDescriptor,
     SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
 ]:
-    if type(request) not in (NativeSourcePublicationBasisV1, GovernedNativeSourcePublicationV1):
+    if type(request) not in (
+        NativeSourcePublicationBasisV1,
+        GovernedNativeSourcePublicationV1,
+        GovernedNativeSourcePublicationV2,
+    ):
         _fail("source_publication_request_type")
     request = type(request).model_validate(request.model_dump(mode="json"))
     domain = DomainContractDescriptor.model_validate(domain.model_dump(mode="json"))
@@ -249,9 +257,10 @@ def _verify_support(
             ref.introducing_operation_id,
             pub.published_revision_id,
         )
-    original = {
-        e.evidence_ref_id: e for e in decode_native_graph_payload(stored.graph_payload).evidence
-    }.get(ref.evidence_ref_id)
+    introducing_content = decode_native_graph_payload(
+        stored.graph_payload, graph_schema=stored.revision.graph_schema,
+    )
+    original = {e.evidence_ref_id: e for e in introducing_content.evidence}.get(ref.evidence_ref_id)
     if original is None or (
         original.evidence_role,
         original.source_artifact_id,
@@ -300,7 +309,9 @@ def _evidence_plan(
         request.expected_parent_revision_id,
         verify_envelopes=strict,
     )
-    content = decode_native_graph_payload(parent.graph_payload)
+    content = decode_native_graph_payload(
+        parent.graph_payload, graph_schema=parent.revision.graph_schema,
+    )
     parsed = build_parsed_knowledge_revision(revision=parent.revision, decoded_content=content)
     if request.evidence.mode == "new_intervals":
         ext = NativeSourceEvidenceExtensionV1(
@@ -333,7 +344,9 @@ def _evidence_plan(
             prior=None,
             verify_envelopes=False,
         )
-        introduced = decode_native_graph_payload(plan.command.graph_payload).evidence
+        introduced = decode_native_graph_payload(
+            plan.command.graph_payload, graph_schema=plan.command.graph_schema,
+        ).evidence
         selected = {p.evidence_ref_id for p in plan.proofs}
         evidence = tuple(e for e in introduced if e.evidence_ref_id in selected)
         return root, parsed, evidence, plan.proofs, plan.bindings
@@ -387,7 +400,7 @@ def _evidence_plan(
 
 def _compose(
     repository: NativeSourcePublicationRepository,
-    request: GovernedNativeSourcePublicationV1,
+    request: GovernedNativeSourcePublicationV1 | GovernedNativeSourcePublicationV2,
     domain: DomainContractDescriptor,
     profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
     *,
@@ -427,11 +440,17 @@ def _compose(
         expected_parent_revision_id=request.expected_parent_revision_id,
     )
     if request.aliases:
+        if isinstance(request, GovernedNativeSourcePublicationV2):
+            alias_request = ProspectiveAliasContributionV2(
+                contribution=request.contribution, aliases=request.aliases
+            )
+        else:
+            alias_request = ProspectiveAliasContributionV1(
+                contribution=request.contribution, aliases=request.aliases
+            )
         _, resolved, command = _plan_prospective_alias_contribution(
             parent=parent,
-            request=ProspectiveAliasContributionV1(
-                contribution=request.contribution, aliases=request.aliases
-            ),
+            request=alias_request,
             dispositions=request.dispositions,
             publication=identity,
             publication_id=request.publication_id,
@@ -456,10 +475,14 @@ def _compose(
     original_parent = repository.get_revision(request.space_id, request.expected_parent_revision_id)
     if original_parent is None:
         raise PersistenceIntegrityError("publication original parent disappeared")
-    old = decode_native_graph_payload(original_parent.graph_payload)
+    old = decode_native_graph_payload(
+        original_parent.graph_payload, graph_schema=original_parent.revision.graph_schema,
+    )
     old_assertions = {a.assertion_id: a for a in old.assertions}
     old_aliases = {a.alias_id: a for a in old.aliases}
-    child = decode_native_graph_payload(command.graph_payload)
+    child = decode_native_graph_payload(
+        command.graph_payload, graph_schema=command.graph_schema,
+    )
     for a in child.assertions:
         if old_assertions.get(a.assertion_id) != a:
             refs = a.metadata.evidence_ref_ids
@@ -481,7 +504,7 @@ def _compose(
 
 
 def make_receipt(
-    request: GovernedNativeSourcePublicationV1,
+    request: GovernedNativeSourcePublicationV1 | GovernedNativeSourcePublicationV2,
     plan: SourcePublicationPlan,
     publication: KnowledgePublicationReceipt,
 ) -> GovernedNativeSourcePublicationReceiptV1:
@@ -509,7 +532,7 @@ def make_receipt(
 
 def publication_plan(
     repository: NativeSourcePublicationRepository,
-    request: GovernedNativeSourcePublicationV1,
+    request: GovernedNativeSourcePublicationV1 | GovernedNativeSourcePublicationV2,
     domain: DomainContractDescriptor,
     profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
     *,
@@ -623,13 +646,13 @@ def preview_native_source_publication_evidence(
 def publish_governed_native_source_publication(
     *,
     repository: NativeSourcePublicationRepository,
-    request: GovernedNativeSourcePublicationV1,
+    request: GovernedNativeSourcePublicationV1 | GovernedNativeSourcePublicationV2,
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
     audience_labels: Sequence[str] = (),
 ) -> GovernedNativeSourcePublicationReceiptV1:
     request, domain, profile = snapshot_inputs(request, domain_contract, semantic_profile)
-    if type(request) is not GovernedNativeSourcePublicationV1:
+    if type(request) not in (GovernedNativeSourcePublicationV1, GovernedNativeSourcePublicationV2):
         _fail("source_publication_requires_governed_request")
     return repository.publish_governed_native_source_publication(
         request=request,
@@ -642,13 +665,13 @@ def publish_governed_native_source_publication(
 def recover_governed_native_source_publication(
     *,
     repository: NativeSourcePublicationRepository,
-    request: GovernedNativeSourcePublicationV1,
+    request: GovernedNativeSourcePublicationV1 | GovernedNativeSourcePublicationV2,
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
 ) -> GovernedNativeSourcePublicationReceiptV1 | None:
     """Privileged metadata only; host authorizes ownership BEFORE IO. Never retry."""
     request, domain, profile = snapshot_inputs(request, domain_contract, semantic_profile)
-    if type(request) is not GovernedNativeSourcePublicationV1:
+    if type(request) not in (GovernedNativeSourcePublicationV1, GovernedNativeSourcePublicationV2):
         _fail("source_publication_recovery_requires_governed_request")
     try:
         receipt = repository.get_native_source_publication_receipt(
@@ -724,9 +747,10 @@ def _support_reference(
         raise PersistenceIntegrityError("support lookup introducing child identity drift")
     # Repository get_revision owns ordinary envelope verification. Do not add
     # another whole-history hash pass to preparation.
-    evidence = {
-        e.evidence_ref_id: e for e in decode_native_graph_payload(child.graph_payload).evidence
-    }.get(proof.evidence_ref_id)
+    content = decode_native_graph_payload(
+        child.graph_payload, graph_schema=child.revision.graph_schema,
+    )
+    evidence = {e.evidence_ref_id: e for e in content.evidence}.get(proof.evidence_ref_id)
     if evidence is None or (
         evidence.source_revision_id,
         evidence.source_artifact_id,
