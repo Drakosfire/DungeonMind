@@ -8,17 +8,24 @@ from dataclasses import replace
 
 import pytest
 
-from dungeonmind.application.vnext._read_artifact import decode_read_artifact
+from dungeonmind.application.vnext._read_artifact import (
+    decode_read_artifact,
+    parse_verified_source_rows,
+)
 from dungeonmind.application.vnext._source_wire import (
     UnsupportedSourceWire,
     decode_source_wire,
     encode_source_wire,
 )
-from dungeonmind.application.vnext.builder import build_parsed_knowledge_revision
+from dungeonmind.application.vnext.builder import (
+    NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    build_parsed_knowledge_revision,
+)
 from dungeonmind.application.vnext.materialization import (
     decode_native_graph_payload,
     encode_native_graph_payload,
 )
+from dungeonmind.application.vnext.native_source_access import NativeParsedRevisionCache
 from dungeonmind.application.vnext.records import StoredKnowledgeRevision
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
@@ -334,3 +341,33 @@ def test_mutable_inspection_de_pools_every_occurrence():
     result["assertions"][0]["value"]["value"]["nested"].append("changed")
     assert result["assertions"][1]["metadata"]["domain_metadata"][0]["payload"]["approved"] is True
     assert result["assertions"][1]["value"]["value"]["nested"] == []
+
+
+def test_audience_graph_read_paths_reconstruct_the_same_pinned_revision():
+    payload = _payload()
+    for assertion in payload["assertions"]:
+        assertion["schema_version"] = "dm_assertion_v2"
+        assertion["metadata"].pop("standing")
+        assertion["metadata"]["lifecycle"] = "active"
+    for alias in payload["aliases"]:
+        alias["schema_version"] = "dm_identity_alias_v2"
+        alias.pop("standing")
+        alias["lifecycle"] = "retracted"
+        alias["visibility"] = {"kind": "public"}
+    revision = _make_base_revision().model_copy(update={
+        "graph_schema": NATIVE_AUDIENCE_GRAPH_SCHEMA,
+        "graph_payload_sha256": canonical_sha256(payload),
+    })
+    stored = StoredKnowledgeRevision.seal(revision, payload)
+
+    parsed = NativeParsedRevisionCache().parse(stored)
+    wire = encode_source_wire(stored)
+    assert decode_source_wire(wire, stored) == payload
+    assert decode_read_artifact(wire, stored) == parsed
+    assert parse_verified_source_rows(stored, stored.graph_payload) == parsed
+    assert all(a.metadata.lifecycle == "active" for a in parsed.assertions_by_id.values())
+    assert all(a.lifecycle == "retracted" for a in parsed.aliases_by_id.values())
+
+    payload["assertions"][0]["schema_version"] = "dm_assertion_v1"
+    with pytest.raises(PersistenceIntegrityError):
+        parse_verified_source_rows(stored, payload)

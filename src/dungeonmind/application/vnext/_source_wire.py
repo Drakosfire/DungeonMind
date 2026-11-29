@@ -19,10 +19,16 @@ from typing import Any
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
+from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
+from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA
 from .model import PARSED_REVISION_FORMAT_VERSION
 from .records import StoredKnowledgeRevision
 
 _FORMAT = "dm_native_source_wire_v1"
+_ASSERTION_SCHEMA_BY_GRAPH = {
+    NATIVE_VNEXT_GRAPH_SCHEMA: "dm_assertion_v1",
+    NATIVE_AUDIENCE_GRAPH_SCHEMA: "dm_assertion_v2",
+}
 _FIELDS = frozenset(
     {
         "format",
@@ -142,12 +148,15 @@ def _reference(table: list[Any], index: Any, used: set[int]) -> Any:
     return table[index]
 
 
-def _rows(packet: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any], bytes]]:
+def _rows(
+    packet: dict[str, Any], assertion_schema: str
+) -> Iterator[tuple[str, dict[str, Any], bytes]]:
     """Expand and hash exactly the same validated chunks, once per distinct text.
 
     Shared mutable JSON stays private until contract conversion freezes it. The
     wire-only inspection wrapper deep-copies its result before returning it.
     """
+    schema_wire = _text(assertion_schema)
     strings = packet["strings"]
     metadata = packet["metadata"]
     used_strings: set[int] = set()
@@ -191,7 +200,7 @@ def _rows(packet: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any], bytes]]
                     "assertion_id": aid,
                     "metadata": chunk(raw_meta),
                     "predicate": predicate,
-                    "schema_version": "dm_assertion_v1",
+                    "schema_version": assertion_schema,
                     "subject_entity_id": subject,
                     "value": chunk(raw_value),
                 }
@@ -203,7 +212,9 @@ def _rows(packet: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any], bytes]]
                         raw_meta.encode("utf-8"),
                         b',"predicate":',
                         quote(predicate),
-                        b',"schema_version":"dm_assertion_v1","subject_entity_id":',
+                        b',"schema_version":',
+                        schema_wire,
+                        b',"subject_entity_id":',
                         quote(subject),
                         b',"value":',
                         raw_value.encode("utf-8"),
@@ -226,7 +237,8 @@ def _expand(
         raise ValueError("wire source envelope mismatch")
     if packet["graph_sha256"] != source.graph_payload_sha256:
         raise ValueError("wire source graph mismatch")
-    if source.revision.graph_schema != "dm_vnext_graph_v1":
+    assertion_schema = _ASSERTION_SCHEMA_BY_GRAPH.get(source.revision.graph_schema)
+    if assertion_schema is None:
         raise ValueError("wire source graph schema mismatch")
     for key in ("strings", "metadata", "entities", "assertions", "aliases", "evidence"):
         if type(packet[key]) is not list:
@@ -269,7 +281,7 @@ def _expand(
 
     result: dict[str, Any] = {key: [] for key in ("aliases", "assertions", "entities", "evidence")}
     emit(b"{")
-    rows = iter(_rows(packet))
+    rows = iter(_rows(packet, assertion_schema))
     pending = next(rows, None)
     for index, key in enumerate(result):
         emit((b"," if index else b"") + _text(key) + b":[")
@@ -308,7 +320,8 @@ def encode_source_wire(source: StoredKnowledgeRevision) -> bytes:
     try:
         if set(payload) != _ROOT_FIELDS:
             raise ValueError("unsupported root fields")
-        if source.revision.graph_schema != "dm_vnext_graph_v1":
+        assertion_schema = _ASSERTION_SCHEMA_BY_GRAPH.get(source.revision.graph_schema)
+        if assertion_schema is None:
             raise ValueError("unsupported graph schema")
         if any(type(payload[key]) is not list for key in _ROOT_FIELDS):
             raise ValueError("unsupported source table")
@@ -323,7 +336,7 @@ def encode_source_wire(source: StoredKnowledgeRevision) -> bytes:
             if (
                 type(row) is not dict
                 or set(row) != _ASSERTION_FIELDS
-                or row["schema_version"] != "dm_assertion_v1"
+                or row["schema_version"] != assertion_schema
             ):
                 raise ValueError("unsupported assertion fields")
         strings: list[str] = []

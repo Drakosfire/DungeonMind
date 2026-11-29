@@ -24,6 +24,7 @@ from dungeonmind.domain.errors import PersistenceIntegrityError, PersistenceUnav
 from ._read_artifact import decode_read_artifact, parse_verified_source_rows
 from .admission import _contract_visibility_visible
 from .builder import (
+    NATIVE_AUDIENCE_GRAPH_SCHEMA,
     _build_parsed_knowledge_revision_from_records,
     build_parsed_knowledge_revision,
 )
@@ -174,7 +175,9 @@ def _parse_verified_revision(
 def _parse_revision(stored: StoredKnowledgeRevision) -> ParsedKnowledgeRevision:
     return build_parsed_knowledge_revision(
         revision=stored.revision,
-        decoded_content=decode_native_graph_payload(stored.graph_payload),
+        decoded_content=decode_native_graph_payload(
+            stored.graph_payload, graph_schema=stored.revision.graph_schema
+        ),
     )
 
 
@@ -249,7 +252,7 @@ def _verified_source_domain(
         | Callable[[DomainContractRef, SemanticProfileRef], DomainContractDescriptor]
     ),
 ) -> DomainContractDescriptor:
-    if revision.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA:
+    if revision.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}:
         raise KnowledgeReadContextIntegrityError("native source context is not a native revision")
     if callable(domain_contract):
         domain_contract = domain_contract(
@@ -307,7 +310,7 @@ def _validate_refresh_identity(context: NativeTextSourceAccessContext) -> None:
         or not context.revision_id.strip()
         or identity.space_id != context.space_id
         or identity.revision_id != context.revision_id
-        or identity.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA
+        or identity.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}
     ):
         raise KnowledgeReadContextIntegrityError("native source context identity mismatch")
 
