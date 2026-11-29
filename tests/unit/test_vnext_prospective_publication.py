@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from dungeonmind.application.vnext.authority import revision_from_command
+from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from dungeonmind.application.vnext.errors import (
     GovernedMaterializationIntegrityError,
     KnowledgePublicationIdempotencyConflictError,
@@ -16,6 +17,7 @@ from dungeonmind.application.vnext.errors import (
     ProspectivePublicationIntegrityError,
 )
 from dungeonmind.application.vnext.materialization import GovernedPublicationIdentity
+from dungeonmind.application.vnext.native_source_access import NativeParsedRevisionCache
 from dungeonmind.application.vnext.prospective import (
     allocate_prospective_result_id,
     get_prospective_publication,
@@ -37,6 +39,7 @@ from dungeonmind.contracts.vnext.prospective import (
     ProspectiveEntityRef,
     ProspectiveEntityRefValue,
     ProspectiveKnowledgeContribution,
+    ProspectiveKnowledgeContributionV2,
     ProspectiveResultBinding,
 )
 from dungeonmind.domain.canonical import canonical_sha256
@@ -745,3 +748,41 @@ def test_forged_planner_binding_rejected_before_publication(monkeypatch) -> None
     with pytest.raises(ProspectivePublicationIntegrityError):
         _publish(repo, parent, _contribution([_entity()]), _accepted("create-1"))
     assert (repo.get_head(SPACE), repo.head_events(SPACE)) == before
+
+
+def test_prospective_v2_publication_resolves_and_replays_saved_audience_claim():
+    repo = InMemoryKnowledgeRevisionRepository()
+    seed = genesis_command()
+    payload = seed.graph_payload
+    for assertion in payload["assertions"]:
+        assertion["schema_version"] = "dm_assertion_v2"
+        assertion["metadata"].pop("standing")
+        assertion["metadata"]["lifecycle"] = "active"
+    stored = repo.publish_revision(seed.model_copy(update={
+        "graph_schema": NATIVE_AUDIENCE_GRAPH_SCHEMA,
+        "graph_payload": payload,
+    }))
+    parent = NativeParsedRevisionCache().parse(stored)
+    envelope = _contribution([_entity(), _assertion()]).model_dump(mode="json")
+    envelope["schema_version"] = "dm_prospective_knowledge_contribution_v2"
+    metadata = envelope["items"][1]["metadata"]
+    metadata.pop("standing")
+    metadata["lifecycle"] = "active"
+    metadata["visibility"] = {"kind": "labels_any", "labels": ["lab:hidden"]}
+    contribution = ProspectiveKnowledgeContributionV2.model_validate(envelope)
+    dispositions = _accepted("create-1", "assert-1")
+
+    receipt = _publish(repo, parent, contribution, dispositions)
+    assert _publish(repo, parent, contribution, dispositions) == receipt
+    result = receipt.prospective_result
+    results_by_client = {item.client_op_id: item.durable_id for item in result.results}
+    published = repo.get_revision(parent.space_id, result.published_revision_id)
+    assert published.revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA
+    assertion = next(
+        item for item in published.graph_payload["assertions"]
+        if item["assertion_id"] == results_by_client["assertion-op"]
+    )
+    assert assertion["subject_entity_id"] == results_by_client["entity-op"]
+    assert assertion["metadata"]["visibility"] == metadata["visibility"]
+    assert assertion["metadata"]["lifecycle"] == "active"
+    assert "standing" not in assertion["metadata"]
