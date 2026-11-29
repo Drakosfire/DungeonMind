@@ -119,6 +119,23 @@ def commit_expected_parent(
                 command.graph_payload, graph_schema=command.graph_schema
             ),
         )
+    if actual_head_id is not None:
+        parent = read_revision(actual_head_id)
+        if parent is None or parent.revision.revision_id != actual_head_id:
+            raise PersistenceIntegrityError("publication parent revision is missing")
+        old_schema = parent.revision.graph_schema
+        new_schema = command.graph_schema
+        if old_schema != new_schema:
+            prefix = {
+                (NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA): "audience-migration:",
+                (NATIVE_AUDIENCE_GRAPH_SCHEMA, NATIVE_VNEXT_GRAPH_SCHEMA): "audience-rollback:",
+            }.get((old_schema, new_schema))
+            if (
+                prefix is None
+                or len(command.operation_ids) != 1
+                or not command.operation_ids[0].startswith(prefix)
+            ):
+                raise PersistenceIntegrityError("Graph schema differs from pinned parent")
     existing = read_revision(expected.revision_id)
     if existing is not None:
         verify_stored_revision(

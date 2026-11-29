@@ -367,6 +367,11 @@ def _validate_preconditions(
             expected_parent_revision_id=publication.expected_parent_revision_id,
             parent_revision_id=parent.revision_id,
         )
+    if any(
+        item.startswith(("audience-migration:", "audience-rollback:"))
+        for item in publication.operation_ids
+    ):
+        _fail("reserved_schema_transition_operation")
     if not publication.operation_ids:
         _fail("empty_operation_ids")
     if len(publication.operation_ids) != len(set(publication.operation_ids)):

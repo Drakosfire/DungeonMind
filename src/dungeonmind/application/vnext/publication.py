@@ -52,6 +52,11 @@ def publish_governed_materialization(
         raise KnowledgePublicationIntegrityError("payload_digest_mismatch")
     if command.parent_revision_id != command.expected_parent_revision_id:
         raise KnowledgePublicationIntegrityError("parent_binding_mismatch")
+    if any(
+        operation.startswith(("audience-migration:", "audience-rollback:"))
+        for operation in command.operation_ids
+    ):
+        raise KnowledgePublicationIntegrityError("reserved_schema_transition_operation")
     decoded = decode_native_graph_payload(
         command.graph_payload,
         graph_schema=command.graph_schema,

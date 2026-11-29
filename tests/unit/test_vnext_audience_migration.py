@@ -227,3 +227,35 @@ def test_v2_replay_cannot_activate_a_matching_malformed_row():
             advance_head=lambda head, event: changes.append((head, event)),
         )
     assert not changes
+
+
+@pytest.mark.parametrize("downgrade", [False, True])
+def test_ordinary_publication_cannot_change_the_pinned_graph_schema(downgrade):
+    domain, seed = _fixture()
+    repo = InMemoryKnowledgeRevisionRepository()
+    original = repo.publish_revision(seed)
+    _, plan = _plan(domain, seed)
+    if downgrade:
+        migrated = publish_audience_graph_migration(
+            repo,
+            space_id=seed.space_id,
+            expected_parent_revision_id=original.revision.revision_id,
+            domain_contract=domain,
+            publication_id="pub:authorized",
+            created_at=NOW,
+            gm_label=GM,
+            player_label=PLAYER,
+        )
+        head_id = migrated.published_revision_id
+        forged = seed
+    else:
+        head_id = original.revision.revision_id
+        forged = plan
+    forged = forged.model_copy(update={
+        "parent_revision_id": head_id,
+        "expected_parent_revision_id": head_id,
+        "operation_ids": ["op:ordinary"],
+    })
+    with pytest.raises(PersistenceIntegrityError, match="differs from pinned parent"):
+        repo.publish_revision(forged)
+    assert repo.get_head(seed.space_id).head_revision_id == head_id
