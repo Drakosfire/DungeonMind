@@ -11,12 +11,15 @@ from ..base import DungeonMindModel
 from .common import DomainMetadataEntry, NonBlankId, QualifiedTerm, Sha256Hex
 from .contribution import (
     ProposeAssertion,
+    ProposeAssertionV2,
     ProposeEntity,
     ProposeIdentityDecision,
+    ProposeIdentityDecisionV2,
     RetractAssertion,
     SupersedeAssertion,
+    SupersedeAssertionV2,
 )
-from .domain import AssertionMetadata, LiteralValue, TermRefValue
+from .domain import AssertionMetadata, AssertionMetadataV2, LiteralValue, TermRefValue
 from .publication import KnowledgePublicationReceipt
 
 
@@ -91,6 +94,52 @@ class ProspectiveKnowledgeContribution(DungeonMindModel):
 
     @model_validator(mode="after")
     def _unique_refs_and_items(self) -> ProspectiveKnowledgeContribution:
+        if len(self.source_refs) != len(set(self.source_refs)):
+            raise ValueError("source_refs must be unique")
+        item_ids = [item.item_id for item in self.items]
+        if len(item_ids) != len(set(item_ids)):
+            raise ValueError("item_id must be unique")
+        return self
+
+
+class ProspectiveCreateAssertionV2(DungeonMindModel):
+    kind: Literal["create_assertion"] = "create_assertion"
+    item_id: NonBlankId
+    client_op_id: NonBlankId
+    subject: EntityOperand
+    predicate: QualifiedTerm
+    value: ProspectiveAssertionValue
+    metadata: AssertionMetadataV2
+
+
+ProspectiveContributionItemV2 = Annotated[
+    ProposeEntity
+    | ProposeAssertionV2
+    | RetractAssertion
+    | SupersedeAssertionV2
+    | ProposeIdentityDecisionV2
+    | ProspectiveCreateEntity
+    | ProspectiveCreateAssertionV2,
+    Field(discriminator="kind"),
+]
+
+
+class ProspectiveKnowledgeContributionV2(DungeonMindModel):
+    schema_version: Literal["dm_prospective_knowledge_contribution_v2"] = (
+        "dm_prospective_knowledge_contribution_v2"
+    )
+    contribution_id: NonBlankId
+    space_id: NonBlankId
+    producer: NonBlankId
+    produced_at: datetime
+    source_refs: list[NonBlankId] = Field(default_factory=list)
+    status: NonBlankId
+    supersedes_contribution_id: NonBlankId | None = None
+    items: list[ProspectiveContributionItemV2] = Field(min_length=1)
+    diagnostics: list[DomainMetadataEntry] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _unique_refs_and_items(self) -> ProspectiveKnowledgeContributionV2:
         if len(self.source_refs) != len(set(self.source_refs)):
             raise ValueError("source_refs must be unique")
         item_ids = [item.item_id for item in self.items]

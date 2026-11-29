@@ -72,6 +72,8 @@ def test_audience_bundle_advertises_the_new_wire_records() -> None:
     assert set(contracts) == {
         "AssertionV2",
         "IdentityAliasV2",
+        "KnowledgeContributionV2",
+        "ProspectiveKnowledgeContributionV2",
         "ProjectionRequestV2",
         "ProjectionSnapshotV2",
     }
@@ -79,3 +81,63 @@ def test_audience_bundle_advertises_the_new_wire_records() -> None:
     metadata = contracts["AssertionV2"]["$defs"]["AssertionMetadataV2"]
     assert {"visibility", "lifecycle"} <= set(metadata["required"])
     assert "standing" not in metadata["properties"]
+
+
+def test_write_contracts_require_explicit_audience_and_reject_legacy_standing() -> None:
+    from pydantic import ValidationError
+
+    fields = {
+        "contribution_id": "contribution:one",
+        "space_id": "space:one",
+        "producer": "test",
+        "produced_at": "2026-11-28T00:00:00Z",
+        "status": "ready",
+    }
+    assertion = {
+        "kind": "create_assertion",
+        "item_id": "item:one",
+        "client_op_id": "op:one",
+        "subject": {"kind": "durable_entity", "entity_id": "entity:one"},
+        "predicate": "test:title",
+        "value": {"kind": "literal", "value": "Test room"},
+        "metadata": {
+            "visibility": {"kind": "public"},
+            "epistemic_basis": "asserted",
+            "claim_mode": "test:fact",
+            "temporal_scope": {"kind": "timeless"},
+            "lifecycle": "active",
+        },
+    }
+    parsed = vnext.ProspectiveKnowledgeContributionV2.model_validate(
+        {**fields, "items": [assertion]}
+    )
+    assert parsed.model_dump(mode="json")["items"][0]["metadata"] == {
+        "visibility": {"kind": "public"},
+        "epistemic_basis": "asserted",
+        "claim_mode": "test:fact",
+        "temporal_scope": {"kind": "timeless"},
+        "lifecycle": "active",
+        "scope": [],
+        "evidence_ref_ids": [],
+        "domain_metadata": [],
+    }
+    assertion["metadata"]["standing"] = "provisional"
+    with pytest.raises(ValidationError, match="standing"):
+        vnext.ProspectiveKnowledgeContributionV2.model_validate({**fields, "items": [assertion]})
+    alias_add = {
+        "kind": "propose_identity_decision",
+        "item_id": "item:alias",
+        "decision": {
+            "decision_id": "decision:alias",
+            "space_id": fields["space_id"],
+            "decision_kind": "alias_add",
+            "subject_entity_ids": ["entity:one"],
+            "alias": "The Architect",
+            "status": "active",
+            "created_at": fields["produced_at"],
+        },
+    }
+    with pytest.raises(ValidationError, match="alias_visibility is required"):
+        vnext.KnowledgeContributionV2.model_validate({**fields, "items": [alias_add]})
+    alias_add["alias_visibility"] = {"kind": "labels_any", "labels": ["test:gm"]}
+    vnext.KnowledgeContributionV2.model_validate({**fields, "items": [alias_add]})
