@@ -17,8 +17,9 @@ from dungeonmind.contracts.vnext.knowledge import (
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 from dungeonmind.domain.errors import ImmutableRevisionConflictError, PersistenceIntegrityError
 
+from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
 from .errors import KnowledgeStaleParentRevisionError
-from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA
+from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
 from .records import KnowledgeHeadEvent, StoredKnowledgeRevision
 from .revision_ids import compute_knowledge_revision_id
 
@@ -97,8 +98,8 @@ def commit_expected_parent(
     advance_head: Callable[[KnowledgeHead, KnowledgeHeadEvent], None],
 ) -> StoredKnowledgeRevision:
     """Compare expected parent to the locked head, then insert and advance."""
-    if command.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA:
-        raise PersistenceIntegrityError(f"native publication requires {NATIVE_VNEXT_GRAPH_SCHEMA}")
+    if command.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}:
+        raise PersistenceIntegrityError("publication requires a supported native Graph schema")
     expected = revision_from_command(command)
     head = read_head()
     actual_head_id = None if head is None else head.head_revision_id
@@ -110,6 +111,13 @@ def commit_expected_parent(
             space_id=command.space_id,
             expected_parent_revision_id=command.expected_parent_revision_id,
             actual_head_revision_id=actual_head_id,
+        )
+    if command.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA:
+        build_parsed_knowledge_revision(
+            expected,
+            decoded_content=decode_native_graph_payload(
+                command.graph_payload, graph_schema=command.graph_schema
+            ),
         )
     existing = read_revision(expected.revision_id)
     if existing is not None:

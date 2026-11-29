@@ -1,9 +1,17 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from dungeonmind.application.vnext.audience_migration import plan_audience_graph_migration
-from dungeonmind.application.vnext.authority import revision_from_command
+from dungeonmind.application.vnext.audience_migration import (
+    plan_audience_graph_migration,
+    publish_audience_graph_migration,
+    rollback_audience_graph_migration,
+)
+from dungeonmind.application.vnext.authority import commit_expected_parent, revision_from_command
+from dungeonmind.application.vnext.errors import (
+    GovernedMaterializationIntegrityError,
+    KnowledgeStaleParentRevisionError,
+)
 from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
 from dungeonmind.application.vnext.native_source_access import NativeParsedRevisionCache
 from dungeonmind.application.vnext.records import StoredKnowledgeRevision
@@ -11,6 +19,7 @@ from dungeonmind.contracts.vnext.common import KnowledgeStanding
 from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
 from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.infrastructure.memory.vnext_knowledge import InMemoryKnowledgeRevisionRepository
 from tests.unit.test_vnext_entity_reads import _lab_contract
 from tests.unit.test_vnext_parsed_knowledge_revision import _make_base_revision
 from tests.unit.test_vnext_source_wire import _payload
@@ -139,3 +148,82 @@ def test_unrepresentable_audience_is_rejected_without_widening_access():
     )
     with pytest.raises(PersistenceIntegrityError, match="cannot represent"):
         _plan(domain, seed)
+
+
+@pytest.mark.parametrize("intervening_write", [False, True])
+def test_migration_and_rollback_use_exact_head_cas(intervening_write):
+    domain, seed = _fixture()
+    repo = InMemoryKnowledgeRevisionRepository()
+    original = repo.publish_revision(seed)
+    space_id = original.revision.space_id
+    publish = dict(
+        space_id=space_id,
+        expected_parent_revision_id=original.revision.revision_id,
+        domain_contract=domain,
+        publication_id="pub:migrate",
+        created_at=NOW + timedelta(seconds=1),
+        gm_label=GM,
+        player_label=PLAYER,
+    )
+    migrated = publish_audience_graph_migration(repo, **publish)
+    assert publish_audience_graph_migration(repo, **publish) == migrated
+    assert repo.get_head(space_id).head_revision_id == migrated.published_revision_id
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        publish_audience_graph_migration(repo, **{**publish, "publication_id": "pub:stale"})
+
+    rollback = dict(
+        space_id=space_id,
+        migration_publication_id="pub:migrate",
+        publication_id="pub:rollback",
+        created_at=NOW + timedelta(seconds=2),
+    )
+    if intervening_write:
+        head_id = migrated.published_revision_id
+        stored = repo.get_revision(space_id, head_id)
+        later = repo.publish_revision(
+            seed.model_copy(
+                update={
+                    "parent_revision_id": head_id,
+                    "expected_parent_revision_id": head_id,
+                    "operation_ids": ["op:new"],
+                    "graph_schema": stored.revision.graph_schema,
+                    "graph_payload": stored.graph_payload,
+                }
+            )
+        )
+        with pytest.raises(KnowledgeStaleParentRevisionError):
+            rollback_audience_graph_migration(repo, **rollback)
+        assert repo.get_head(space_id).head_revision_id == later.revision.revision_id
+    else:
+        restored = rollback_audience_graph_migration(repo, **rollback)
+        assert rollback_audience_graph_migration(repo, **rollback) == restored
+        assert repo.get_head(space_id).head_revision_id == restored.published_revision_id
+        assert restored.expected_parent_revision_id == migrated.published_revision_id
+        assert restored.graph_payload_sha256 == original.graph_payload_sha256
+        restored_revision = repo.get_revision(space_id, restored.published_revision_id)
+        assert restored_revision.graph_payload == original.graph_payload
+        assert repo.get_revision(space_id, original.revision.revision_id) == original
+        assert repo.get_revision(
+            space_id, migrated.published_revision_id
+        ).revision.graph_schema != (original.revision.graph_schema)
+        assert publish_audience_graph_migration(repo, **publish) == migrated
+        assert repo.get_head(space_id).head_revision_id == restored.published_revision_id
+
+
+def test_v2_replay_cannot_activate_a_matching_malformed_row():
+    domain, seed = _fixture()
+    parent, plan = _plan(domain, seed)
+    plan.graph_payload["assertions"][0]["metadata"]["lifecycle"] = "unrecognized"
+    existing = StoredKnowledgeRevision.seal(revision_from_command(plan), plan.graph_payload)
+    repo = InMemoryKnowledgeRevisionRepository()
+    repo.publish_revision(seed)
+    changes = []
+    with pytest.raises(GovernedMaterializationIntegrityError):
+        commit_expected_parent(
+            plan,
+            read_head=lambda: repo.get_head(parent.revision.space_id),
+            read_revision=lambda _: existing,
+            insert_revision=changes.append,
+            advance_head=lambda head, event: changes.append((head, event)),
+        )
+    assert not changes
