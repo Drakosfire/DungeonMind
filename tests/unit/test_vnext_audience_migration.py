@@ -7,8 +7,11 @@ from dungeonmind.application.vnext.audience_migration import (
     publish_audience_graph_migration,
     rollback_audience_graph_migration,
 )
-from dungeonmind.application.vnext.authority import revision_from_command
-from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
+from dungeonmind.application.vnext.authority import commit_expected_parent, revision_from_command
+from dungeonmind.application.vnext.errors import (
+    GovernedMaterializationIntegrityError,
+    KnowledgeStaleParentRevisionError,
+)
 from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
 from dungeonmind.application.vnext.native_source_access import NativeParsedRevisionCache
 from dungeonmind.application.vnext.records import StoredKnowledgeRevision
@@ -205,3 +208,22 @@ def test_migration_and_rollback_use_exact_head_cas(intervening_write):
         ).revision.graph_schema != (original.revision.graph_schema)
         assert publish_audience_graph_migration(repo, **publish) == migrated
         assert repo.get_head(space_id).head_revision_id == restored.published_revision_id
+
+
+def test_v2_replay_cannot_activate_a_matching_malformed_row():
+    domain, seed = _fixture()
+    parent, plan = _plan(domain, seed)
+    plan.graph_payload["assertions"][0]["metadata"]["lifecycle"] = "unrecognized"
+    existing = StoredKnowledgeRevision.seal(revision_from_command(plan), plan.graph_payload)
+    repo = InMemoryKnowledgeRevisionRepository()
+    repo.publish_revision(seed)
+    changes = []
+    with pytest.raises(GovernedMaterializationIntegrityError):
+        commit_expected_parent(
+            plan,
+            read_head=lambda: repo.get_head(parent.revision.space_id),
+            read_revision=lambda _: existing,
+            insert_revision=changes.append,
+            advance_head=lambda head, event: changes.append((head, event)),
+        )
+    assert not changes

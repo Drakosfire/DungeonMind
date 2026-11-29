@@ -112,6 +112,13 @@ def commit_expected_parent(
             expected_parent_revision_id=command.expected_parent_revision_id,
             actual_head_revision_id=actual_head_id,
         )
+    if command.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA:
+        build_parsed_knowledge_revision(
+            expected,
+            decoded_content=decode_native_graph_payload(
+                command.graph_payload, graph_schema=command.graph_schema
+            ),
+        )
     existing = read_revision(expected.revision_id)
     if existing is not None:
         verify_stored_revision(
@@ -134,13 +141,6 @@ def commit_expected_parent(
             ),
         )
         return existing
-    if command.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA:
-        build_parsed_knowledge_revision(
-            expected,
-            decoded_content=decode_native_graph_payload(
-                command.graph_payload, graph_schema=command.graph_schema
-            ),
-        )
     stored = StoredKnowledgeRevision.seal(expected, command.graph_payload)
     insert_revision(stored)
     advance_head(
