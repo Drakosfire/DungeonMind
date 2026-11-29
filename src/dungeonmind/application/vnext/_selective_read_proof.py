@@ -21,6 +21,7 @@ from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from ._read_artifact import parse_verified_source_rows
+from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA
 from .records import ParsedEntityRefValue, StoredKnowledgeRevision
 
@@ -71,7 +72,7 @@ def build_selective_read_projection(stored: StoredKnowledgeRevision) -> Selectiv
     """Derive the published rows and their seals from one verified revision."""
     revision = stored.revision
     if (
-        revision.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA
+        revision.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}
         or revision.graph_payload_sha256 != stored.graph_payload_sha256
     ):
         raise PersistenceIntegrityError("selective proof requires an exact native revision")

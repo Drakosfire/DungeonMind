@@ -23,7 +23,7 @@ from dungeonmind.application.vnext.neighborhood import (
 from dungeonmind.application.vnext.ports import NativeTextSourceView
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor, SemanticProfileDescriptorV2
-from dungeonmind.contracts.vnext.projection import ProjectionRequest
+from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from ._selective_revision import _fetch, _load_activation
@@ -34,7 +34,7 @@ from .vnext_sources import PostgresNativeSourceEvidenceRepository
 def read_selective_neighborhood(
     database: PostgresDatabase,
     *,
-    request: ProjectionRequest,
+    request: ProjectionRequest | ProjectionRequestV2,
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2,
     domain_policy: DomainAdmissionPolicy,
@@ -69,7 +69,7 @@ class SelectiveNeighborhoodRead:
 def open_selective_neighborhood(
     database: PostgresDatabase,
     *,
-    request: ProjectionRequest,
+    request: ProjectionRequest | ProjectionRequestV2,
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2,
     domain_policy: DomainAdmissionPolicy,

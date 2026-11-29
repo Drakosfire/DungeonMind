@@ -57,7 +57,7 @@ from dungeonmind.contracts.vnext.domain import (
     SemanticProfileDescriptorV2,
 )
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
-from dungeonmind.contracts.vnext.projection import ProjectionRequest
+from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError, PersistenceUnavailableError
 
 from ._selective_fact_cache import Fact, SelectiveFactCache
@@ -173,7 +173,7 @@ class SelectiveQueryRead:
         connection: Connection[Any],
         revision: KnowledgeRevision,
         proof: SelectiveReadProof,
-        request: ProjectionRequest,
+        request: ProjectionRequest | ProjectionRequestV2,
         domain_contract: DomainContractDescriptor,
         semantic_profile: SemanticProfileDescriptorV2,
         domain_policy: DomainAdmissionPolicy,
@@ -341,7 +341,9 @@ class SelectiveQueryRead:
         )
         inputs = {name: [] for name in ("assertions", "aliases", "entities", "evidence")}
         inputs[family] = rows
-        decoded = _decode_authenticated_fact_rows(inputs)
+        decoded = _decode_authenticated_fact_rows(
+            inputs, graph_schema=self._revision.graph_schema
+        )
         if decoded is None:
             raise PersistenceIntegrityError("selective query facts are invalid")
         verified = {getattr(record, key_field): record for record in getattr(decoded, family)}
@@ -402,7 +404,7 @@ class SelectiveQueryRead:
 def open_selective_query(
     database: PostgresDatabase,
     *,
-    request: ProjectionRequest,
+    request: ProjectionRequest | ProjectionRequestV2,
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2,
     domain_policy: DomainAdmissionPolicy,
@@ -442,7 +444,7 @@ def open_selective_query(
 def open_selective_source_query(
     repository: PostgresNativeSourceEvidenceRepository,
     *,
-    request: ProjectionRequest,
+    request: ProjectionRequest | ProjectionRequestV2,
     resolve_descriptors: Callable[
         [DomainContractRef, SemanticProfileRef],
         tuple[DomainContractDescriptor, SemanticProfileDescriptorV2],
