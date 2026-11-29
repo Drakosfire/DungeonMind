@@ -84,6 +84,7 @@ from .native_source import (
 from .native_source_publication import (
     GovernedNativeSourcePublicationReceiptV1,
     GovernedNativeSourcePublicationV1,
+    GovernedNativeSourcePublicationV2,
     NativeSourcePublicationBasisV1,
     NativeSourcePublicationExistingSupportV1,
     NativeSourcePublicationNewIntervalsV1,
@@ -166,6 +167,7 @@ __all__ = [
     "FocusRef",
     "GovernedNativeSourcePublicationReceiptV1",
     "GovernedNativeSourcePublicationV1",
+    "GovernedNativeSourcePublicationV2",
     "IdentityAlias",
     "IdentityAliasV2",
     "IdentityDecisionKind",

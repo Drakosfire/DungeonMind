@@ -71,6 +71,7 @@ def test_audience_bundle_advertises_the_new_wire_records() -> None:
     }
     assert set(contracts) == {
         "AssertionV2",
+        "GovernedNativeSourcePublicationV2",
         "IdentityAliasV2",
         "KnowledgeContributionV2",
         "ProspectiveAliasContributionV2",

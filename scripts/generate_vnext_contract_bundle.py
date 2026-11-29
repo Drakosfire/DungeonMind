@@ -25,6 +25,7 @@ def public_contract_models(revision: str) -> tuple[type, ...]:
         "v1": vnext.PUBLIC_CONTRACT_MODELS,
         "v2": (
             vnext.AssertionV2,
+            vnext.GovernedNativeSourcePublicationV2,
             vnext.IdentityAliasV2,
             vnext.KnowledgeContributionV2,
             vnext.ProspectiveAliasContributionV2,
