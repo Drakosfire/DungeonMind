@@ -18,7 +18,9 @@ from .common import (
 )
 from .contribution import ContributionDisposition
 from .prospective import (
-    ProspectiveKnowledgeContribution, ProspectiveKnowledgeContributionV2, ProspectiveResultBinding,
+    ProspectiveKnowledgeContribution,
+    ProspectiveKnowledgeContributionV2,
+    ProspectiveResultBinding,
 )
 from .publication import KnowledgePublicationReceipt
 

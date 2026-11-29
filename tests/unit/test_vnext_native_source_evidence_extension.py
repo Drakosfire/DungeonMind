@@ -475,10 +475,11 @@ def test_extension_contract_artifact_is_reproducible():
 
 
 def governed_extension(repo, root, *, domain=None):
-    from dungeonmind.application.vnext.native_source_admission import allocate_native_source_id
     from dungeonmind.application.vnext.audience_migration import publish_audience_graph_migration
+    from dungeonmind.application.vnext.native_source_admission import allocate_native_source_id
     from dungeonmind.contracts.vnext.native_source import (
-        GovernedNativeSourceEvidenceExtensionV1, GovernedNativeSourceEvidenceExtensionV2,
+        GovernedNativeSourceEvidenceExtensionV1,
+        GovernedNativeSourceEvidenceExtensionV2,
     )
 
     stored = seed_semantic_content(repo, root)

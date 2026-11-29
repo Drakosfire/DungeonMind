@@ -299,7 +299,10 @@ def _reconstruct_extension_plan(
         created_at=request.created_at,
     )
     result_bindings = None
-    if isinstance(request, (GovernedNativeSourceEvidenceExtensionV1, GovernedNativeSourceEvidenceExtensionV2)):
+    if isinstance(
+        request,
+        (GovernedNativeSourceEvidenceExtensionV1, GovernedNativeSourceEvidenceExtensionV2),
+    ):
         parsed_parent = build_parsed_knowledge_revision(
             revision=parent.revision,
             decoded_content=content,
