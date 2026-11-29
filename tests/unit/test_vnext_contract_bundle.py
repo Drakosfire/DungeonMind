@@ -3,7 +3,6 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from scripts.generate_vnext_contract_bundle import make_bundle
 
 from dungeonmind.contracts import vnext
