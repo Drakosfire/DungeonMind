@@ -34,7 +34,7 @@ from tests.unit.test_vnext_governed_materialization import (
 )
 
 
-def fixture(repository=None, *, current_override=None, payload=None):
+def fixture(repository=None, *, current_override=None, payload=None, audience=False):
     repo = repository or InMemoryKnowledgeRevisionRepository()
     domain, current = _lab_descriptors()
     current = current_override or current
@@ -61,6 +61,19 @@ def fixture(repository=None, *, current_override=None, payload=None):
             )
         }
     )
+    if audience:
+        from copy import deepcopy
+
+        from dungeonmind.application.vnext.materialization import NATIVE_AUDIENCE_GRAPH_SCHEMA
+
+        audience_payload = deepcopy(command.graph_payload)
+        for assertion in audience_payload["assertions"]:
+            assertion["schema_version"] = "dm_assertion_v2"
+            assert assertion["metadata"].pop("standing") == "established"
+            assertion["metadata"]["lifecycle"] = "active"
+        command = command.model_copy(update={
+            "graph_schema": NATIVE_AUDIENCE_GRAPH_SCHEMA, "graph_payload": audience_payload,
+        })
     parent = repo.publish_publication(command, "init")
     request = KnowledgeProfileTransitionV1(
         space_id=SPACE,
@@ -368,3 +381,16 @@ def test_reusing_publication_id_for_later_parent_and_target_conflicts():
         transition(f, request=request, current_profile=f.target, target_profile=third)
     assert f.repo.get_head(SPACE) == before
     assert f.repo.get_publication_receipt(SPACE, request.publication_id) == first
+
+
+
+def test_audience_profile_transition_preserves_exact_payload_and_replays():
+    f = fixture(audience=True)
+    before = f.repo.get_revision(SPACE, f.parent.published_revision_id)
+    receipt = transition(f)
+    child = f.repo.get_revision(SPACE, receipt.published_revision_id)
+    assert child.revision.graph_schema == before.revision.graph_schema
+    assert child.revision.semantic_profile_ref == f.request.to_profile_ref
+    assert child.graph_payload == before.graph_payload
+    assert transition(f) == receipt
+    assert len(f.repo.head_events(SPACE)) == 2

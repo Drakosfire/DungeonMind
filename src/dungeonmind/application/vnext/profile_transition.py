@@ -19,7 +19,11 @@ from .admission import domain_declaration_passes, semantic_profile_passes
 from .authority import revision_from_command, verify_stored_revision
 from .builder import build_parsed_knowledge_revision
 from .errors import KnowledgeProfileTransitionIntegrityError
-from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
+from .materialization import (
+    NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    NATIVE_VNEXT_GRAPH_SCHEMA,
+    decode_native_graph_payload,
+)
 from .ports import KnowledgeRevisionRepository
 from .publication import _publish_validated_command
 
@@ -115,7 +119,8 @@ def transition_knowledge_semantic_profile(
     if (
         parent.revision.space_id != request.space_id
         or parent.revision.revision_id != request.expected_parent_revision_id
-        or parent.revision.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA
+        or parent.revision.graph_schema
+        not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}
         or parent.revision.domain_contract_ref != domain_ref
         or parent.revision.semantic_profile_ref != request.from_profile_ref
     ):
@@ -134,7 +139,9 @@ def transition_knowledge_semantic_profile(
     )
     child = build_parsed_knowledge_revision(
         revision=revision_from_command(command),
-        decoded_content=decode_native_graph_payload(command.graph_payload),
+        decoded_content=decode_native_graph_payload(
+            command.graph_payload, graph_schema=command.graph_schema
+        ),
     )
     for assertion in child.assertions_by_id.values():
         if (
