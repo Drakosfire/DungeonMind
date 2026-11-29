@@ -9,11 +9,14 @@ from typing import Any, Literal, NoReturn
 from dungeonmind.contracts.vnext.contribution import (
     ContributionDisposition,
     KnowledgeContribution,
+    KnowledgeContributionV2,
     ProposeAssertion,
+    ProposeAssertionV2,
     ProposeEntity,
 )
 from dungeonmind.contracts.vnext.domain import (
     Assertion,
+    AssertionV2,
     DomainContractDescriptor,
     Entity,
     EntityRefValue,
@@ -24,10 +27,12 @@ from dungeonmind.contracts.vnext.prospective import (
     DurableEntityRef,
     KnowledgeProspectivePublication,
     ProspectiveCreateAssertion,
+    ProspectiveCreateAssertionV2,
     ProspectiveCreateEntity,
     ProspectiveEntityRef,
     ProspectiveEntityRefValue,
     ProspectiveKnowledgeContribution,
+    ProspectiveKnowledgeContributionV2,
     ProspectiveResultBinding,
 )
 from dungeonmind.contracts.vnext.source import EvidenceRefV3
@@ -77,7 +82,7 @@ def _find_allocated_id(value: Any, allocated_ids: set[str]) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class ResolvedProspectiveContribution:
-    canonical_contribution: KnowledgeContribution
+    canonical_contribution: KnowledgeContribution | KnowledgeContributionV2
     committed_result_bindings: tuple[ProspectiveResultBinding, ...]
     prospective_request_sha256: str
 
@@ -162,7 +167,7 @@ def validate_prospective_result_absent_from_parent(
 
 def resolve_prospective_contribution(
     *,
-    prospective_contribution: ProspectiveKnowledgeContribution,
+    prospective_contribution: ProspectiveKnowledgeContribution | ProspectiveKnowledgeContributionV2,
     dispositions: Sequence[ContributionDisposition],
     publication_id: str,
     publication: GovernedPublicationIdentity,
@@ -189,10 +194,15 @@ def resolve_prospective_contribution(
         )
     disposition_by_item = {item.item_id: item.disposition for item in dispositions}
 
-    producers: dict[str, ProspectiveCreateEntity | ProspectiveCreateAssertion] = {}
+    producers: dict[
+        str, ProspectiveCreateEntity | ProspectiveCreateAssertion | ProspectiveCreateAssertionV2
+    ] = {}
     allocated: dict[str, str] = {}
     for item in items:
-        if not isinstance(item, (ProspectiveCreateEntity, ProspectiveCreateAssertion)):
+        if not isinstance(
+            item,
+            (ProspectiveCreateEntity, ProspectiveCreateAssertion, ProspectiveCreateAssertionV2),
+        ):
             continue
         if item.client_op_id in producers:
             _fail("duplicate_client_op_id", client_op_id=item.client_op_id)
@@ -264,7 +274,7 @@ def resolve_prospective_contribution(
                         durable_id=durable_id,
                     )
                 )
-        elif isinstance(item, ProspectiveCreateAssertion):
+        elif isinstance(item, (ProspectiveCreateAssertion, ProspectiveCreateAssertionV2)):
             durable_id = allocated[item.client_op_id]
             if accepted and durable_id in parent.assertions_by_id:
                 _fail("identity_allocation_collision", durable_id=durable_id)
@@ -276,18 +286,32 @@ def resolve_prospective_contribution(
                 )
             else:
                 resolved_value = value
-            canonical_items.append(
-                ProposeAssertion(
-                    item_id=item.item_id,
-                    assertion=Assertion(
-                        assertion_id=durable_id,
-                        subject_entity_id=subject_id,
-                        predicate=item.predicate,
-                        value=resolved_value,
-                        metadata=item.metadata,
-                    ),
+            if isinstance(item, ProspectiveCreateAssertionV2):
+                canonical_items.append(
+                    ProposeAssertionV2(
+                        item_id=item.item_id,
+                        assertion=AssertionV2(
+                            assertion_id=durable_id,
+                            subject_entity_id=subject_id,
+                            predicate=item.predicate,
+                            value=resolved_value,
+                            metadata=item.metadata,
+                        ),
+                    )
                 )
-            )
+            else:
+                canonical_items.append(
+                    ProposeAssertion(
+                        item_id=item.item_id,
+                        assertion=Assertion(
+                            assertion_id=durable_id,
+                            subject_entity_id=subject_id,
+                            predicate=item.predicate,
+                            value=resolved_value,
+                            metadata=item.metadata,
+                        ),
+                    )
+                )
             if accepted:
                 bindings.append(
                     ProspectiveResultBinding(
@@ -306,7 +330,12 @@ def resolve_prospective_contribution(
                 )
             canonical_items.append(item)
 
-    canonical = KnowledgeContribution(
+    contribution_model = (
+        KnowledgeContributionV2
+        if isinstance(prospective_contribution, ProspectiveKnowledgeContributionV2)
+        else KnowledgeContribution
+    )
+    canonical = contribution_model(
         contribution_id=prospective_contribution.contribution_id,
         space_id=prospective_contribution.space_id,
         producer=prospective_contribution.producer,
@@ -344,7 +373,7 @@ def resolve_prospective_contribution(
 def _plan_prospective_publication(
     *,
     parent: ParsedKnowledgeRevision,
-    prospective_contribution: ProspectiveKnowledgeContribution,
+    prospective_contribution: ProspectiveKnowledgeContribution | ProspectiveKnowledgeContributionV2,
     dispositions: Sequence[ContributionDisposition],
     publication: GovernedPublicationIdentity,
     publication_id: str,
@@ -385,7 +414,7 @@ def _plan_prospective_publication(
 def publish_prospective_contribution(
     *,
     parent: ParsedKnowledgeRevision,
-    prospective_contribution: ProspectiveKnowledgeContribution,
+    prospective_contribution: ProspectiveKnowledgeContribution | ProspectiveKnowledgeContributionV2,
     dispositions: Sequence[ContributionDisposition],
     publication: GovernedPublicationIdentity,
     publication_id: str,
