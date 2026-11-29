@@ -119,6 +119,7 @@ def test_write_contracts_require_explicit_audience_and_reject_legacy_standing() 
         "claim_mode": "test:fact",
         "temporal_scope": {"kind": "timeless"},
         "lifecycle": "active",
+        "explicit_release_allowed": True,
         "scope": [],
         "evidence_ref_ids": [],
         "domain_metadata": [],

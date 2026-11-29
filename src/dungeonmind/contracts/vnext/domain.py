@@ -191,6 +191,7 @@ class AssertionMetadataV2(DungeonMindModel):
     epistemic_basis: EpistemicBasis
     claim_mode: QualifiedTerm
     lifecycle: Literal["active", "retracted"]
+    explicit_release_allowed: bool = True
     evidence_ref_ids: list[NonBlankId] = Field(default_factory=list)
     temporal_scope: TemporalScope = Field(discriminator="kind")
     domain_metadata: list[DomainMetadataEntry] = Field(default_factory=list)

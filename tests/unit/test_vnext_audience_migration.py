@@ -116,6 +116,7 @@ def test_pinned_child_preserves_graph_data_and_effective_role_access(standing, v
     assert before.metadata.claim_mode == after.metadata.claim_mode
     assert before.metadata.epistemic_basis == after.metadata.epistemic_basis
     assert after.metadata.standing is None
+    assert after.metadata.explicit_release_allowed == (standing == KnowledgeStanding.ESTABLISHED)
     assert alias.visibility is not None
     assert alias.evidence_ref_ids == old.aliases_by_id[alias_id].evidence_ref_ids
     for audience in (frozenset({GM}), frozenset({PLAYER}), frozenset({GM, PLAYER})):

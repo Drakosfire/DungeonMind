@@ -85,6 +85,7 @@ def plan_audience_graph_migration(
                 raise PersistenceIntegrityError("provisional visibility uses undeclared labels")
             metadata["visibility"] = _intersect_gm(visibility, gm_label).model_dump(mode="json")
         metadata["lifecycle"] = "retracted" if standing == KnowledgeStanding.RETRACTED else "active"
+        metadata["explicit_release_allowed"] = standing == KnowledgeStanding.ESTABLISHED
         assertion["schema_version"] = "dm_assertion_v2"
     for alias in payload["aliases"]:
         standing = IdentityAlias.model_validate(alias).standing

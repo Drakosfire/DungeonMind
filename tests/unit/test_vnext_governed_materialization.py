@@ -1385,15 +1385,16 @@ def test_v3_authored_predicate_namespace_publishes_without_opening_other_terms()
 
 
 def test_materialize_v2_writes_and_retraction_use_explicit_policy():
-    def assertion(assertion_id, value):
+    def assertion(assertion_id, value, *, release_allowed=True):
         payload = _literal(assertion_id, "ent:alice", value).model_dump(mode="json")
         payload["schema_version"] = "dm_assertion_v2"
         payload["metadata"].pop("standing")
         payload["metadata"]["lifecycle"] = "active"
+        payload["metadata"]["explicit_release_allowed"] = release_allowed
         return AssertionV2.model_validate(payload)
 
     parent = _parent(
-        assertions=[assertion("asrt:previous", "Former title")],
+        assertions=[assertion("asrt:previous", "Former title", release_allowed=False)],
         graph_schema=NATIVE_AUDIENCE_GRAPH_SCHEMA,
     )
     alias = ProposeIdentityDecisionV2.model_validate({
@@ -1432,6 +1433,7 @@ def test_materialize_v2_writes_and_retraction_use_explicit_policy():
     assert result.command.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA
     assertions = {item["assertion_id"]: item for item in result.graph_payload["assertions"]}
     assert assertions["asrt:previous"]["metadata"]["lifecycle"] == "retracted"
+    assert assertions["asrt:previous"]["metadata"]["explicit_release_allowed"] is False
     assert assertions["asrt:previous"]["metadata"]["evidence_ref_ids"] == ["ev:lab"]
     assert assertions["asrt:current"]["metadata"]["lifecycle"] == "active"
     assert all("standing" not in item["metadata"] for item in assertions.values())
