@@ -8,7 +8,14 @@ from pydantic import Field, field_validator, model_validator
 
 from ..base import DungeonMindModel
 from ..semantic_profile import SemanticProfileRef
-from .common import KnowledgeStanding, NonBlankId, Sha256Hex, _json_value, _unique
+from .common import (
+    KnowledgeStanding,
+    NonBlankId,
+    Sha256Hex,
+    VisibilityRequirement,
+    _json_value,
+    _unique,
+)
 from .domain import DomainContractRef
 
 
@@ -44,6 +51,17 @@ class IdentityAlias(DungeonMindModel):
     alias_text: NonBlankId
     evidence_ref_ids: list[NonBlankId] = Field(default_factory=list)
     standing: KnowledgeStanding
+    _ids = field_validator("evidence_ref_ids")(_unique)
+
+
+class IdentityAliasV2(DungeonMindModel):
+    schema_version: Literal["dm_identity_alias_v2"] = "dm_identity_alias_v2"
+    alias_id: NonBlankId
+    entity_id: NonBlankId
+    alias_text: NonBlankId
+    evidence_ref_ids: list[NonBlankId] = Field(default_factory=list)
+    visibility: VisibilityRequirement = Field(discriminator="kind")
+    lifecycle: Literal["active", "retracted"]
     _ids = field_validator("evidence_ref_ids")(_unique)
 
 

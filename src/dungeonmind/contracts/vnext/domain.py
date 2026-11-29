@@ -181,3 +181,30 @@ class Assertion(DungeonMindModel):
     predicate: QualifiedTerm
     value: EntityRefValue | LiteralValue | TermRefValue = Field(discriminator="kind")
     metadata: AssertionMetadata
+
+
+class AssertionMetadataV2(DungeonMindModel):
+    """Audience and lifecycle are independent of the epistemic claim."""
+
+    scope: list[ScopeBinding] = Field(default_factory=list)
+    visibility: VisibilityRequirement = Field(discriminator="kind")
+    epistemic_basis: EpistemicBasis
+    claim_mode: QualifiedTerm
+    lifecycle: Literal["active", "retracted"]
+    evidence_ref_ids: list[NonBlankId] = Field(default_factory=list)
+    temporal_scope: TemporalScope = Field(discriminator="kind")
+    domain_metadata: list[DomainMetadataEntry] = Field(default_factory=list)
+
+    @field_validator("evidence_ref_ids")
+    @classmethod
+    def _evidence(cls, value: list[str]) -> list[str]:
+        return _unique(value, "evidence_ref_ids")
+
+
+class AssertionV2(DungeonMindModel):
+    schema_version: Literal["dm_assertion_v2"] = "dm_assertion_v2"
+    assertion_id: NonBlankId
+    subject_entity_id: NonBlankId
+    predicate: QualifiedTerm
+    value: EntityRefValue | LiteralValue | TermRefValue = Field(discriminator="kind")
+    metadata: AssertionMetadataV2

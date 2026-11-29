@@ -653,3 +653,72 @@ def test_identity_alias_round_trip() -> None:
         standing=KnowledgeStanding.ESTABLISHED,
     )
     assert IdentityAlias.model_validate_json(alias.model_dump_json()) == alias
+
+
+@pytest.mark.parametrize("lifecycle", ["active", "retracted"])
+def test_v2_assertion_preserves_claim_and_separates_lifecycle(lifecycle: str) -> None:
+    legacy = _metadata(
+        claim_mode="organization:belief",
+        standing=KnowledgeStanding.PROVISIONAL,
+        visibility=LabelsAnyVisibility(labels=["organization:gm"]),
+    ).model_dump(mode="json")
+    metadata = {key: value for key, value in legacy.items() if key != "standing"}
+    record = vnext.AssertionV2.model_validate({
+        "assertion_id": "assertion:1",
+        "subject_entity_id": "entity:1",
+        "predicate": "organization:says",
+        "value": {"kind": "literal", "value": "Attributed report"},
+        "metadata": {**metadata, "lifecycle": lifecycle},
+    })
+    wire = record.model_dump(mode="json")
+    assert wire["schema_version"] == "dm_assertion_v2"
+    assert wire["metadata"] == {**metadata, "lifecycle": lifecycle}
+    assert vnext.AssertionV2.model_validate_json(record.model_dump_json()) == record
+    with pytest.raises(ValidationError):
+        vnext.AssertionMetadataV2.model_validate({**legacy, "lifecycle": lifecycle})
+    with pytest.raises(ValidationError):
+        vnext.AssertionMetadataV2.model_validate(metadata)
+    assert AssertionMetadata.model_validate(legacy).standing is KnowledgeStanding.PROVISIONAL
+
+
+def test_v2_alias_requires_explicit_visibility_and_lifecycle() -> None:
+    old = IdentityAlias(
+        alias_id="alias:1", entity_id="entity:1", alias_text="The Guide",
+        evidence_ref_ids=["evidence:1"], standing=KnowledgeStanding.ESTABLISHED,
+    )
+    fields = old.model_dump(mode="json", exclude={"schema_version", "standing"})
+    record = vnext.IdentityAliasV2.model_validate({
+        **fields, "visibility": {"kind": "labels_any", "labels": ["organization:player"]},
+        "lifecycle": "active",
+    })
+    assert record.model_dump(mode="json")["schema_version"] == "dm_identity_alias_v2"
+    assert vnext.IdentityAliasV2.model_validate_json(record.model_dump_json()) == record
+    with pytest.raises(ValidationError):
+        vnext.IdentityAliasV2.model_validate({**fields, "lifecycle": "active"})
+    with pytest.raises(ValidationError):
+        vnext.IdentityAliasV2.model_validate({**record.model_dump(), "standing": "established"})
+    assert IdentityAlias.model_validate_json(old.model_dump_json()) == old
+
+
+def test_v2_projection_has_no_standing_selector() -> None:
+    arguments = {
+        "space_id": "space:x",
+        "scope_selector": ScopeSelector(include_unscoped=True),
+        "audience_labels": ["organization:gm"],
+    }
+    request = vnext.ProjectionRequestV2.model_validate(arguments)
+    snapshot = vnext.ProjectionSnapshotV2.model_validate({
+        **arguments,
+        "revision_id": "rev:1",
+        "head_revision_id": "rev:1",
+        "is_head": True,
+        "domain_contract_ref": _domain_ref(),
+        "semantic_profile_ref": _profile_ref(),
+        "projected_at": NOW,
+    })
+    for packet in (request, snapshot):
+        assert "standing_selector" not in packet.model_dump()
+        assert type(packet).model_validate_json(packet.model_dump_json()) == packet
+        with pytest.raises(ValidationError):
+            type(packet).model_validate({**packet.model_dump(), "standing_selector": []})
+    assert ProjectionRequest.model_validate(arguments).standing_selector == []

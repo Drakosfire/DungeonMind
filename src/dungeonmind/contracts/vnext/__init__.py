@@ -41,6 +41,8 @@ from .contribution import (
 from .domain import (
     Assertion,
     AssertionMetadata,
+    AssertionMetadataV2,
+    AssertionV2,
     DomainContractDescriptor,
     DomainContractRef,
     Entity,
@@ -54,6 +56,7 @@ from .domain import (
 )
 from .knowledge import (
     IdentityAlias,
+    IdentityAliasV2,
     IdentityDecisionKind,
     IdentityDecisionStatus,
     IdentityDecisionV3,
@@ -82,7 +85,13 @@ from .native_source_publication import (
     NativeSourcePublicationNewIntervalsV1,
     NativeSourcePublicationSupportRefV1,
 )
-from .projection import FocusRef, ProjectionRequest, ProjectionSnapshot
+from .projection import (
+    FocusRef,
+    ProjectionRequest,
+    ProjectionRequestV2,
+    ProjectionSnapshot,
+    ProjectionSnapshotV2,
+)
 from .prospective import (
     DurableEntityRef,
     EntityOperand,
@@ -129,6 +138,8 @@ __all__ = [
     "PUBLIC_CONTRACT_MODELS",
     "Assertion",
     "AssertionMetadata",
+    "AssertionMetadataV2",
+    "AssertionV2",
     "ContributionDisposition",
     "ContributionItem",
     "DomainContractDescriptor",
@@ -145,6 +156,7 @@ __all__ = [
     "GovernedNativeSourcePublicationReceiptV1",
     "GovernedNativeSourcePublicationV1",
     "IdentityAlias",
+    "IdentityAliasV2",
     "IdentityDecisionKind",
     "IdentityDecisionStatus",
     "IdentityDecisionV3",
@@ -174,7 +186,9 @@ __all__ = [
     "NonBlankId",
     "OpenPredicateNamespace",
     "ProjectionRequest",
+    "ProjectionRequestV2",
     "ProjectionSnapshot",
+    "ProjectionSnapshotV2",
     "ProposeAssertion",
     "ProposeEntity",
     "ProposeIdentityDecision",
