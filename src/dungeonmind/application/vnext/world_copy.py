@@ -26,12 +26,13 @@ from dungeonmind.contracts.vnext.native_source import (
     NativeTextSourceAdmissionV1,
     NativeTextSourceOriginV1,
 )
+from dungeonmind.contracts.vnext.space_provisioning import KnowledgeSpaceProvisioningReceipt
 from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .admission import visibility_visible
 from .authority import revision_from_command
-from .builder import build_parsed_knowledge_revision
+from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
 from .native_source_access import open_admitted_native_text, open_native_text_source_access_context
 from .native_source_admission import publish_native_text_source_evidence
@@ -69,7 +70,10 @@ def _source_material(
         audience_labels=audience_labels,
     )
     stored = repository.get_revision(source_space_id, source_revision_id)
-    if stored is None or stored.revision.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA:
+    if stored is None or stored.revision.graph_schema not in (
+        NATIVE_VNEXT_GRAPH_SCHEMA,
+        NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    ):
         raise NativeWorldCopyError("source revision unavailable")
     graph = copy.deepcopy(stored.graph_payload)
     if any(
@@ -178,7 +182,7 @@ def _command(
         parent_revision_id=parent.revision.revision_id,
         expected_parent_revision_id=parent.revision.revision_id,
         operation_ids=[operation_id],
-        graph_schema=NATIVE_VNEXT_GRAPH_SCHEMA,
+        graph_schema=parent.revision.graph_schema,
         graph_payload=payload,
         domain_contract_ref=parent.revision.domain_contract_ref,
         semantic_profile_ref=parent.revision.semantic_profile_ref,
@@ -187,7 +191,7 @@ def _command(
     )
     build_parsed_knowledge_revision(
         revision=revision_from_command(command),
-        decoded_content=decode_native_graph_payload(payload),
+        decoded_content=decode_native_graph_payload(payload, graph_schema=command.graph_schema),
     )
     return command
 
@@ -234,18 +238,29 @@ def copy_native_world(
     if not callable(get_allocation):
         raise NativeWorldCopyError("repository does not support allocation recovery")
     existing = get_allocation(allocation)
+    if existing is not None and not isinstance(existing, KnowledgeSpaceProvisioningReceipt):
+        raise PersistenceIntegrityError("copy allocation receipt type is invalid")
     material = None
     if existing is None:
         material = _source_material(
             repository, source_space_id, source_revision_id, domain_contract, labels
         )
         _check_profile(material[0], semantic_profile)
+        graph_schema = material[0].revision.graph_schema
+    else:
+        initial = repository.get_revision(
+            existing.space_id, existing.publication_receipt.published_revision_id
+        )
+        if initial is None:
+            raise PersistenceIntegrityError("copy genesis unavailable")
+        graph_schema = initial.revision.graph_schema
     genesis = create_empty_space(
         repository=repository,
         allocation_id=allocation,
         created_at=created_at,
         domain_contract=domain_contract,
         semantic_profile=semantic_profile,
+        graph_schema=graph_schema,
     )
     target = genesis.space_id
     if target == source_space_id:
@@ -273,6 +288,8 @@ def copy_native_world(
         )
     source, graph, groups = material
     _check_profile(source, semantic_profile)
+    if source.revision.graph_schema != graph_schema:
+        raise PersistenceIntegrityError("copy source schema differs from allocated destination")
     evidence_map = {}
     parent_id = bound.published_revision_id
     for key in sorted(groups):

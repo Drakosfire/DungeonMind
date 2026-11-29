@@ -15,6 +15,7 @@ from ...application.vnext.authority import (
     commit_expected_parent,
     revision_from_command,
 )
+from ...application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from ...application.vnext.errors import KnowledgePublicationIdempotencyConflictError
 from ...application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
 from ...application.vnext.model import ParsedKnowledgeRevision
@@ -251,7 +252,7 @@ class PostgresKnowledgeRevisionRepository:
         if (
             command.parent_revision_id is not None
             or command.expected_parent_revision_id is not None
-            or command.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA
+            or command.graph_schema not in (NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA)
             or command.graph_payload
             != {"entities": [], "assertions": [], "aliases": [], "evidence": []}
         ):

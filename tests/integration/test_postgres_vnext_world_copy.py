@@ -7,14 +7,16 @@ from dungeonmind.application.vnext.native_source_access import (
 )
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from tests.unit.test_vnext_native_source_admission import BODY, NOW, _domain, _profile
-from tests.unit.test_vnext_world_copy import _copy, _source
+from tests.unit.test_vnext_world_copy import _GM, _PLAYER, _copy, _source
 
 pytestmark = pytest.mark.integration
 
 
-def test_postgres_copy_preserves_evidence_and_isolates_sessions(pg):
+@pytest.mark.parametrize("migrated", [False, True])
+def test_postgres_copy_preserves_evidence_and_isolates_sessions(pg, migrated):
     repo = PostgresNativeSourceEvidenceRepository(pg.database)
-    domain, profile = _domain(), _profile()
+    domain = _domain(visibility_labels=[_GM, _PLAYER] if migrated else None)
+    profile = _profile()
     genesis = initialize_empty_knowledge_space(
         repository=repo,
         space_id="space:native-source",
@@ -23,7 +25,9 @@ def test_postgres_copy_preserves_evidence_and_isolates_sessions(pg):
         domain_contract=domain,
         semantic_profile=profile,
     )
-    repo, domain, profile, source, _, original = _source((repo, domain, profile, genesis))
+    repo, domain, profile, source, _, original = _source(
+        (repo, domain, profile, genesis), migrated=migrated
+    )
     first = _copy(repo, domain, profile, original)
     second = _copy(repo, domain, profile, original, operation="session:two")
     assert first.space_id != second.space_id != source.space_id

@@ -4,6 +4,8 @@ from datetime import timedelta
 
 import pytest
 
+from dungeonmind.application.vnext.audience_migration import publish_audience_graph_migration
+from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from dungeonmind.application.vnext.errors import KnowledgePublicationIdempotencyConflictError
 from dungeonmind.application.vnext.native_source_access import (
     open_admitted_native_text,
@@ -35,9 +37,14 @@ from dungeonmind.contracts.vnext.domain import (
 from dungeonmind.contracts.vnext.knowledge import IdentityAlias
 from tests.unit.test_vnext_native_source_admission import BODY, NOW, _initialized, _request
 
+_GM = "test.visibility:gm"
+_PLAYER = "test.visibility:player"
 
-def _source(initialized=None):
-    repo, domain, profile, genesis = initialized or _initialized()
+
+def _source(initialized=None, *, migrated=False):
+    repo, domain, profile, genesis = initialized or _initialized(
+        visibility_labels=[_GM, _PLAYER] if migrated else None,
+    )
     source = _request(parent_revision_id=genesis.published_revision_id)
     admission = publish_native_text_source_evidence(
         repository=repo, request=source, domain_contract=domain, semantic_profile=profile
@@ -87,6 +94,17 @@ def _source(initialized=None):
         publication_id="fixture:graph",
         repository=repo,
     )
+    if migrated:
+        original = publish_audience_graph_migration(
+            repo,
+            space_id=source.space_id,
+            expected_parent_revision_id=original.published_revision_id,
+            domain_contract=domain,
+            publication_id="fixture:audience",
+            created_at=NOW + timedelta(minutes=2),
+            gm_label=_GM,
+            player_label=_PLAYER,
+        )
     return repo, domain, profile, source, admission, original
 
 
@@ -104,13 +122,20 @@ def _copy(
     )
 
 
-def test_copy_preserves_graph_alias_and_verified_text_in_a_distinct_space():
-    repo, domain, profile, source, admission, original = _source()
+@pytest.mark.parametrize("migrated", [False, True])
+def test_copy_preserves_graph_alias_and_verified_text_in_a_distinct_space(migrated):
+    repo, domain, profile, source, admission, original = _source(migrated=migrated)
     before = repo.get_revision(source.space_id, original.published_revision_id).graph_payload
     copied = _copy(repo, domain, profile, original)
     assert copied.space_id != source.space_id
-    after = repo.get_revision(copied.space_id, copied.revision_id).graph_payload
+    baseline = repo.get_revision(copied.space_id, copied.revision_id)
+    assert (baseline.revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA) is migrated
+    after = baseline.graph_payload
     assert after["entities"] == before["entities"]
+    if migrated:
+        assert all(a["metadata"]["lifecycle"] == "active" for a in after["assertions"])
+        assert all("standing" not in a["metadata"] for a in after["assertions"])
+        assert after["aliases"][0]["lifecycle"] == "active"
     assert len(after["assertions"]) == len(before["assertions"]) == 2
     assert len(after["aliases"]) == 1
     assert after["aliases"][0]["alias_text"] == before["aliases"][0]["alias_text"]
@@ -139,8 +164,9 @@ def test_copy_preserves_graph_alias_and_verified_text_in_a_distinct_space():
     assert repo.get_head(source.space_id).head_revision_id == original.published_revision_id
 
 
-def test_replay_returns_original_copy_without_overwriting_later_edits():
-    repo, domain, profile, source, _, original = _source()
+@pytest.mark.parametrize("migrated", [False, True])
+def test_replay_returns_original_copy_without_overwriting_later_edits(migrated):
+    repo, domain, profile, source, _, original = _source(migrated=migrated)
     one = _copy(repo, domain, profile, original)
     prior = repo.get_revision(one.space_id, one.revision_id)
     edited = _publish_validated_command(

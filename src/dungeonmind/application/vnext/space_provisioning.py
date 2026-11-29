@@ -18,7 +18,7 @@ from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import DungeonMindError, PersistenceIntegrityError
 
 from .authority import revision_from_command
-from .builder import build_parsed_knowledge_revision
+from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
 from .errors import KnowledgePublicationIntegrityError
 from .materialization import (
     NATIVE_VNEXT_GRAPH_SCHEMA,
@@ -68,6 +68,7 @@ def create_empty_space(
     created_at: datetime,
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
+    graph_schema: str = NATIVE_VNEXT_GRAPH_SCHEMA,
 ) -> KnowledgeSpaceProvisioningReceipt:
     """Mint and atomically initialize one empty KnowledgeSpace.
 
@@ -86,6 +87,9 @@ def create_empty_space(
     ):
         raise KnowledgePublicationIntegrityError("semantic_profile_type_invalid")
 
+    if graph_schema not in (NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA):
+        raise KnowledgePublicationIntegrityError("genesis_graph_schema_invalid")
+
     domain_snapshot = DomainContractDescriptor.model_validate(
         domain_contract.model_dump(mode="json")
     )
@@ -94,7 +98,7 @@ def create_empty_space(
     payload = encode_native_graph_payload(
         entities={}, assertions={}, aliases={}, evidence={}
     )
-    decoded = decode_native_graph_payload(payload)
+    decoded = decode_native_graph_payload(payload, graph_schema=graph_schema)
 
     for _ in range(_MAX_SPACE_ID_COLLISIONS):
         space_id = _new_space_id()
@@ -103,7 +107,7 @@ def create_empty_space(
             parent_revision_id=None,
             expected_parent_revision_id=None,
             operation_ids=[_PUBLICATION_ID],
-            graph_schema=NATIVE_VNEXT_GRAPH_SCHEMA,
+            graph_schema=graph_schema,
             graph_payload=payload,
             domain_contract_ref=DomainContractRef(
                 domain_id=domain_snapshot.domain_id,
