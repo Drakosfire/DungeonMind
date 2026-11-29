@@ -18,6 +18,7 @@ from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionComman
 from dungeonmind.contracts.vnext.native_source import (
     GovernedNativeSourceEvidenceExtensionReceiptV1,
     GovernedNativeSourceEvidenceExtensionV1,
+    GovernedNativeSourceEvidenceExtensionV2,
     NativeSourceAdmissionReceiptV1,
     NativeSourceEvidenceExtensionReceiptV1,
     NativeSourceEvidenceExtensionV1,
@@ -298,7 +299,10 @@ def _reconstruct_extension_plan(
         created_at=request.created_at,
     )
     result_bindings = None
-    if isinstance(request, GovernedNativeSourceEvidenceExtensionV1):
+    if isinstance(
+        request,
+        (GovernedNativeSourceEvidenceExtensionV1, GovernedNativeSourceEvidenceExtensionV2),
+    ):
         parsed_parent = build_parsed_knowledge_revision(
             revision=parent.revision,
             decoded_content=content,
