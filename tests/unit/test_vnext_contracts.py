@@ -672,7 +672,7 @@ def test_v2_assertion_preserves_claim_and_separates_lifecycle(lifecycle: str) ->
     })
     wire = record.model_dump(mode="json")
     assert wire["schema_version"] == "dm_assertion_v2"
-    assert wire["metadata"] == {**metadata, "lifecycle": lifecycle}
+    assert wire["metadata"] == dict(metadata, lifecycle=lifecycle, explicit_release_allowed=True)
     assert vnext.AssertionV2.model_validate_json(record.model_dump_json()) == record
     with pytest.raises(ValidationError):
         vnext.AssertionMetadataV2.model_validate({**legacy, "lifecycle": lifecycle})
