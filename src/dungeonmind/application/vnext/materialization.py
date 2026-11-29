@@ -43,6 +43,7 @@ from dungeonmind.contracts.vnext.contribution import (
 from dungeonmind.contracts.vnext.domain import (
     Assertion,
     AssertionMetadata,
+    AssertionV2,
     DomainContractDescriptor,
     DomainContractRef,
     Entity,
@@ -53,6 +54,7 @@ from dungeonmind.contracts.vnext.domain import (
 )
 from dungeonmind.contracts.vnext.knowledge import (
     IdentityAlias,
+    IdentityAliasV2,
     IdentityDecisionKind,
     IdentityDecisionStatus,
     IdentityDecisionV3,
@@ -64,7 +66,11 @@ from dungeonmind.contracts.vnext.source import EvidenceRefV3
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 
 from .admission import domain_declaration_passes, semantic_profile_passes
-from .builder import DecodedKnowledgeContent, build_parsed_knowledge_revision
+from .builder import (
+    NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    DecodedKnowledgeContent,
+    build_parsed_knowledge_revision,
+)
 from .errors import GovernedMaterializationIntegrityError, RevisionStructuralIntegrityError
 from .frozen_json import thaw_json_value
 from .model import ParsedKnowledgeRevision
@@ -260,8 +266,8 @@ def materialize_governed_revision(
 def encode_native_graph_payload(
     *,
     entities: Mapping[str, Entity],
-    assertions: Mapping[str, Assertion],
-    aliases: Mapping[str, IdentityAlias],
+    assertions: Mapping[str, Assertion | AssertionV2],
+    aliases: Mapping[str, IdentityAlias | IdentityAliasV2],
     evidence: Mapping[str, EvidenceRefV3],
 ) -> dict[str, Any]:
     """Deterministic native-vNext graph payload from contract primitives."""
@@ -273,12 +279,22 @@ def encode_native_graph_payload(
     }
 
 
-def decode_native_graph_payload(payload: Mapping[str, Any]) -> DecodedKnowledgeContent:
-    """Contract-validate a native-vNext graph payload."""
+def decode_native_graph_payload(
+    payload: Mapping[str, Any],
+    *,
+    graph_schema: str = NATIVE_VNEXT_GRAPH_SCHEMA,
+) -> DecodedKnowledgeContent:
+    """Contract-validate a native payload using its revision's declared schema."""
+    if graph_schema == NATIVE_VNEXT_GRAPH_SCHEMA:
+        assertion_model, alias_model = Assertion, IdentityAlias
+    elif graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA:
+        assertion_model, alias_model = AssertionV2, IdentityAliasV2
+    else:
+        _fail("native_payload_schema", graph_schema=graph_schema)
     try:
         entities = [Entity.model_validate(item) for item in payload["entities"]]
-        assertions = [Assertion.model_validate(item) for item in payload["assertions"]]
-        aliases = [IdentityAlias.model_validate(item) for item in payload["aliases"]]
+        assertions = [assertion_model.model_validate(item) for item in payload["assertions"]]
+        aliases = [alias_model.model_validate(item) for item in payload["aliases"]]
         evidence = [EvidenceRefV3.model_validate(item) for item in payload["evidence"]]
     except (KeyError, TypeError, ValueError) as exc:
         _fail("native_payload_decode", message=str(exc))
@@ -287,7 +303,7 @@ def decode_native_graph_payload(payload: Mapping[str, Any]) -> DecodedKnowledgeC
         assertions=tuple(assertions),
         aliases=tuple(aliases),
         evidence=tuple(evidence),
-        graph_schema=NATIVE_VNEXT_GRAPH_SCHEMA,
+        graph_schema=graph_schema,
         graph_payload_sha256=canonical_sha256(dict(payload)),
     )
 

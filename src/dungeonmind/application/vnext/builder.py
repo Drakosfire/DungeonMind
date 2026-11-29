@@ -18,10 +18,13 @@ from dungeonmind.contracts.vnext.common import (
     TimelessTemporalScope,
     UnknownTemporalScope,
     UtcIntervalTemporalScope,
+    VisibilityRequirement,
 )
 from dungeonmind.contracts.vnext.domain import (
     Assertion,
     AssertionMetadata,
+    AssertionMetadataV2,
+    AssertionV2,
     Entity,
     EntityRefValue,
     LiteralValue,
@@ -29,6 +32,7 @@ from dungeonmind.contracts.vnext.domain import (
 )
 from dungeonmind.contracts.vnext.knowledge import (
     IdentityAlias,
+    IdentityAliasV2,
     KnowledgeRevision,
 )
 from dungeonmind.contracts.vnext.source import EvidenceRefV3
@@ -75,14 +79,16 @@ from .records import (
 )
 from .search_normalize import tokenize_search_text
 
+NATIVE_AUDIENCE_GRAPH_SCHEMA = "dm_vnext_graph_v2"
+
 
 @dataclass(frozen=True, slots=True)
 class DecodedKnowledgeContent:
     """Optional container for already-decoded and verified vNext knowledge content."""
 
     entities: Sequence[Entity] = ()
-    assertions: Sequence[Assertion] = ()
-    aliases: Sequence[IdentityAlias] = ()
+    assertions: Sequence[Assertion | AssertionV2] = ()
+    aliases: Sequence[IdentityAlias | IdentityAliasV2] = ()
     evidence: Sequence[EvidenceRefV3] = ()
     graph_schema: str | None = None
     graph_payload_sha256: str | None = None
@@ -92,8 +98,8 @@ def build_parsed_knowledge_revision(
     revision: KnowledgeRevision,
     *,
     entities: Sequence[Entity] = (),
-    assertions: Sequence[Assertion] = (),
-    aliases: Sequence[IdentityAlias] = (),
+    assertions: Sequence[Assertion | AssertionV2] = (),
+    aliases: Sequence[IdentityAlias | IdentityAliasV2] = (),
     evidence: Sequence[EvidenceRefV3] = (),
     decoded_content: DecodedKnowledgeContent | None = None,
 ) -> ParsedKnowledgeRevision:
@@ -129,6 +135,8 @@ def build_parsed_knowledge_revision(
         raw_aliases = aliases
         raw_evidence = evidence
 
+    audience_schema = revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA
+
     # --- 1. Entities ---
     entities_dict: dict[str, ParsedEntity] = {}
     for ent in raw_entities:
@@ -149,6 +157,8 @@ def build_parsed_knowledge_revision(
     aliases_dict: dict[str, ParsedIdentityAlias] = {}
     for al in raw_aliases:
         al_id = str(al.alias_id)
+        if isinstance(al, IdentityAliasV2) != audience_schema:
+            raise RevisionStructuralIntegrityError(f"Alias {al_id!r} disagrees with graph schema")
         if al_id in aliases_dict:
             raise RevisionStructuralIntegrityError(f"Duplicate alias_id: {al_id!r}")
         target_eid = str(al.entity_id)
@@ -169,6 +179,10 @@ def build_parsed_knowledge_revision(
     assertions_dict: dict[str, ParsedAssertion] = {}
     for a in raw_assertions:
         aid = str(a.assertion_id)
+        if isinstance(a, AssertionV2) != audience_schema:
+            raise RevisionStructuralIntegrityError(
+                f"Assertion {aid!r} disagrees with graph schema"
+            )
         if aid in assertions_dict:
             raise RevisionStructuralIntegrityError(f"Duplicate assertion_id: {aid!r}")
 
@@ -523,11 +537,10 @@ def _build_parsed_knowledge_revision_from_records(
 
 
 def _parse_assertion_metadata(
-    meta: AssertionMetadata,
+    meta: AssertionMetadata | AssertionMetadataV2,
     *,
     assertion_id: str,
 ) -> ParsedAssertionMetadata:
-    aid = assertion_id
     parsed_scope = tuple(
         sorted(
             (ParsedScopeBinding(axis=str(sb.axis), value=str(sb.value)) for sb in meta.scope),
@@ -535,20 +548,7 @@ def _parse_assertion_metadata(
         )
     )
 
-    vis = meta.visibility
-    parsed_vis: ParsedVisibility
-    if isinstance(vis, LabelsAnyVisibility):
-        sorted_labels = tuple(sorted(str(lbl) for lbl in vis.labels))
-        parsed_vis = ParsedLabelsAnyVisibility(labels=sorted_labels)
-    elif isinstance(vis, LabelsAllVisibility):
-        sorted_labels = tuple(sorted(str(lbl) for lbl in vis.labels))
-        parsed_vis = ParsedLabelsAllVisibility(labels=sorted_labels)
-    elif isinstance(vis, PublicVisibility):
-        parsed_vis = ParsedPublicVisibility()
-    else:
-        raise RevisionStructuralIntegrityError(
-            f"Assertion {aid!r} has invalid or unknown visibility variant: {vis!r}"
-        )
+    parsed_vis = _parse_visibility(meta.visibility, record=f"Assertion {assertion_id!r}")
 
     temporal = meta.temporal_scope
     parsed_temporal: ParsedTemporalScope
@@ -568,7 +568,8 @@ def _parse_assertion_metadata(
         parsed_temporal = ParsedTimelessTemporalScope()
     else:
         raise RevisionStructuralIntegrityError(
-            f"Assertion {aid!r} has invalid or unknown temporal scope variant: {temporal!r}"
+            f"Assertion {assertion_id!r} has invalid or unknown temporal scope variant: "
+            f"{temporal!r}"
         )
 
     dm_entries = tuple(
@@ -589,7 +590,8 @@ def _parse_assertion_metadata(
         visibility=parsed_vis,
         epistemic_basis=str(meta.epistemic_basis),
         claim_mode=str(meta.claim_mode),
-        standing=meta.standing,
+        standing=meta.standing if isinstance(meta, AssertionMetadata) else None,
+        lifecycle=meta.lifecycle if isinstance(meta, AssertionMetadataV2) else None,
         evidence_ref_ids=tuple(sorted(str(eid) for eid in meta.evidence_ref_ids)),
         temporal_scope=parsed_temporal,
         domain_metadata=dm_entries,
@@ -628,7 +630,19 @@ def _parse_evidence(ev: EvidenceRefV3) -> ParsedEvidenceRef:
     )
 
 
-def _parse_alias(al: IdentityAlias) -> ParsedIdentityAlias:
+def _parse_visibility(visibility: VisibilityRequirement, *, record: str) -> ParsedVisibility:
+    if isinstance(visibility, LabelsAnyVisibility):
+        return ParsedLabelsAnyVisibility(labels=tuple(sorted(map(str, visibility.labels))))
+    if isinstance(visibility, LabelsAllVisibility):
+        return ParsedLabelsAllVisibility(labels=tuple(sorted(map(str, visibility.labels))))
+    if isinstance(visibility, PublicVisibility):
+        return ParsedPublicVisibility()
+    raise RevisionStructuralIntegrityError(
+        f"{record} has invalid or unknown visibility variant: {visibility!r}"
+    )
+
+
+def _parse_alias(al: IdentityAlias | IdentityAliasV2) -> ParsedIdentityAlias:
     al_id = str(al.alias_id)
     target_eid = str(al.entity_id)
     return ParsedIdentityAlias(
@@ -636,7 +650,13 @@ def _parse_alias(al: IdentityAlias) -> ParsedIdentityAlias:
         entity_id=target_eid,
         alias_text=str(al.alias_text),
         evidence_ref_ids=tuple(sorted(str(eid) for eid in al.evidence_ref_ids)),
-        standing=al.standing,
+        standing=al.standing if isinstance(al, IdentityAlias) else None,
+        lifecycle=al.lifecycle if isinstance(al, IdentityAliasV2) else None,
+        visibility=(
+            _parse_visibility(al.visibility, record=f"Alias {al_id!r}")
+            if isinstance(al, IdentityAliasV2)
+            else None
+        ),
     )
 
 

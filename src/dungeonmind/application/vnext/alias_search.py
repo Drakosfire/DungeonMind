@@ -98,7 +98,7 @@ def _hit_payload(hit: AliasSearchHit) -> dict[str, object]:
         "alias_id": alias.alias_id,
         "entity_id": alias.entity_id,
         "alias_text": alias.alias_text,
-        "standing": alias.standing.value,
+        "standing": str(alias.standing),
         "evidence_ref_ids": list(alias.evidence_ref_ids),
         "match_kinds": list(hit.match_kinds),
         "matched_tokens": list(hit.matched_tokens),

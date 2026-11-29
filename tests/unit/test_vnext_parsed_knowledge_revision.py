@@ -27,6 +27,9 @@ from dungeonmind.application.vnext import (
     compute_compatibility_key,
     thaw_json_value,
 )
+from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
+from dungeonmind.application.vnext.errors import GovernedMaterializationIntegrityError
+from dungeonmind.application.vnext.materialization import decode_native_graph_payload
 from dungeonmind.contracts.semantic_profile import SemanticProfileRef
 from dungeonmind.contracts.vnext.common import (
     DomainMetadataEntry,
@@ -1168,3 +1171,50 @@ def test_44_compatibility_key_covers_all_pinned_ref_identity_components() -> Non
         ),
     )
     assert compute_compatibility_key(ident_p_sha) != base_key
+
+
+def test_native_audience_payload_reads_its_schema_and_binds_policy_to_digest() -> None:
+    assertion = _make_sample_assertions()[0].model_dump(mode="json")
+    assertion["schema_version"] = "dm_assertion_v2"
+    assertion["metadata"].pop("standing")
+    assertion["metadata"]["lifecycle"] = "active"
+    alias = _make_sample_aliases()[0].model_dump(mode="json")
+    alias["schema_version"] = "dm_identity_alias_v2"
+    alias.pop("standing")
+    alias.update(lifecycle="active", visibility={"kind": "labels_any", "labels": ["corp:gm"]})
+    payload = {
+        "entities": [item.model_dump(mode="json") for item in _make_sample_entities()],
+        "assertions": [assertion],
+        "aliases": [alias],
+        "evidence": [item.model_dump(mode="json") for item in _make_sample_evidence()],
+    }
+
+    def parse() -> ParsedKnowledgeRevision:
+        content = decode_native_graph_payload(payload, graph_schema=NATIVE_AUDIENCE_GRAPH_SCHEMA)
+        revision = _make_base_revision().model_copy(update={
+            "graph_schema": NATIVE_AUDIENCE_GRAPH_SCHEMA,
+            "graph_payload_sha256": content.graph_payload_sha256,
+        })
+        return build_parsed_knowledge_revision(revision, decoded_content=content)
+
+    current = parse()
+    claim = next(iter(current.assertions_by_id.values()))
+    alias_record = next(iter(current.aliases_by_id.values()))
+    assert claim.metadata.standing is None
+    assert claim.metadata.lifecycle == "active"
+    assert alias_record.standing is None
+    assert alias_record.lifecycle == "active"
+    assert alias_record.visibility is not None
+    assert alias_record.visibility.kind == "labels_any"
+    with pytest.raises(GovernedMaterializationIntegrityError):
+        decode_native_graph_payload(payload)
+
+    assertion["metadata"]["lifecycle"] = "retracted"
+    retracted = parse()
+    assert retracted.semantic_digest != current.semantic_digest
+    alias["visibility"]["labels"] = ["corp:player"]
+    assert parse().semantic_digest != retracted.semantic_digest
+
+    assertion["schema_version"] = "dm_assertion_v1"
+    with pytest.raises(GovernedMaterializationIntegrityError):
+        parse()
