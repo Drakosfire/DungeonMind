@@ -453,3 +453,23 @@ def test_recovery_cannot_return_receipt_for_different_requested_command() -> Non
         _initialize(LostOutcome(), created_at=NOW + timedelta(seconds=1))
     assert real.get_publication_receipt("space:empty", "init:empty") == original
     assert len(real.head_events("space:empty")) == 1
+
+
+def test_audience_genesis_is_explicit_and_schema_bound():
+    from dungeonmind.application.vnext.materialization import NATIVE_AUDIENCE_GRAPH_SCHEMA
+
+    repo = InMemoryKnowledgeRevisionRepository()
+    args = dict(
+        repository=repo, space_id="space:empty", initialization_id="init:empty",
+        created_at=NOW, domain_contract=_domain(), semantic_profile=_profile_v2(),
+    )
+    receipt = initialize_empty_knowledge_space(**args, graph_schema=NATIVE_AUDIENCE_GRAPH_SCHEMA)
+    stored = repo.get_revision(args["space_id"], receipt.published_revision_id)
+    assert stored.revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA
+    assert stored.revision.parent_revision_id is None
+    assert stored.graph_payload == {"entities": [], "assertions": [], "aliases": [], "evidence": []}
+    replay = initialize_empty_knowledge_space(**args, graph_schema=NATIVE_AUDIENCE_GRAPH_SCHEMA)
+    assert replay == receipt
+    with pytest.raises(KnowledgePublicationIdempotencyConflictError):
+        initialize_empty_knowledge_space(**args)
+    assert len(repo.head_events(args["space_id"])) == 1

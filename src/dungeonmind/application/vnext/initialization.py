@@ -19,6 +19,7 @@ from .authority import revision_from_command
 from .builder import build_parsed_knowledge_revision
 from .errors import KnowledgePublicationIntegrityError
 from .materialization import (
+    NATIVE_AUDIENCE_GRAPH_SCHEMA,
     NATIVE_VNEXT_GRAPH_SCHEMA,
     decode_native_graph_payload,
     encode_native_graph_payload,
@@ -35,6 +36,7 @@ def initialize_empty_knowledge_space(
     created_at: datetime,
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
+    graph_schema: str = NATIVE_VNEXT_GRAPH_SCHEMA,
 ) -> KnowledgePublicationReceipt:
     """Initialize a previously absent namespace with one canonical empty genesis.
 
@@ -55,6 +57,9 @@ def initialize_empty_knowledge_space(
     ):
         raise KnowledgePublicationIntegrityError("semantic_profile_type_invalid")
 
+    if graph_schema not in (NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA):
+        raise KnowledgePublicationIntegrityError("genesis_graph_schema_invalid")
+
     # Snapshot caller-owned mutable models before deriving any sealed identity.
     domain_snapshot = DomainContractDescriptor.model_validate(
         domain_contract.model_dump(mode="json")
@@ -73,7 +78,7 @@ def initialize_empty_knowledge_space(
         parent_revision_id=None,
         expected_parent_revision_id=None,
         operation_ids=[initialization_id],
-        graph_schema=NATIVE_VNEXT_GRAPH_SCHEMA,
+        graph_schema=graph_schema,
         graph_payload=payload,
         domain_contract_ref=DomainContractRef(
             domain_id=domain_snapshot.domain_id,
@@ -89,7 +94,7 @@ def initialize_empty_knowledge_space(
         created_at=created_at,
     )
     expected = revision_from_command(command)
-    decoded = decode_native_graph_payload(payload)
+    decoded = decode_native_graph_payload(payload, graph_schema=graph_schema)
     build_parsed_knowledge_revision(revision=expected, decoded_content=decoded)
     return _publish_validated_command(
         command,
