@@ -30,19 +30,25 @@ from dungeonmind.contracts.vnext.common import (
     TimelessTemporalScope,
     UnknownTemporalScope,
     UtcIntervalTemporalScope,
+    VisibilityRequirement,
 )
 from dungeonmind.contracts.vnext.contribution import (
     ContributionDisposition,
     KnowledgeContribution,
+    KnowledgeContributionV2,
     ProposeAssertion,
+    ProposeAssertionV2,
     ProposeEntity,
     ProposeIdentityDecision,
+    ProposeIdentityDecisionV2,
     RetractAssertion,
     SupersedeAssertion,
+    SupersedeAssertionV2,
 )
 from dungeonmind.contracts.vnext.domain import (
     Assertion,
     AssertionMetadata,
+    AssertionMetadataV2,
     AssertionV2,
     DomainContractDescriptor,
     DomainContractRef,
@@ -87,6 +93,7 @@ from .records import (
     ParsedTimelessTemporalScope,
     ParsedUnknownTemporalScope,
     ParsedUtcIntervalTemporalScope,
+    ParsedVisibility,
 )
 
 NATIVE_VNEXT_GRAPH_SCHEMA = "dm_vnext_graph_v1"
@@ -150,7 +157,7 @@ class GovernedMaterializationResult:
 def materialize_governed_revision(
     *,
     parent: ParsedKnowledgeRevision,
-    contribution: KnowledgeContribution,
+    contribution: KnowledgeContribution | KnowledgeContributionV2,
     dispositions: Sequence[ContributionDisposition],
     publication: GovernedPublicationIdentity,
     domain_contract: DomainContractDescriptor,
@@ -195,13 +202,21 @@ def materialize_governed_revision(
             continue
         if isinstance(item, ProposeEntity):
             _apply_propose_entity(entities, item)
-        elif isinstance(item, ProposeAssertion):
+        elif isinstance(item, (ProposeAssertion, ProposeAssertionV2)):
             _apply_propose_assertion(assertions, item)
         elif isinstance(item, RetractAssertion):
             _apply_retract(assertions, item)
-        elif isinstance(item, SupersedeAssertion):
+        elif isinstance(item, (SupersedeAssertion, SupersedeAssertionV2)):
             _apply_supersede(assertions, item)
-        elif isinstance(item, ProposeIdentityDecision):
+        elif isinstance(item, (ProposeIdentityDecision, ProposeIdentityDecisionV2)):
+            if isinstance(item, ProposeIdentityDecisionV2):
+                visibility = item.alias_visibility
+                if (
+                    visibility is not None
+                    and not isinstance(visibility, PublicVisibility)
+                    and not set(visibility.labels).issubset(domain_contract.visibility_labels)
+                ):
+                    _fail("alias_visibility_undeclared", item_id=item.item_id)
             _apply_identity(entities, assertions, aliases, item, parent.space_id)
         else:
             _fail("unsupported_contribution_item", item_id=item.item_id)
@@ -310,15 +325,19 @@ def decode_native_graph_payload(
 
 def _validate_preconditions(
     parent: ParsedKnowledgeRevision,
-    contribution: KnowledgeContribution,
+    contribution: KnowledgeContribution | KnowledgeContributionV2,
     dispositions: Sequence[ContributionDisposition],
     publication: GovernedPublicationIdentity,
     *,
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2,
 ) -> None:
-    if parent.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA:
+    if parent.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}:
         _fail("parent_not_native_vnext", graph_schema=parent.graph_schema)
+    if isinstance(contribution, KnowledgeContributionV2) != (
+        parent.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA
+    ):
+        _fail("contribution_graph_schema_mismatch")
     if contribution.space_id != parent.space_id:
         _fail(
             "contribution_space_mismatch",
@@ -408,13 +427,13 @@ def _pin_descriptors(
 
 
 def _validate_identity_decision_integrity(
-    contribution: KnowledgeContribution,
+    contribution: KnowledgeContribution | KnowledgeContributionV2,
     dispositions: Sequence[ContributionDisposition],
 ) -> None:
     disposition_by_item = {item.item_id: item for item in dispositions}
     seen_decision_ids: dict[str, str] = {}
     for item in contribution.items:
-        if not isinstance(item, ProposeIdentityDecision):
+        if not isinstance(item, (ProposeIdentityDecision, ProposeIdentityDecisionV2)):
             continue
         decision_id = item.decision.decision_id
         previous = seen_decision_ids.get(decision_id)
@@ -442,14 +461,14 @@ def _validate_identity_decision_integrity(
 
 
 def _close_identity_decision_ids(
-    contribution: KnowledgeContribution,
+    contribution: KnowledgeContribution | KnowledgeContributionV2,
     dispositions: Sequence[ContributionDisposition],
 ) -> None:
     disposition_by_item = {item.item_id: item for item in dispositions}
     accepted_decision_ids = {
         item.decision.decision_id
         for item in contribution.items
-        if isinstance(item, ProposeIdentityDecision)
+        if isinstance(item, (ProposeIdentityDecision, ProposeIdentityDecisionV2))
         and disposition_by_item[item.item_id].disposition == "accepted"
     }
     for disposition in dispositions:
@@ -500,7 +519,9 @@ def _apply_propose_entity(entities: dict[str, Entity], item: ProposeEntity) -> N
         _fail("entity_id_collision", entity_id=item.entity.entity_id)
 
 
-def _apply_propose_assertion(assertions: dict[str, Assertion], item: ProposeAssertion) -> None:
+def _apply_propose_assertion(
+    assertions: dict[str, Assertion | AssertionV2], item: ProposeAssertion | ProposeAssertionV2
+) -> None:
     existing = assertions.get(item.assertion.assertion_id)
     incoming = item.assertion
     if existing is None:
@@ -510,13 +531,21 @@ def _apply_propose_assertion(assertions: dict[str, Assertion], item: ProposeAsse
         _fail("assertion_id_collision", assertion_id=incoming.assertion_id)
 
 
-def _apply_retract(assertions: dict[str, Assertion], item: RetractAssertion) -> None:
+def _apply_retract(assertions: dict[str, Assertion | AssertionV2], item: RetractAssertion) -> None:
     if item.target_assertion_id not in assertions:
         _fail("retract_missing_target", assertion_id=item.target_assertion_id)
-    del assertions[item.target_assertion_id]
+    target = assertions[item.target_assertion_id]
+    if isinstance(target, AssertionV2):
+        assertions[target.assertion_id] = target.model_copy(
+            update={"metadata": target.metadata.model_copy(update={"lifecycle": "retracted"})}
+        )
+    else:
+        del assertions[item.target_assertion_id]
 
 
-def _apply_supersede(assertions: dict[str, Assertion], item: SupersedeAssertion) -> None:
+def _apply_supersede(
+    assertions: dict[str, Assertion | AssertionV2], item: SupersedeAssertion | SupersedeAssertionV2
+) -> None:
     if item.target_assertion_id not in assertions:
         _fail("supersede_missing_target", assertion_id=item.target_assertion_id)
     replacement = item.replacement_assertion
@@ -526,15 +555,19 @@ def _apply_supersede(assertions: dict[str, Assertion], item: SupersedeAssertion)
             "supersede_replacement_collision",
             assertion_id=replacement.assertion_id,
         )
-    del assertions[item.target_assertion_id]
+    if replacement.assertion_id != item.target_assertion_id:
+        _apply_retract(
+            assertions,
+            RetractAssertion(item_id=item.item_id, target_assertion_id=item.target_assertion_id),
+        )
     assertions[replacement.assertion_id] = replacement
 
 
 def _apply_identity(
     entities: dict[str, Entity],
-    assertions: dict[str, Assertion],
-    aliases: dict[str, IdentityAlias],
-    item: ProposeIdentityDecision,
+    assertions: dict[str, Assertion | AssertionV2],
+    aliases: dict[str, IdentityAlias | IdentityAliasV2],
+    item: ProposeIdentityDecision | ProposeIdentityDecisionV2,
     space_id: str,
 ) -> None:
     decision = item.decision
@@ -555,7 +588,14 @@ def _apply_identity(
     if kind is IdentityDecisionKind.REJECT_CANDIDATE:
         return
     if kind is IdentityDecisionKind.ALIAS_ADD:
-        _apply_alias_add(entities, aliases, decision)
+        _apply_alias_add(
+            entities,
+            aliases,
+            decision,
+            visibility=item.alias_visibility
+            if isinstance(item, ProposeIdentityDecisionV2)
+            else None,
+        )
         return
     if kind is IdentityDecisionKind.ALIAS_REMOVE:
         _apply_alias_remove(aliases, decision)
@@ -565,20 +605,32 @@ def _apply_identity(
 
 def _apply_alias_add(
     entities: dict[str, Entity],
-    aliases: dict[str, IdentityAlias],
+    aliases: dict[str, IdentityAlias | IdentityAliasV2],
     decision: IdentityDecisionV3,
+    *,
+    visibility: VisibilityRequirement | None,
 ) -> None:
     if len(decision.subject_entity_ids) != 1:
         _fail("alias_add_requires_one_subject", decision_id=decision.decision_id)
     entity_id = decision.subject_entity_ids[0]
     if entity_id not in entities:
         _fail("alias_add_missing_entity", entity_id=entity_id)
-    alias = IdentityAlias(
-        alias_id=decision.decision_id,
-        entity_id=entity_id,
-        alias_text=str(decision.alias),
-        standing=KnowledgeStanding.ESTABLISHED,
-    )
+    alias: IdentityAlias | IdentityAliasV2
+    if visibility is None:
+        alias = IdentityAlias(
+            alias_id=decision.decision_id,
+            entity_id=entity_id,
+            alias_text=str(decision.alias),
+            standing=KnowledgeStanding.ESTABLISHED,
+        )
+    else:
+        alias = IdentityAliasV2(
+            alias_id=decision.decision_id,
+            entity_id=entity_id,
+            alias_text=str(decision.alias),
+            visibility=visibility,
+            lifecycle="active",
+        )
     existing = aliases.get(alias.alias_id)
     if existing is None:
         aliases[alias.alias_id] = alias
@@ -587,7 +639,9 @@ def _apply_alias_add(
         _fail("alias_id_collision", alias_id=alias.alias_id)
 
 
-def _apply_alias_remove(aliases: dict[str, IdentityAlias], decision: IdentityDecisionV3) -> None:
+def _apply_alias_remove(
+    aliases: dict[str, IdentityAlias | IdentityAliasV2], decision: IdentityDecisionV3
+) -> None:
     subjects = set(decision.subject_entity_ids)
     alias_text = str(decision.alias)
     removed = [
@@ -602,13 +656,17 @@ def _apply_alias_remove(aliases: dict[str, IdentityAlias], decision: IdentityDec
             subject_entity_ids=list(decision.subject_entity_ids),
         )
     for alias_id in removed:
-        del aliases[alias_id]
+        target = aliases[alias_id]
+        if isinstance(target, IdentityAliasV2):
+            aliases[alias_id] = target.model_copy(update={"lifecycle": "retracted"})
+        else:
+            del aliases[alias_id]
 
 
 def _apply_merge(
     entities: dict[str, Entity],
-    assertions: dict[str, Assertion],
-    aliases: dict[str, IdentityAlias],
+    assertions: dict[str, Assertion | AssertionV2],
+    aliases: dict[str, IdentityAlias | IdentityAliasV2],
     decision: IdentityDecisionV3,
 ) -> None:
     subjects = list(decision.subject_entity_ids)
@@ -618,7 +676,7 @@ def _apply_merge(
             _fail("merge_missing_entity", entity_id=entity_id)
     merged_away = {entity_id for entity_id in subjects if entity_id != target}
 
-    rewritten: dict[str, Assertion] = {}
+    rewritten: dict[str, Assertion | AssertionV2] = {}
     for assertion_id, assertion in assertions.items():
         subject = (
             target if assertion.subject_entity_id in merged_away else assertion.subject_entity_id
@@ -635,7 +693,7 @@ def _apply_merge(
     assertions.clear()
     assertions.update(rewritten)
 
-    rewritten_aliases: dict[str, IdentityAlias] = {}
+    rewritten_aliases: dict[str, IdentityAlias | IdentityAliasV2] = {}
     for alias_id, alias in aliases.items():
         if alias.entity_id in merged_away:
             rewritten_aliases[alias_id] = alias.model_copy(update={"entity_id": target})
@@ -655,7 +713,7 @@ def _rebuild_child(
     payload: Mapping[str, Any],
     payload_sha: str,
 ) -> ParsedKnowledgeRevision:
-    decoded = decode_native_graph_payload(payload)
+    decoded = decode_native_graph_payload(payload, graph_schema=parent.graph_schema)
     decoded = DecodedKnowledgeContent(
         entities=decoded.entities,
         assertions=decoded.assertions,
@@ -716,11 +774,11 @@ def _entities_from_parsed(parent: ParsedKnowledgeRevision) -> list[Entity]:
     return [Entity(entity_id=entity.entity_id) for entity in parent.entities_by_id.values()]
 
 
-def _assertions_from_parsed(parent: ParsedKnowledgeRevision) -> list[Assertion]:
+def _assertions_from_parsed(parent: ParsedKnowledgeRevision) -> list[Assertion | AssertionV2]:
     return [_assertion_from_parsed(item) for item in parent.assertions_by_id.values()]
 
 
-def _assertion_from_parsed(assertion: ParsedAssertion) -> Assertion:
+def _assertion_from_parsed(assertion: ParsedAssertion) -> Assertion | AssertionV2:
     value: EntityRefValue | LiteralValue | TermRefValue
     parsed_value = assertion.value
     if isinstance(parsed_value, ParsedEntityRefValue):
@@ -732,17 +790,7 @@ def _assertion_from_parsed(assertion: ParsedAssertion) -> Assertion:
     else:
         _fail("unknown_assertion_value", assertion_id=assertion.assertion_id)
 
-    vis = assertion.metadata.visibility
-    if isinstance(vis, ParsedPublicVisibility):
-        visibility: PublicVisibility | LabelsAnyVisibility | LabelsAllVisibility = (
-            PublicVisibility()
-        )
-    elif isinstance(vis, ParsedLabelsAnyVisibility):
-        visibility = LabelsAnyVisibility(labels=list(vis.labels))
-    elif isinstance(vis, ParsedLabelsAllVisibility):
-        visibility = LabelsAllVisibility(labels=list(vis.labels))
-    else:
-        _fail("unknown_visibility", assertion_id=assertion.assertion_id)
+    visibility = _visibility_from_parsed(assertion.metadata.visibility)
 
     temporal = assertion.metadata.temporal_scope
     if isinstance(temporal, ParsedUtcIntervalTemporalScope):
@@ -764,10 +812,7 @@ def _assertion_from_parsed(assertion: ParsedAssertion) -> Assertion:
     else:
         _fail("unknown_temporal_scope", assertion_id=assertion.assertion_id)
 
-    standing = assertion.metadata.standing
-    if not isinstance(standing, KnowledgeStanding):
-        standing = KnowledgeStanding(str(standing))
-    metadata = AssertionMetadata(
+    metadata_fields: dict[str, Any] = dict(
         scope=[
             ScopeBinding(axis=binding.axis, value=binding.value)
             for binding in assertion.metadata.scope
@@ -775,7 +820,6 @@ def _assertion_from_parsed(assertion: ParsedAssertion) -> Assertion:
         visibility=visibility,
         epistemic_basis=EpistemicBasis(assertion.metadata.epistemic_basis),
         claim_mode=assertion.metadata.claim_mode,
-        standing=standing,
         evidence_ref_ids=list(assertion.metadata.evidence_ref_ids),
         temporal_scope=temporal_scope,
         domain_metadata=[
@@ -788,6 +832,17 @@ def _assertion_from_parsed(assertion: ParsedAssertion) -> Assertion:
             for entry in assertion.metadata.domain_metadata
         ],
     )
+    lifecycle = assertion.metadata.lifecycle
+    if lifecycle is not None:
+        return AssertionV2(
+            assertion_id=assertion.assertion_id,
+            subject_entity_id=assertion.subject_entity_id,
+            predicate=assertion.predicate,
+            value=value,
+            metadata=AssertionMetadataV2(**metadata_fields, lifecycle=lifecycle),
+        )
+    standing = KnowledgeStanding(str(assertion.metadata.standing))
+    metadata = AssertionMetadata(**metadata_fields, standing=standing)
     return Assertion(
         assertion_id=assertion.assertion_id,
         subject_entity_id=assertion.subject_entity_id,
@@ -797,9 +852,31 @@ def _assertion_from_parsed(assertion: ParsedAssertion) -> Assertion:
     )
 
 
-def _aliases_from_parsed(parent: ParsedKnowledgeRevision) -> list[IdentityAlias]:
-    result: list[IdentityAlias] = []
+def _visibility_from_parsed(visibility: ParsedVisibility | None) -> VisibilityRequirement:
+    if isinstance(visibility, ParsedPublicVisibility):
+        return PublicVisibility()
+    if isinstance(visibility, ParsedLabelsAnyVisibility):
+        return LabelsAnyVisibility(labels=list(visibility.labels))
+    if isinstance(visibility, ParsedLabelsAllVisibility):
+        return LabelsAllVisibility(labels=list(visibility.labels))
+    _fail("unknown_visibility")
+
+
+def _aliases_from_parsed(parent: ParsedKnowledgeRevision) -> list[IdentityAlias | IdentityAliasV2]:
+    result: list[IdentityAlias | IdentityAliasV2] = []
     for alias in parent.aliases_by_id.values():
+        if alias.lifecycle is not None:
+            result.append(
+                IdentityAliasV2(
+                    alias_id=alias.alias_id,
+                    entity_id=alias.entity_id,
+                    alias_text=alias.alias_text,
+                    evidence_ref_ids=list(alias.evidence_ref_ids),
+                    visibility=_visibility_from_parsed(alias.visibility),
+                    lifecycle=alias.lifecycle,
+                )
+            )
+            continue
         standing = alias.standing
         if not isinstance(standing, KnowledgeStanding):
             standing = KnowledgeStanding(str(standing))
