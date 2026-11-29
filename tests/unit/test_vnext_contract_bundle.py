@@ -63,9 +63,12 @@ def test_source_publication_contracts_are_additive_outside_frozen_inventory():
 
 
 def test_audience_bundle_advertises_the_new_wire_records() -> None:
+    bundle = make_bundle(revision="v2")
+    assert bundle["validation_scope"] == "structural_only"
+    assert "semantic_invariants" not in bundle
     contracts = {
         item["public_name"]: item["canonical_json_schema"]
-        for item in make_bundle(revision="v2")["contracts"]
+        for item in bundle["contracts"]
     }
     assert set(contracts) == {
         "AssertionV2",

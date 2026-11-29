@@ -43,9 +43,6 @@ def make_bundle(
     invariants: tuple[dict[str, Any], ...] | None = None,
     verify_runtime: bool = True,
 ) -> dict[str, Any]:
-    if revision == "v2":
-        # The legacy manifest describes only the frozen v1 contracts.
-        invariants = () if invariants is None else invariants
     if verify_runtime and revision == "v1":
         assert_runtime_matches_manifest(invariants=invariants)
     contracts = []
@@ -62,14 +59,20 @@ def make_bundle(
                 "schema_sha256": sha256(schema_bytes),
             }
         )
-    manifest = semantic_invariant_manifest(invariants=invariants)
     bundle = {
-        "bundle_schema": "dm_vnext_contract_bundle_v1",
+        "bundle_schema": (
+            "dm_vnext_contract_bundle_v1"
+            if revision == "v1"
+            else "dm_vnext_structural_schema_catalog_v1"
+        ),
         "contract_family": "dungeonmind-vnext",
         "contract_revision": revision,
         "contracts": contracts,
-        "semantic_invariants": manifest,
     }
+    if revision == "v1":
+        bundle["semantic_invariants"] = semantic_invariant_manifest(invariants=invariants)
+    else:
+        bundle["validation_scope"] = "structural_only"
     bundle["aggregate_sha256"] = sha256(canonical_json(bundle))
     return bundle
 
