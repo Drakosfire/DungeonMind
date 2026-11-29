@@ -71,6 +71,7 @@ from .vnext_knowledge import (
     _insert_revision,
     _lock_space,
     _read_head,
+    _read_parent_graph_schema,
     _read_publication_receipts,
     _read_receipt,
     _read_revision,
@@ -734,6 +735,9 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
             stored = commit_expected_parent(
                 command,
                 read_head=lambda: _read_head(conn, request.space_id),
+                read_parent_schema=lambda revision_id: _read_parent_graph_schema(
+                    conn, request.space_id, revision_id,
+                ),
                 read_revision=lambda revision_id: _read_revision(
                     conn, request.space_id, revision_id
                 ),
@@ -946,6 +950,9 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
             stored = commit_expected_parent(
                 plan.command,
                 read_head=lambda: _read_head(conn, request.space_id),
+                read_parent_schema=lambda revision_id: _read_parent_graph_schema(
+                    conn, request.space_id, revision_id,
+                ),
                 read_revision=lambda rid: _read_revision(conn, request.space_id, rid),
                 insert_revision=insert_child,
                 advance_head=lambda head, event: _advance_head(conn, head, event),
@@ -1069,6 +1076,9 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
             stored = commit_expected_parent(
                 command,
                 read_head=lambda: _read_head(conn, request.space_id),
+                read_parent_schema=lambda revision_id: _read_parent_graph_schema(
+                    conn, request.space_id, revision_id,
+                ),
                 read_revision=lambda rid: _read_revision(conn, request.space_id, rid),
                 insert_revision=insert_child,
                 advance_head=lambda head, event: _advance_head(conn, head, event),
