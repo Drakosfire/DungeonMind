@@ -17,17 +17,20 @@ from pydantic import Field, TypeAdapter, ValidationError
 from dungeonmind.contracts.vnext.domain import (
     Assertion,
     AssertionMetadata,
+    AssertionMetadataV2,
+    AssertionV2,
     Entity,
     EntityRefValue,
     LiteralValue,
     TermRefValue,
 )
-from dungeonmind.contracts.vnext.knowledge import IdentityAlias, KnowledgeRevision
+from dungeonmind.contracts.vnext.knowledge import IdentityAlias, IdentityAliasV2, KnowledgeRevision
 from dungeonmind.contracts.vnext.source import EvidenceRefV3
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from ._source_wire import _decode_source_wire
 from .builder import (
+    NATIVE_AUDIENCE_GRAPH_SCHEMA,
     _build_parsed_knowledge_revision_from_records,
     _parse_alias,
     _parse_assertion_metadata,
@@ -131,7 +134,9 @@ def _build_parsed_rows(
     revision: KnowledgeRevision,
     feed: Callable[[_ConsumeRow], bool],
 ) -> ParsedKnowledgeRevision | None:
-    decoded = _decode_rows(feed)
+    decoded = _decode_rows(
+        feed, audience_schema=revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA
+    )
     if decoded is None:
         return None
     try:
@@ -149,12 +154,19 @@ def _build_parsed_rows(
         ) from exc
 
 
-def _decode_rows(feed: Callable[[_ConsumeRow], bool]) -> _DecodedFacts | None:
+def _decode_rows(
+    feed: Callable[[_ConsumeRow], bool], *, audience_schema: bool = False
+) -> _DecodedFacts | None:
+    assertion_model = AssertionV2 if audience_schema else Assertion
+    metadata_model = AssertionMetadataV2 if audience_schema else AssertionMetadata
+    alias_model = IdentityAliasV2 if audience_schema else IdentityAlias
     try:
         entities: list[ParsedEntity] = []
         aliases: list[ParsedIdentityAlias] = []
         evidence: list[ParsedEvidenceRef] = []
-        metadata: dict[int, tuple[AssertionMetadata, ParsedAssertionMetadata]] = {}
+        metadata: dict[
+            int, tuple[AssertionMetadata | AssertionMetadataV2, ParsedAssertionMetadata]
+        ] = {}
         values: dict[
             int, tuple[EntityRefValue | LiteralValue | TermRefValue, ParsedAssertionValue]
         ] = {}
@@ -164,7 +176,7 @@ def _decode_rows(feed: Callable[[_ConsumeRow], bool]) -> _DecodedFacts | None:
             if key == "entities":
                 entities.append(ParsedEntity(Entity.model_validate(row).entity_id))
             elif key == "aliases":
-                aliases.append(_parse_alias(IdentityAlias.model_validate(row)))
+                aliases.append(_parse_alias(alias_model.model_validate(row)))
             elif key == "evidence":
                 evidence.append(_parse_evidence(EvidenceRefV3.model_validate(row)))
             else:
@@ -172,7 +184,7 @@ def _decode_rows(feed: Callable[[_ConsumeRow], bool]) -> _DecodedFacts | None:
                 # Their identity follows exact canonical bytes, never Python equality.
                 meta_key = id(row["metadata"])
                 if meta_key not in metadata:
-                    public_meta = AssertionMetadata.model_validate(row["metadata"])
+                    public_meta = metadata_model.model_validate(row["metadata"])
                     metadata[meta_key] = (
                         public_meta,
                         _parse_assertion_metadata(public_meta, assertion_id=row["assertion_id"]),
@@ -198,7 +210,7 @@ def _decode_rows(feed: Callable[[_ConsumeRow], bool]) -> _DecodedFacts | None:
                     values[value_key] = (public_value, frozen_value)
                 public_meta, frozen_meta = metadata[meta_key]
                 public_value, frozen_value = values[value_key]
-                validated = Assertion.model_validate(
+                validated = assertion_model.model_validate(
                     {**row, "metadata": public_meta, "value": public_value}
                 )
                 assertions.append(
