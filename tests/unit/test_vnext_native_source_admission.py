@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pytest
 
+from dungeonmind.application.vnext.audience_migration import publish_audience_graph_migration
 from dungeonmind.application.vnext.authority import revision_from_command
+from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from dungeonmind.application.vnext.errors import (
     KnowledgePublicationIdempotencyConflictError,
     KnowledgeStaleParentRevisionError,
@@ -103,9 +105,9 @@ def _request(
     )
 
 
-def _initialized():
+def _initialized(*, visibility_labels=None):
     repository = InMemoryNativeSourceEvidenceRepository()
-    domain = _domain()
+    domain = _domain(visibility_labels=visibility_labels)
     profile = _profile()
     genesis = initialize_empty_knowledge_space(
         repository=repository,
@@ -118,9 +120,25 @@ def _initialized():
     return repository, domain, profile, genesis
 
 
-def test_public_admission_commits_exact_body_span_and_child_evidence():
-    repository, domain, profile, genesis = _initialized()
-    request = _request(parent_revision_id=genesis.published_revision_id)
+@pytest.mark.parametrize("migrated", [False, True])
+def test_public_admission_commits_exact_body_span_and_child_evidence(migrated):
+    gm_label, player_label = "test.visibility:gm", "test.visibility:player"
+    repository, domain, profile, genesis = _initialized(
+        visibility_labels=[gm_label, player_label] if migrated else None,
+    )
+    parent = genesis
+    if migrated:
+        parent = publish_audience_graph_migration(
+            repository,
+            space_id=genesis.space_id,
+            expected_parent_revision_id=genesis.published_revision_id,
+            domain_contract=domain,
+            publication_id="test:audience-migration",
+            created_at=NOW,
+            gm_label=gm_label,
+            player_label=player_label,
+        )
+    request = _request(parent_revision_id=parent.published_revision_id)
 
     receipt = publish_native_text_source_evidence(
         repository=repository,
@@ -132,6 +150,7 @@ def test_public_admission_commits_exact_body_span_and_child_evidence():
     assert repository.get_head(request.space_id).head_revision_id == receipt.published_revision_id
     child = repository.get_revision(request.space_id, receipt.published_revision_id)
     assert child is not None
+    assert (child.revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA) is migrated
     assert child.graph_payload["entities"] == []
     assert child.graph_payload["assertions"] == []
     assert child.graph_payload["aliases"] == []

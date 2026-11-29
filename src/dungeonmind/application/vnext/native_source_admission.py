@@ -38,7 +38,7 @@ from dungeonmind.domain.errors import (
 )
 
 from .authority import revision_from_command
-from .builder import build_parsed_knowledge_revision
+from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
 from .errors import (
     KnowledgePublicationIdempotencyConflictError,
     KnowledgePublicationIntegrityError,
@@ -344,13 +344,13 @@ def validate_native_source_write(
         _fail("operation_identity_mismatch")
     if command.created_at != request.created_at:
         _fail("created_at_mismatch")
-    if command.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA:
+    if command.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}:
         _fail("graph_schema_not_native")
     if parent.revision.space_id != request.space_id:
         _fail("parent_space_mismatch")
     if parent.revision.revision_id != request.expected_parent_revision_id:
         _fail("parent_revision_mismatch")
-    if parent.revision.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA:
+    if parent.revision.graph_schema != command.graph_schema:
         _fail("parent_graph_schema_not_native")
     domain_ref, profile_ref = _descriptor_refs(domain_contract, semantic_profile)
     if command.domain_contract_ref != parent.revision.domain_contract_ref or (
@@ -391,8 +391,12 @@ def validate_native_source_write(
         _fail("command_fingerprint_mismatch")
 
     try:
-        parent_content = decode_native_graph_payload(parent.graph_payload)
-        child_content = decode_native_graph_payload(command.graph_payload)
+        parent_content = decode_native_graph_payload(
+            parent.graph_payload, graph_schema=parent.revision.graph_schema,
+        )
+        child_content = decode_native_graph_payload(
+            command.graph_payload, graph_schema=command.graph_schema
+        )
     except Exception:
         _fail("native_payload_invalid")
     if {item.entity_id: item for item in child_content.entities} != {
@@ -429,7 +433,9 @@ def _build_command(
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
 ) -> PublishKnowledgeRevisionCommand:
-    parent_content = decode_native_graph_payload(parent.graph_payload)
+    parent_content = decode_native_graph_payload(
+        parent.graph_payload, graph_schema=parent.revision.graph_schema,
+    )
     entities = {item.entity_id: item for item in parent_content.entities}
     assertions = {item.assertion_id: item for item in parent_content.assertions}
     aliases = {item.alias_id: item for item in parent_content.aliases}
@@ -444,7 +450,7 @@ def _build_command(
         parent_revision_id=request.expected_parent_revision_id,
         expected_parent_revision_id=request.expected_parent_revision_id,
         operation_ids=[request.admission_id],
-        graph_schema=NATIVE_VNEXT_GRAPH_SCHEMA,
+        graph_schema=parent.revision.graph_schema,
         graph_payload=encode_native_graph_payload(
             entities=entities,
             assertions=assertions,
@@ -500,7 +506,9 @@ def _verify_admission_receipt(
         raise PersistenceIntegrityError("native source receipt references missing child")
     parsed = build_parsed_knowledge_revision(
         revision=child.revision,
-        decoded_content=decode_native_graph_payload(child.graph_payload),
+        decoded_content=decode_native_graph_payload(
+            child.graph_payload, graph_schema=child.revision.graph_schema,
+        ),
     )
     view = repository.open_native_source_view(request.space_id)
     if receipt.source_authority_epoch > view.epoch:
@@ -566,11 +574,15 @@ def publish_native_text_source_evidence(
     )
     parsed_parent = build_parsed_knowledge_revision(
         revision=parent.revision,
-        decoded_content=decode_native_graph_payload(parent.graph_payload),
+        decoded_content=decode_native_graph_payload(
+            parent.graph_payload, graph_schema=parent.revision.graph_schema,
+        ),
     )
     parsed_child = build_parsed_knowledge_revision(
         revision=revision_from_command(command),
-        decoded_content=decode_native_graph_payload(command.graph_payload),
+        decoded_content=decode_native_graph_payload(
+            command.graph_payload, graph_schema=command.graph_schema,
+        ),
     )
     if (
         parsed_child.entities_by_id != parsed_parent.entities_by_id
