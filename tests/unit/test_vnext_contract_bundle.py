@@ -2,19 +2,23 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from scripts.generate_vnext_contract_bundle import make_bundle
 
 from dungeonmind.contracts import vnext
 
 
-def test_checked_in_vnext_bundle_is_reproducible() -> None:
+@pytest.mark.parametrize("revision", ["v1", "v2"])
+def test_checked_in_vnext_bundle_is_reproducible(revision: str) -> None:
     root = Path(__file__).parents[2]
     result = subprocess.run(
         [
             sys.executable,
             "scripts/generate_vnext_contract_bundle.py",
+            "--revision",
+            revision,
             "--check",
-            "Docs/Contracts/vnext/dm_vnext_contract_v1.json",
         ],
         cwd=root,
         check=False,
@@ -56,3 +60,20 @@ def test_source_publication_contracts_are_additive_outside_frozen_inventory():
     )
     assert vnext.GovernedNativeSourcePublicationV1 not in vnext.PUBLIC_CONTRACT_MODELS
     assert vnext.GovernedNativeSourcePublicationReceiptV1 not in vnext.PUBLIC_CONTRACT_MODELS
+
+
+def test_audience_bundle_advertises_the_new_wire_records() -> None:
+    contracts = {
+        item["public_name"]: item["canonical_json_schema"]
+        for item in make_bundle(revision="v2")["contracts"]
+    }
+    assert set(contracts) == {
+        "AssertionV2",
+        "IdentityAliasV2",
+        "ProjectionRequestV2",
+        "ProjectionSnapshotV2",
+    }
+    assert "standing_selector" not in contracts["ProjectionRequestV2"]["properties"]
+    metadata = contracts["AssertionV2"]["$defs"]["AssertionMetadataV2"]
+    assert {"visibility", "lifecycle"} <= set(metadata["required"])
+    assert "standing" not in metadata["properties"]
