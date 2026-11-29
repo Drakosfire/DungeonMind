@@ -431,3 +431,39 @@ def test_cache_bounds_and_partition_use_current_per_record_seal():
     cache._remember(pin, "entities", {"too-large": (ParsedEntity("too-large"), 4)},
                     {"too-large": "large"})
     assert not cache._read(pin, "entities", ("too-large",), {"too-large": "large"})
+
+
+def test_selective_source_query_schema_factory_receives_the_verified_pin(pg, selective_graph):
+    repo, _, ordinary = selective_graph
+    neighborhood._publish(pg.database, ordinary)
+    schemas = []
+
+    def request_for_schema(schema):
+        schemas.append(schema)
+        return ordinary.request
+
+    def resolve_descriptors(*_):
+        return ordinary.domain_contract, ordinary.semantic_profile
+
+    options = dict(
+        request=ordinary.request,
+        resolve_descriptors=resolve_descriptors,
+        domain_policy=ordinary.domain_policy,
+    )
+    with open_selective_source_query(
+        repo, **options, request_for_schema=request_for_schema
+    ) as read:
+        assert read is not None
+        assert read[1].search_entities("b") == SearchReadService().search_entities(ordinary, "b")
+    assert schemas == [ordinary.parsed.graph_schema]
+    with (
+        pytest.raises(PersistenceIntegrityError, match="factory changed its pin"),
+        open_selective_source_query(
+            repo,
+            **options,
+            request_for_schema=lambda _: ordinary.request.model_copy(
+                update={"revision_id": "unrelated"}
+            ),
+        ),
+    ):
+        pytest.fail("mismatched factory result reached a query")

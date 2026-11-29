@@ -452,6 +452,7 @@ def open_selective_source_query(
     domain_policy: DomainAdmissionPolicy,
     source_audience_labels: Sequence[str] = (),
     fact_cache: SelectiveFactCache | None = None,
+    request_for_schema: Callable[[str], ProjectionRequest | ProjectionRequestV2] | None = None,
 ) -> Iterator[
     tuple[NativeTextSourceAccessContext[NativeTextSourceMembership], SelectiveQueryRead] | None
 ]:
@@ -467,6 +468,10 @@ def open_selective_source_query(
             return
         revision, digest, content = activation
         proof = open_selective_read_proof(content, expected_sha256=digest, revision=revision)
+        if request_for_schema is not None:
+            request = request_for_schema(revision.graph_schema)
+            if (request.space_id, request.revision_id) != pin:
+                raise PersistenceIntegrityError("selective query schema factory changed its pin")
         domain, profile = resolve_descriptors(
             revision.domain_contract_ref, revision.semantic_profile_ref,
         )
