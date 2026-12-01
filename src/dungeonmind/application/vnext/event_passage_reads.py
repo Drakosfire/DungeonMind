@@ -3,8 +3,9 @@
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from typing import Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from dungeonmind.contracts.base import DungeonMindModel
 from dungeonmind.contracts.vnext.common import NonBlankId, QualifiedTerm, Sha256Hex
@@ -32,6 +33,9 @@ class EventPassageSourcePin(DungeonMindModel):
     source_revision_id: NonBlankId
     content_sha256: Sha256Hex
 
+    def identity(self) -> tuple[str, str, str]:
+        return self.source_artifact_id, self.source_revision_id, self.content_sha256
+
 
 class EventPassageTerms(DungeonMindModel):
     """Placement and label terms from the caller's verified domain/profile."""
@@ -46,8 +50,21 @@ class EventPassageRequest(DungeonMindModel):
     graph_revision_id: NonBlankId
     sources: tuple[EventPassageSourcePin, ...] = Field(max_length=MAX_EVENT_PASSAGE_SOURCES)
     terms: EventPassageTerms
+    source_priority: tuple[EventPassageSourcePin, ...] = Field(
+        default=(), max_length=MAX_EVENT_PASSAGE_SOURCES,
+    )
     limit: int = Field(default=MAX_EVENT_PASSAGE_RESULTS, ge=1, le=MAX_EVENT_PASSAGE_RESULTS)
 
+
+    @model_validator(mode="after")
+    def _validate_source_priority(self) -> Self:
+        scope = {pin.identity() for pin in self.sources}
+        priority = tuple(pin.identity() for pin in self.source_priority)
+        if len(priority) != len(set(priority)):
+            raise ValueError("event passage source priority pins must be unique")
+        if any(pin not in scope for pin in priority):
+            raise ValueError("event passage source priority pin is outside the exact request scope")
+        return self
 
 @dataclass(frozen=True, slots=True)
 class EventPassage:
