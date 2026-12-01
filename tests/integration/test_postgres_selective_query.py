@@ -2,7 +2,7 @@
 
 import pytest
 
-from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy
+from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy, ExcludeByAssertionIdPolicy
 from dungeonmind.application.vnext.entity_reads import EntityClaimsResult, EntityReadService
 from dungeonmind.application.vnext.evidence_reads import EvidenceReadService
 from dungeonmind.application.vnext.materialization import encode_native_graph_payload
@@ -467,3 +467,426 @@ def test_selective_source_query_schema_factory_receives_the_verified_pin(pg, sel
         ),
     ):
         pytest.fail("mismatched factory result reached a query")
+
+
+@pytest.mark.parametrize(
+    ("witness", "scope_size", "dense", "denial"),
+    [
+        ("Q04", 1, False, None), ("Q09", 1, False, None), ("Q04", 47, False, None),
+        ("Q09", 46, False, None), ("Q09", 48, False, None), ("Q09", 48, True, None),
+        pytest.param("Q09", 48, True, "assertion", id="player-hidden-placements"),
+        pytest.param("Q09", 48, True, "evidence", id="player-hidden-evidence"),
+        pytest.param("Q09", 48, True, "planned", id="dense-planned-placements"),
+        pytest.param("Q09", 48, True, "policy", id="dense-custom-policy-denials"),
+        pytest.param("Q09", 48, True, "metadata", id="undeclared-domain-metadata"),
+        pytest.param("Q09", 48, False, "fair", id="multipartition-source-fairness"),
+        pytest.param("Q09", 1, False, "conflict", id="contradictory-timeline-placement"),
+    ],
+)
+def test_event_passages_return_verified_label_and_reopen_exact_bytes(
+    pg, monkeypatch, witness, scope_size, dense, denial,
+):
+    from dataclasses import asdict
+    from hashlib import sha256
+    from time import perf_counter
+
+    from psycopg import Connection
+
+    from dungeonmind.application.vnext._selective_read_proof import source_support_key
+    from dungeonmind.application.vnext.event_passage_reads import (
+        EventPassageRequest,
+        EventPassageSourcePin,
+        EventPassageTerms,
+    )
+    from dungeonmind.application.vnext.initialization import initialize_empty_knowledge_space
+    from dungeonmind.application.vnext.native_source_access import open_admitted_native_text
+    from dungeonmind.application.vnext.native_source_admission import (
+        publish_native_text_source_evidence,
+    )
+    from dungeonmind.contracts.vnext.common import (
+        DomainMetadataEntry,
+        DomainTemporalScope,
+        KnowledgeStanding,
+        LabelsAnyVisibility,
+        ScopeBinding,
+    )
+    from dungeonmind.contracts.vnext.domain import Assertion, AssertionMetadata, EntityRefValue
+    from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
+    from dungeonmind.contracts.vnext.projection import ProjectionRequest
+    from dungeonmind.domain.canonical import canonical_json
+    from dungeonmind.infrastructure.postgres import selective_query
+    from dungeonmind.infrastructure.postgres.selective_query import read_selective_event_passages
+    from dungeonmind.infrastructure.postgres.selective_read_projection import (
+        publish_selective_read_projection,
+    )
+    from dungeonmind.infrastructure.postgres.vnext_sources import (
+        PostgresNativeSourceEvidenceRepository,
+    )
+    from tests.unit.test_vnext_native_source_admission import NOW, _domain, _profile, _request
+
+    repo = PostgresNativeSourceEvidenceRepository(pg.database)
+    from dungeonmind.contracts.vnext.domain import SemanticProfileDescriptorV3
+
+    terms = EventPassageTerms(
+        placement_predicate="test:on_timeline" if witness == "Q04" else "test.custom:on_timeline",
+        label_predicate="test:name",
+        observed_claim_mode="test:observed", temporal_schema="test:anchor",
+    )
+    domain = _domain(visibility_labels=["test:gm"]).model_copy(update={
+        "claim_modes": [terms.observed_claim_mode, "test:planned"],
+        "scope_axes": ["test:partition"],
+        "temporal_extension_schemas": [terms.temporal_schema],
+    })
+    profile = type(_profile()).model_validate({
+        **_profile().model_dump(),
+        "predicates": [
+            {"term": terms.placement_predicate, "allowed_value_kinds": ["entity_ref"]},
+            {"term": terms.label_predicate, "allowed_value_kinds": ["literal"]},
+        ],
+    })
+    if witness == "Q09":
+        profile = SemanticProfileDescriptorV3.model_validate({
+            **profile.model_dump(),
+            "schema_version": "dm_semantic_profile_v3",
+            "term_namespaces": ["test", "test.custom"],
+            "predicates": [{"term": terms.label_predicate, "allowed_value_kinds": ["literal"]}],
+            "open_predicate_namespaces": [
+                {"namespace": "test.custom", "allowed_value_kinds": ["entity_ref"]},
+            ],
+        })
+    space = "space:event-passages"
+    genesis = initialize_empty_knowledge_space(
+        repository=repo, space_id=space, initialization_id="init:events",
+        created_at=NOW, domain_contract=domain, semantic_profile=profile,
+    )
+    body = "Under a violet dawn, the caravan departed." if witness == "Q04" else (
+        "Session notes\nThe gate opened beneath the lanterns."
+    )
+    parent_revision = genesis.published_revision_id
+    inaccessible_evidence = []
+    if denial == "evidence":
+        private_request = _request(
+            space_id=space, parent_revision_id=parent_revision,
+            admission_id="admit:private", body="GM-only source.",
+            visibility=LabelsAnyVisibility(labels=["test:gm"]),
+        )
+        private = publish_native_text_source_evidence(
+            repository=repo, request=private_request, domain_contract=domain,
+            semantic_profile=profile,
+        )
+        parent_revision = private.published_revision_id
+        inaccessible_evidence = [private.bindings[0].evidence_ref_id]
+    other_sources = []
+    other_evidence = []
+    for index in range(scope_size - 1):
+        other_request = _request(
+            space_id=space, parent_revision_id=parent_revision,
+            admission_id=f"admit:unseen-{index}", body=f"Unrelated source {index}",
+        )
+        other = publish_native_text_source_evidence(
+            repository=repo, request=other_request, domain_contract=domain,
+            semantic_profile=profile,
+        )
+        parent_revision = other.published_revision_id
+        other_evidence.append(other.bindings[0].evidence_ref_id)
+        other_sources.append(EventPassageSourcePin(
+            source_artifact_id=other.source_artifact_id,
+            source_revision_id=other.source_revision_id,
+            content_sha256=other_request.expected_body_sha256,
+        ))
+    source_request = _request(space_id=space, parent_revision_id=parent_revision, body=body)
+    encoded = body.encode()
+    split = encoded.index(b" ")
+    spans = [
+        source_request.spans[0].model_copy(update={
+            "client_ref": f"part-{index}", "start_byte": start, "end_byte": end,
+            "expected_slice_sha256": sha256(encoded[start:end]).hexdigest(),
+        })
+        for index, (start, end) in enumerate(((0, split), (split, len(encoded))))
+    ]
+    source_request = source_request.model_copy(update={"spans": spans})
+    source = publish_native_text_source_evidence(
+        repository=repo, request=source_request, domain_contract=domain, semantic_profile=profile,
+    )
+    parent = repo.get_revision(space, source.published_revision_id)
+    evidence_ids = [binding.evidence_ref_id for binding in source.bindings]
+    label = "The Northern Exodus" if witness == "Q04" else "Opening the Ash Gate"
+    metadata = AssertionMetadata(
+        standing="established", visibility={"kind": "public"}, epistemic_basis="asserted",
+        claim_mode=terms.observed_claim_mode,
+        temporal_scope=DomainTemporalScope(schema_term=terms.temporal_schema, payload={"day": 1}),
+    )
+    assertions = [
+        Assertion(
+            assertion_id="placement", subject_entity_id="event",
+            predicate=terms.placement_predicate,
+            value=EntityRefValue(entity_id="timeline"),
+            metadata=metadata.model_copy(update={"evidence_ref_ids": evidence_ids}),
+        ),
+        Assertion(
+            assertion_id="name", subject_entity_id="event", predicate=terms.label_predicate,
+            value=LiteralValue(value=label), metadata=metadata,
+        ),
+    ]
+    if denial == "conflict":
+        placement = assertions[0]
+        assertions.append(placement.model_copy(update={
+            "assertion_id": "other-placement",
+            "metadata": placement.metadata.model_copy(update={
+                "temporal_scope": DomainTemporalScope(
+                    schema_term=terms.temporal_schema, payload={"day": 2},
+                ),
+            }),
+        }))
+    if dense:
+        for source_index, evidence_id in enumerate(other_evidence):
+            for index in range(64):
+                assertions.append(Assertion(
+                    assertion_id=f"other:{source_index:02}:{index:02}",
+                    subject_entity_id="unrelated",
+                    predicate=terms.placement_predicate,
+                    value=EntityRefValue(entity_id="timeline"),
+                    metadata=metadata.model_copy(update={
+                        "evidence_ref_ids": [evidence_id, *inaccessible_evidence],
+                        "domain_metadata": [
+                            DomainMetadataEntry(schema="test:undeclared", payload={}),
+                        ] if denial == "metadata" else [],
+                        "claim_mode": "test:planned" if denial == "planned"
+                        else terms.observed_claim_mode,
+                        "visibility": LabelsAllVisibility(labels=["test:gm"])
+                        if denial == "assertion" else metadata.visibility,
+                    }),
+                ))
+    if denial == "fair":
+        def key(item):
+            return source_support_key(item.source_artifact_id, item.source_revision_id)
+
+        early = min(range(len(other_sources)), key=lambda index: key(other_sources[index]))
+        assert key(other_sources[early]) < source_support_key(
+            source.source_artifact_id, source.source_revision_id,
+        )
+        for index in range(64):
+            assertions.append(Assertion(
+                assertion_id=f"partition:{index:02}", subject_entity_id="unrelated",
+                predicate=terms.placement_predicate, value=EntityRefValue(entity_id="timeline"),
+                metadata=metadata.model_copy(update={
+                    "evidence_ref_ids": [other_evidence[early]],
+                    "scope": [ScopeBinding(axis="test:partition", value=str(index))],
+                }),
+            ))
+    if denial:
+        for index in range(40):
+            assertions.append(Assertion(
+                assertion_id=f"hidden-label:{index:02}",
+                subject_entity_id="event",
+                predicate=terms.label_predicate,
+                value=LiteralValue(value="GM-only conflicting label"),
+                metadata=metadata.model_copy(update={
+                    "visibility": LabelsAllVisibility(labels=["test:gm"])
+                    if denial not in {"policy", "metadata"} else metadata.visibility,
+                    "domain_metadata": [
+                        DomainMetadataEntry(schema="test:undeclared", payload={}),
+                    ] if denial == "metadata" else [],
+                }),
+            ))
+    payload = {
+        **parent.graph_payload,
+        "entities": [
+            Entity(entity_id=key).model_dump(mode="json")
+            for key in ("event", "timeline", "unrelated")
+        ],
+        "assertions": [item.model_dump(mode="json") for item in sorted(
+            assertions, key=lambda item: item.assertion_id,
+        )],
+    }
+    child = repo.publish_revision(PublishKnowledgeRevisionCommand(
+        space_id=space, parent_revision_id=source.published_revision_id,
+        expected_parent_revision_id=source.published_revision_id,
+        operation_ids=["op:event"], graph_schema=parent.revision.graph_schema,
+        graph_payload=payload,
+        domain_contract_ref=parent.revision.domain_contract_ref,
+        semantic_profile_ref=parent.revision.semantic_profile_ref, created_at=NOW,
+    ))
+    revision = child.revision.revision_id
+    publish_selective_read_projection(
+        pg.database, space_id=space, revision_id=revision, event_terms=terms,
+    )
+    projection = ProjectionRequest(
+        space_id=space, revision_id=revision, scope_selector=ScopeSelector(
+            include_unscoped=True, wildcard_axes=["test:partition"],
+        ),
+        standing_selector=[KnowledgeStanding.ESTABLISHED],
+    )
+    source_pin = EventPassageSourcePin(
+        source_artifact_id=source.source_artifact_id, source_revision_id=source.source_revision_id,
+        content_sha256=source_request.expected_body_sha256,
+    )
+    request = EventPassageRequest(
+        graph_revision_id=revision, sources=(*other_sources, source_pin), terms=terms,
+    )
+
+    policy = (
+        ExcludeByAssertionIdPolicy(
+            domain.admission_policy_id,
+            frozenset(item.assertion_id for item in assertions[2:]),
+        )
+        if denial == "policy" else AlwaysAdmitPolicy(domain.admission_policy_id)
+    )
+
+    def read(passage_request):
+        return read_selective_event_passages(
+            repo, request=projection, passage_request=passage_request, domain_contract=domain,
+            semantic_profile=profile, domain_policy=policy,
+            source_audience_labels=(),
+        )
+
+    fetch = selective_query._fetch
+    row_counts = []
+
+    def measure_fetch(*args, **kwargs):
+        fetched = fetch(*args, **kwargs)
+        row_counts.append((args[3], len(fetched)))
+        return fetched
+
+    monkeypatch.setattr(selective_query, "_fetch", measure_fetch)
+    execute = Connection.execute
+    sql_selects = []
+
+    def measure_sql(connection, query, *args, **kwargs):
+        cursor = execute(connection, query, *args, **kwargs)
+        if cursor.statusmessage and cursor.statusmessage.startswith("SELECT "):
+            sql_selects.append(cursor.rowcount)
+        return cursor
+
+    with monkeypatch.context() as metrics:
+        metrics.setattr(Connection, "execute", measure_sql)
+        started = perf_counter()
+        result = read(request)
+        first_ms = (perf_counter() - started) * 1000
+        cold_rows = row_counts.copy()
+        first_selects = tuple(sql_selects)
+        sql_selects.clear()
+        started = perf_counter()
+        assert read(request) == result
+        second_ms = (perf_counter() - started) * 1000
+        assert tuple(sql_selects) == first_selects
+    returned_bytes = len(canonical_json([asdict(row) for row in result.passages]).encode())
+    print(
+        f"{witness} scope={scope_size} selective_rows={sum(n for _, n in cold_rows)} "
+        f"sql_selects={len(first_selects)} sql_returned_rows={sum(first_selects)} "
+        f"result_bytes={returned_bytes} first_ms={first_ms:.2f} repeat_ms={second_ms:.2f}"
+    )
+    assert result.complete is (denial != "fair" and (bool(denial) or not dense))
+    if dense and denial is None:
+        assert ("source_support_page", 64) in cold_rows
+        # The last source is still reached. Some unrelated postings are deliberately unread.
+        assert ("assertions", 2017) in cold_rows
+    if denial == "conflict":
+        assert result.complete
+        assert result.passages == ()
+        return
+    assert [(p.start_byte, p.end_byte) for p in result.passages] == [
+        (0, split), (split, len(encoded)),
+    ]
+    source_context = open_native_text_source_access_context(
+        repository=repo, space_id=space, revision_id=revision, domain_contract=domain,
+    )
+    for passage in result.passages:
+        assert (passage.event_id, passage.label, passage.timeline_entity_id) == (
+            "event", label, "timeline",
+        )
+        reopened = open_admitted_native_text(source_context, passage.evidence_ref_id)
+        assert reopened.status == "available"
+        assert (
+            reopened.span_start_byte, reopened.span_end_byte, reopened.span_sha256,
+            reopened.body_text,
+        ) == (passage.start_byte, passage.end_byte, passage.slice_sha256, body)
+    truncated = read(request.model_copy(update={"limit": 1}))
+    assert not truncated.complete
+    assert truncated.passages == result.passages[:1]
+    assert read(request.model_copy(update={"sources": tuple(reversed(request.sources))})) == result
+    assert read(request.model_copy(update={"sources": ()})).passages == ()
+    with pytest.raises(ValueError, match="Graph pin"):
+        read(request.model_copy(update={"graph_revision_id": "wrong"}))
+    with pytest.raises(ValueError, match="terms do not match"):
+        read(request.model_copy(update={
+            "terms": terms.model_copy(update={"observed_claim_mode": "test:planned"}),
+        }))
+    with pytest.raises(ValueError, match="source pin"):
+        read(request.model_copy(update={"sources": (
+            source_pin.model_copy(update={"content_sha256": "0" * 64}),
+        )}))
+    if scope_size == 1:
+        with pg.database.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE dungeonmind.knowledge_native_source_admissions SET body_bytes = %s
+                WHERE space_id = %s AND source_revision_id = %s
+                """,
+                (b"x" * len(encoded), space, source.source_revision_id),
+            )
+        with pytest.raises(PersistenceIntegrityError, match="source body digest"):
+            read(request)
+        with pg.database.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE dungeonmind.knowledge_native_source_admissions SET body_bytes = %s
+                WHERE space_id = %s AND source_revision_id = %s
+                """,
+                (encoded, space, source.source_revision_id),
+            )
+        assert read(request) == result
+        head = repo.get_head(space)
+        withdrawal_epoch = repo.withdraw_native_source(
+            space_id=space,
+            source_artifact_id=source.source_artifact_id,
+            source_revision_id=source.source_revision_id,
+        )
+        assert withdrawal_epoch == result.source_authority_epoch + 1
+        assert repo.get_head(space) == head
+        with pytest.raises(ValueError, match="source pin is unavailable"):
+            read(request)
+
+
+def test_selective_projection_reactivates_v1_atomically(pg, selective_graph, monkeypatch):
+    from dungeonmind.application.vnext import _selective_read_proof
+    from dungeonmind.application.vnext._selective_read_proof import (
+        SOURCE_SUPPORT_DIRECTORY,
+        open_selective_read_proof,
+    )
+    from dungeonmind.application.vnext.event_passage_reads import EventPassageTerms
+    from dungeonmind.infrastructure.postgres import selective_read_projection
+    from dungeonmind.infrastructure.postgres._selective_revision import _load_activation
+
+    _, _, ordinary = selective_graph
+    pin = (ordinary.parsed.space_id, ordinary.parsed.revision_id)
+
+    terms = EventPassageTerms(
+        placement_predicate="test:relates", label_predicate="test:title",
+        observed_claim_mode="test:fact", temporal_schema="test:anchor",
+    )
+    legacy = neighborhood._publish(pg.database, ordinary)
+    assert neighborhood._publish(pg.database, ordinary) == legacy
+    with monkeypatch.context() as limits:
+        limits.setattr(_selective_read_proof, "_MAX_EVENT_DIRECTORY_BYTES", 0)
+        with pytest.raises(PersistenceUnavailableError, match="directory bytes"):
+            selective_read_projection.publish_selective_read_projection(
+                pg.database, space_id=pin[0], revision_id=pin[1], event_terms=terms,
+            )
+        assert neighborhood._publish(pg.database, ordinary) == legacy
+
+
+    with pg.database.transaction() as connection:
+        revision, digest, content = _load_activation(connection, pin)
+        proof = open_selective_read_proof(content, expected_sha256=digest, revision=revision)
+        assert SOURCE_SUPPORT_DIRECTORY not in proof.buckets
+        upgraded = selective_read_projection.publish_selective_read_projection(
+            pg.database, space_id=pin[0], revision_id=pin[1], event_terms=terms,
+        )
+        assert _load_activation(connection, pin)[1] == upgraded
+    assert legacy != upgraded
+    assert neighborhood._publish(pg.database, ordinary) == upgraded
+    with pg.database.transaction() as connection:
+        revision, digest, content = _load_activation(connection, pin)
+        proof = open_selective_read_proof(content, expected_sha256=digest, revision=revision)
+        assert SOURCE_SUPPORT_DIRECTORY in proof.buckets

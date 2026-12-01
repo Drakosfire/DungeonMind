@@ -1,0 +1,172 @@
+# Core Event-backed passage read
+
+**Active.** The Core lane adopts the Buddy handoff under the owner’s explicit
+approval of the verified projection extension. Codex is the Core implementer.
+The implementation branch is `codex/core-event-passage-read`, based on
+`85d8835c886aae7ecae08604397f5095f1a47cb0`.
+
+One Core PR precedes the Buddy consumer. Core #294, #295, and #298 were
+checked for overlap. The slice builds on Core main independently of those PRs.
+
+## Core write scope
+
+- `Docs/Handoffs/HANDOFF-RETRIEVAL-core-event-passage-read.md`
+- `src/dungeonmind/application/vnext/_selective_read_proof.py`
+- `src/dungeonmind/application/vnext/admission.py`
+- `src/dungeonmind/application/vnext/event_passage_reads.py`
+- `src/dungeonmind/infrastructure/postgres/selective_query.py`
+- `src/dungeonmind/infrastructure/postgres/selective_read_projection.py`
+- `src/dungeonmind/infrastructure/postgres/vnext_sources.py`
+- `tests/unit/test_vnext_selective_read_proof.py`
+- `tests/integration/test_postgres_selective_query.py`
+
+## Existing proofs
+
+Version 1 stays readable for its existing consumers. The Event read requires
+version 2. Pass the owning adapter’s exact `event_terms` to the projection publisher
+for each pinned revision needed by the consumer. The publisher seals these
+terms, and the Event read refuses a request with different terms. It verifies the original revision and legacy
+proof before adding authenticated source postings and updating the activation
+in the same transaction. Deploy readers that understand both proof versions
+before publishing version 2 proofs.
+
+Core qualification requires the separate Q04 and Q09 witnesses, exact citation
+reopening, authorization and truncation tests, and measured typical and
+maximum source scope. Buddy activates the consumer after reviewed Core merge.
+
+## Candidate callable and bounds
+
+Call `read_selective_event_passages` in
+`dungeonmind.infrastructure.postgres.selective_query` with the Core
+repository, current projection request and source audience, exact pinned
+domain and semantic profile, domain admission policy, and an
+`EventPassageRequest` from `dungeonmind.application.vnext.event_passage_reads`.
+The passage request names the same Graph revision and up to 48 exact source
+artifact/revision/body-digest pins. It also supplies four domain/profile
+terms for the placement predicate, label predicate, observed claim mode,
+and temporal schema. Supply these from the owning adapter's fixed domain
+configuration. The read opens a fresh source epoch. Consumers must reacquire
+the caller's current authority before reuse.
+
+The exact posting lookup reads at most 48 source directory rows and 64
+pages of at most 32 assertion/evidence pairs, including candidates later
+excluded by admission. Page selection takes one page per source before
+advancing to the next page, ordered by the canonical source key. The read
+then selects at most 128 candidate subjects, omits any subject with more
+than 32 assertions, and omits subjects with relevant assertions citing
+more than 16 evidence IDs each. The limits apply before downstream
+Graph fact loads. The existing activation verifier still hashes the
+primary Graph representation in PostgreSQL and opens the revision proof
+directory. The existing native source metadata verifier works over
+source-local receipts and their mirrored proofs. Those costs are outside
+the posting limits and need separate measurement at serving scale.
+
+Return at most 32 Event/span records and at most 32,768 bytes for their
+canonical UTF-8 JSON array. Sort by artifact, source revision, byte start,
+byte end, Event ID, placement assertion ID, and evidence ID. Each record
+contains the visible label, timeline target, source pin, and original span
+identity, interval and digest. No source body is transferred by the
+metadata reader. PostgreSQL hashes the stored source bytes for selected
+span proofs to reject same-length corruption before returning metadata.
+
+`complete=True` includes a verified empty result. `complete=False` can
+carry verified results and means unreturned evidence is unexplored. Keep
+ordinary offers and avoid extra reads or controller rounds solely on
+truncation. Invalid pins/terms raise `ValueError`. Missing activation or
+an older proof raises `PersistenceUnavailableError`. Detected binding or
+proof corruption raises `PersistenceIntegrityError`. These errors return
+no passage result.
+
+## Candidate measurements
+
+Disposable PostgreSQL 16 fixture, first and immediate repeat reads. Both
+runs opened a fresh read scope. The fixture had warm database buffers
+from setup, so the first-read column is not a server cold-cache benchmark.
+
+| Witness | Source pins | Selective rows fetched | Result rows / bytes | First / repeat |
+| --- | ---: | ---: | ---: | ---: |
+| Q04 | 1 | 18 | 2 / 1,340 | 18.89 / 17.71 ms |
+| Q09 | 1 | 18 | 2 / 1,342 | 15.37 / 15.26 ms |
+| Q04 | 47 | 18 | 2 / 1,340 | 24.02 / 23.17 ms |
+| Q09 | 46 | 18 | 2 / 1,342 | 22.34 / 22.37 ms |
+| Q09 | 48 | 18 | 2 / 1,342 | 21.70 / 21.07 ms |
+| Q09 dense | 48 | 2,239 | 2 / 1,342 | 74.70 / 71.93 ms |
+
+Large scopes above are synthetic, with the two real postings in the last
+input source and no postings in the additional sources. Both spans
+reopen using the ordinary exact citation reader. A one-record limit
+returns the first sorted span and marks the result truncated. The 46–47
+retained campaign/session-pair runs, serving
+revision publication digests, and actual rollback reader compatibility
+are still pending qualification. A new read can consume v1 and v2 for
+ordinary operations, but pre-change readers require v1. Do not re-activate
+a serving revision while its rollback reader still requires v1.
+
+## Admission before work limits
+
+The candidate now seals assertion partitions by scope, visibility, and
+lifecycle or standing. It checks those coordinates before spending either
+the source page budget or the per-subject assertion budget. A PostgreSQL
+regression verifies that 3,008 GM-only placements and 40 GM-only labels on
+the visible Event leave the player's two extents and complete disposition
+unchanged. Full admission still runs before assembling output.
+
+Partition directory enumeration has its own publication-time limits below.
+The custom-policy path applies full admission before its posting and subject limits. Buddy's current read-context
+builder uses the built-in AlwaysAdmitPolicy after Core's generic gates;
+that does not remove the evidence-chain requirement.
+
+Source and subject partitions also seal the exact immutable evidence
+dependencies of their members. The reader verifies each distinct evidence
+record and applies Core's existing evidence gate against current source
+provenance before either posting limit. The player regression also passes
+when otherwise public placement assertions cite a GM-only source.
+Before activation, the publisher checks the worst possible 48-source
+directory read and the worst 128-subject directory read independently.
+Each wave allows at most 8,192 partition entries, 16,384 candidate members,
+16,384 evidence reference occurrences, and 4 MiB of canonical directory data. Each
+metric sums the largest allowed set of buckets for that metric. An
+oversized revision cannot activate Event proof v2. The test also verifies
+that an existing v1 proof remains active if this qualification fails.
+
+These are directory and dependency bounds for a qualified revision. The
+measured selective-row totals omit the provenance receipt queries and
+primary Graph verification. Total database work and serving-size qualification remain open review items.
+
+Custom policy uses the qualified member ceiling to admit the entire
+eligible wave first. It then keeps at most 2,048 allowed postings in
+deterministic page traversal order and checks the 32-per-subject cap
+after policy admission. The dense custom-policy fixture rejected 3,008
+otherwise visible placements and 40 conflicting labels while preserving
+both exact spans and the complete disposition. At 48 pins it fetched
+3,313 selective rows and took 229.62 / 194.91 ms first / repeat with
+warm database buffers.
+
+The scheduler advances one page per source in canonical source-key
+order, even when a source has many admissible partitions. A fixture with
+64 partitions on the first source still returned both exact spans from a
+later source and reported truncation. Undeclared assertion metadata,
+claim modes, and temporal schemas are rejected before page and subject
+caps. At dense scope, a fixture with 3,008 undeclared-metadata placements
+and 40 undeclared labels preserved both spans and complete disposition.
+
+SQL instrumentation counted SELECTs and rows returned to the client,
+including provenance and activation reads. Typical one-pin Q09 used
+33 SELECTs and 35 returned rows at 16.18 / 15.58 ms first / repeat.
+Sparse 48-pin Q09 used 33 SELECTs and 129 rows at 22.08 / 22.84 ms.
+Dense 48-pin Q09 used 33 SELECTs and 2,538 rows at 76.15 / 73.60 ms.
+The dense custom-policy case used 47 SELECTs and 3,618 rows at
+223.97 / 191.26 ms. These timings use warm database buffers. Returned
+SQL rows exclude PostgreSQL internal work, including rows rejected by a
+plan node and bytes hashed to verify the Graph and selected sources.
+
+The retained Elderwyld Graph revision
+`rev:5293c1b237a0064bd16fffd080bfa6b1` passed proof derivation with the
+adapter's exact vocabulary in a read-only evaluator check. Filtering
+unrelated Graph claims at publication reduced the worst 48-source wave
+from 19,519 members to 1,744. The worst 128-subject wave counts 575
+members. The derived proof was 4,439,047 bytes and took about 845 ms in
+process. Its SHA-256 was
+`ffce154e00de798c7632600b7feff708009a28a709b2ac3da58c0aa619103d49`.
+This digest is an in-memory derivation witness. An activation receipt,
+retained runtime reads, and serving/rollback verification remain pending.

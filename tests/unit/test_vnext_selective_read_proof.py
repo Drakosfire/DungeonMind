@@ -3,18 +3,27 @@
 import json
 from datetime import UTC, datetime
 from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
 
 from dungeonmind.application.vnext._read_artifact import _decode_authenticated_fact_rows
 from dungeonmind.application.vnext._selective_read_proof import (
+    SOURCE_SUPPORT_DIRECTORY,
+    SOURCE_SUPPORT_PAGE,
+    SOURCE_SUPPORT_PAGE_SIZE,
+    _qualify_event_directory,
+    _source_support_buckets,
     build_selective_read_projection,
     build_selective_read_proof,
     open_selective_read_proof,
+    source_support_key,
     verify_selective_buckets,
     verify_selective_records,
 )
+from dungeonmind.application.vnext.admission import predicate_value_kind_allowed
 from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
+from dungeonmind.application.vnext.event_passage_reads import EventPassageTerms
 from dungeonmind.application.vnext.records import StoredKnowledgeRevision
 from dungeonmind.contracts.semantic_profile import SemanticProfileRef
 from dungeonmind.contracts.vnext.common import (
@@ -29,10 +38,12 @@ from dungeonmind.contracts.vnext.domain import (
     DomainContractRef,
     Entity,
     EntityRefValue,
+    SemanticProfileDescriptorV2,
+    SemanticProfileDescriptorV3,
 )
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
 from dungeonmind.domain.canonical import canonical_sha256
-from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.domain.errors import PersistenceIntegrityError, PersistenceUnavailableError
 
 
 @pytest.fixture
@@ -125,6 +136,68 @@ def test_selected_fact_integrity_and_absence(sample):
         )
 
 
+def test_source_support_groups_exact_pins_and_pages_in_stable_order():
+    evidence = SimpleNamespace(
+        evidence_role="support", can_open_source=True, can_highlight_span=True,
+        source_artifact_id="artifact", source_revision_id="r1", source_span_ref_id="span",
+    )
+    other = SimpleNamespace(
+        evidence_role="support", can_open_source=True, can_highlight_span=True,
+        source_artifact_id="artifact", source_revision_id="r2", source_span_ref_id="span",
+    )
+    ids = tuple(f"assertion:{i:03}" for i in range(SOURCE_SUPPORT_PAGE_SIZE + 1))
+    parsed = SimpleNamespace(
+        evidence_by_id={"second": other, "first": evidence, "unreferenced": evidence},
+        evidence_supporters={"first": tuple(reversed(ids)), "second": ("other",)},
+    )
+    selector = {
+        "scope": [], "visibility": {"kind": "public"}, "standing": "established", "lifecycle": None,
+        "evidence_ref_ids": [], "predicate": "demo:edge", "value_kind": "entity_ref",
+        "self_edge": False, "claim_mode": "demo:fact", "temporal_schema": None,
+        "metadata_schemas": [],
+    }
+    selectors = {identifier: selector for identifier in (*ids, "other")}
+    buckets = _source_support_buckets(parsed, selectors)
+    group = canonical_sha256(selector)
+    key = source_support_key("artifact", "r1")
+    other_key = source_support_key("artifact", "r2")
+    assert buckets[SOURCE_SUPPORT_DIRECTORY] == {
+        key: [[group, selector, len(ids)]], other_key: [[group, selector, 1]],
+    }
+    assert buckets[SOURCE_SUPPORT_PAGE] == {
+        f"{key}:{group}:0": [[identifier, "first"] for identifier in ids[:-1]],
+        f"{key}:{group}:1": [[ids[-1], "first"]],
+        f"{other_key}:{group}:0": [["other", "second"]],
+    }
+
+
+def test_legacy_projection_keeps_existing_postings_readable(sample):
+    revision, edge, _ = sample
+    payload = {
+        "entities": [Entity(entity_id=name).model_dump(mode="json") for name in ("a", "b")],
+        "assertions": [edge],
+        "aliases": [],
+        "evidence": [],
+    }
+    stored = StoredKnowledgeRevision.seal(revision, payload)
+    legacy = build_selective_read_projection(stored)
+    terms = EventPassageTerms(
+        placement_predicate="demo:edge", label_predicate="demo:name",
+        observed_claim_mode="demo:fact", temporal_schema="demo:anchor",
+    )
+    projected = build_selective_read_projection(stored, event_terms=terms)
+    legacy_proof = open_trusted(revision, legacy.proof)
+    current_proof = open_trusted(revision, projected.proof)
+    assert legacy_proof.event_terms is None
+    assert current_proof.event_terms == terms
+    assert SOURCE_SUPPORT_DIRECTORY not in legacy_proof.buckets
+    assert legacy_proof.records == current_proof.records
+    assert legacy_proof.buckets == {
+        key: current_proof.buckets[key] for key in legacy_proof.buckets
+    }
+    verify_selective_buckets(legacy_proof, "incoming", ["b"], [("b", [["ab", "a", "b"]])])
+
+
 def test_audience_graph_proof_binds_revision_and_decodes_selected_records(sample):
     v1_revision, edge, _ = sample
     edge["schema_version"] = "dm_assertion_v2"
@@ -161,3 +234,45 @@ def test_audience_graph_proof_binds_revision_and_decodes_selected_records(sample
             proof, "assertions", ["ab"],
             [("ab", {**selected, "metadata": {**selected["metadata"], "lifecycle": "active"}})],
         )
+
+@pytest.mark.parametrize(
+    ("constant", "ceiling", "message"),
+    [
+        ("_MAX_EVENT_DIRECTORY_ENTRIES", 2, "partitions"),
+        ("_MAX_EVENT_DIRECTORY_DEPENDENCIES", 4, "evidence references"),
+        ("_MAX_EVENT_DIRECTORY_BYTES", 1, "directory bytes"),
+    ],
+)
+def test_event_directory_checks_worst_scope_before_activation(monkeypatch, constant, ceiling,
+                                                            message):
+    from dungeonmind.application.vnext import _selective_read_proof
+
+    entry = ["group", {"evidence_ref_ids": ["a", "b"]}, 99]
+    directory = {"one": [entry], "two": [entry, entry], "three": [entry]}
+    _qualify_event_directory(directory, max_keys=2)
+    monkeypatch.setattr(_selective_read_proof, constant, ceiling)
+    with pytest.raises(PersistenceUnavailableError, match=message):
+        _qualify_event_directory(directory, max_keys=2)
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_last_fixed_predicate_declaration_remains_authoritative(version):
+    profile_data = {
+        "profile_id": "demo.profile",
+        "profile_revision": "1",
+        "term_namespaces": ["demo", "open"],
+        "predicates": [
+            {"term": "demo:edge", "allowed_value_kinds": ["literal"]},
+            {"term": "demo:edge", "allowed_value_kinds": ["entity_ref"]},
+        ],
+    }
+    if version == 3:
+        profile = SemanticProfileDescriptorV3.model_validate({
+            **profile_data,
+            "open_predicate_namespaces": [
+                {"namespace": "open", "allowed_value_kinds": ["entity_ref"]},
+            ],
+        })
+    else:
+        profile = SemanticProfileDescriptorV2.model_validate(profile_data)
+    assert predicate_value_kind_allowed("demo:edge", "entity_ref", semantic_profile=profile)
+    assert not predicate_value_kind_allowed("demo:edge", "literal", semantic_profile=profile)
