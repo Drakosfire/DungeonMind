@@ -49,6 +49,7 @@ _SOURCE_SUPPORT_FAMILIES = {
     SUBJECT_ASSERTION_PARTITION,
 }
 _V2_BUCKET_FAMILIES = _BUCKET_FAMILIES | _SOURCE_SUPPORT_FAMILIES
+_MAX_EVENT_DIRECTORY_MEMBERS = 16_384
 _MAX_EVENT_DIRECTORY_ENTRIES = 8_192
 _MAX_EVENT_DIRECTORY_DEPENDENCIES = 16_384
 _MAX_EVENT_DIRECTORY_BYTES = 4 * 1024 * 1024
@@ -170,15 +171,18 @@ def _qualify_event_directory(
     charges each reference even if the query can reuse a previously verified row.
     """
     widths = []
+    members = []
     references = []
     sizes = []
     for entries in directory.values():
         widths.append(len(entries))
+        members.append(sum(count for _, _, count in entries))
         references.append(sum(len(selector["evidence_ref_ids"]) for _, selector, _ in entries))
         sizes.append(len(canonical_json(entries).encode("utf-8")))
 
     for values, maximum, label in (
         (widths, _MAX_EVENT_DIRECTORY_ENTRIES, "partitions"),
+        (members, _MAX_EVENT_DIRECTORY_MEMBERS, "candidate members"),
         (references, _MAX_EVENT_DIRECTORY_DEPENDENCIES, "evidence references"),
         (sizes, _MAX_EVENT_DIRECTORY_BYTES, "directory bytes"),
     ):

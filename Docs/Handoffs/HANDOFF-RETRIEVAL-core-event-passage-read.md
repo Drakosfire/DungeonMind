@@ -110,7 +110,7 @@ the visible Event leave the player's two extents and complete disposition
 unchanged. Full admission still runs before assembling output.
 
 Partition directory enumeration has its own publication-time limits below.
-Custom policy exclusions still need work-limit non-interference proof. Buddy's current read-context
+The custom-policy path applies full admission before its posting and subject limits. Buddy's current read-context
 builder uses the built-in AlwaysAdmitPolicy after Core's generic gates;
 that does not remove the evidence-chain requirement.
 
@@ -121,13 +121,21 @@ provenance before either posting limit. The player regression also passes
 when otherwise public placement assertions cite a GM-only source.
 Before activation, the publisher checks the worst possible 48-source
 directory read and the worst 128-subject directory read independently.
-Each wave allows at most 8,192 partition entries, 16,384 evidence
-reference occurrences, and 4 MiB of canonical directory data. Each
+Each wave allows at most 8,192 partition entries, 16,384 candidate members,
+16,384 evidence reference occurrences, and 4 MiB of canonical directory data. Each
 metric sums the largest allowed set of buckets for that metric. An
 oversized revision cannot activate Event proof v2. The test also verifies
 that an existing v1 proof remains active if this qualification fails.
 
 These are directory and dependency bounds for a qualified revision. The
 measured selective-row totals omit the provenance receipt queries and
-primary Graph verification. Custom policy, total database work, and
-serving-size qualification remain open review items.
+primary Graph verification. Total database work and serving-size qualification remain open review items.
+
+Custom policy uses the qualified member ceiling to admit the entire
+eligible wave first. It then keeps at most 2,048 allowed postings in
+deterministic page traversal order and checks the 32-per-subject cap
+after policy admission. The dense custom-policy fixture rejected 3,008
+otherwise visible placements and 40 conflicting labels while preserving
+both exact spans and the complete disposition. At 48 pins it fetched
+3,313 selective rows and took 229.62 / 194.91 ms first / repeat with
+warm database buffers.

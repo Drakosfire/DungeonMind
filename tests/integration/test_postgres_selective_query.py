@@ -2,7 +2,7 @@
 
 import pytest
 
-from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy
+from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy, ExcludeByAssertionIdPolicy
 from dungeonmind.application.vnext.entity_reads import EntityClaimsResult, EntityReadService
 from dungeonmind.application.vnext.evidence_reads import EvidenceReadService
 from dungeonmind.application.vnext.materialization import encode_native_graph_payload
@@ -477,6 +477,7 @@ def test_selective_source_query_schema_factory_receives_the_verified_pin(pg, sel
         pytest.param("Q09", 48, True, "assertion", id="player-hidden-placements"),
         pytest.param("Q09", 48, True, "evidence", id="player-hidden-evidence"),
         pytest.param("Q09", 48, True, "planned", id="dense-planned-placements"),
+        pytest.param("Q09", 48, True, "policy", id="dense-custom-policy-denials"),
         pytest.param("Q09", 1, False, "conflict", id="contradictory-timeline-placement"),
     ],
 )
@@ -640,7 +641,8 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
                 predicate=terms.label_predicate,
                 value=LiteralValue(value="GM-only conflicting label"),
                 metadata=metadata.model_copy(update={
-                    "visibility": LabelsAllVisibility(labels=["test:gm"]),
+                    "visibility": LabelsAllVisibility(labels=["test:gm"])
+                    if denial != "policy" else metadata.visibility,
                 }),
             ))
     payload = {
@@ -677,10 +679,18 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         graph_revision_id=revision, sources=(*other_sources, source_pin), terms=terms,
     )
 
+    policy = (
+        ExcludeByAssertionIdPolicy(
+            domain.admission_policy_id,
+            frozenset(item.assertion_id for item in assertions[2:]),
+        )
+        if denial == "policy" else AlwaysAdmitPolicy(domain.admission_policy_id)
+    )
+
     def read(passage_request):
         return read_selective_event_passages(
             repo, request=projection, passage_request=passage_request, domain_contract=domain,
-            semantic_profile=profile, domain_policy=AlwaysAdmitPolicy(domain.admission_policy_id),
+            semantic_profile=profile, domain_policy=policy,
             source_audience_labels=(),
         )
 

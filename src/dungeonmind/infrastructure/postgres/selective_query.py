@@ -397,9 +397,16 @@ class SelectiveQueryRead:
             ):
                 raise ValueError("event passage source pin is unavailable")
 
+        custom_policy = type(self._policy) is not AlwaysAdmitPolicy
         postings, complete = self._source_support(
-            tuple(pins), terms=terms, max_pages=MAX_EVENT_PASSAGE_PAGES,
+            tuple(pins), terms=terms, max_pages=None if custom_policy else MAX_EVENT_PASSAGE_PAGES,
         )
+        if custom_policy:
+            admitted = self._admit_event_assertions({key for _, key, _ in postings})
+            allowed = tuple(posting for posting in postings if posting[1] in admitted)
+            posting_limit = MAX_EVENT_PASSAGE_PAGES * SOURCE_SUPPORT_PAGE_SIZE
+            complete &= len(allowed) <= posting_limit
+            postings = allowed[:posting_limit]
         matches = {
             fact.assertion_id: fact
             for fact in cast(tuple[ParsedAssertion, ...], self._decoded(
@@ -414,7 +421,10 @@ class SelectiveQueryRead:
         included = {}
         groups_by_subject = self._admitted_partitions(directories, terms, include_labels=True)
         for subject, groups in zip(subjects, groups_by_subject, strict=True):
-            if sum(count for _, count in groups) > MAX_EVENT_PASSAGE_SUBJECT_ASSERTIONS:
+            if (
+                not custom_policy
+                and sum(count for _, count in groups) > MAX_EVENT_PASSAGE_SUBJECT_ASSERTIONS
+            ):
                 complete = False
                 continue
             for group, count in groups:
@@ -427,13 +437,19 @@ class SelectiveQueryRead:
             if len(members) != count or not all(isinstance(member, str) for member in members):
                 raise PersistenceIntegrityError("selective subject assertion partition is invalid")
             ids.update(members)
+        if custom_policy:
+            ids = self._admit_event_assertions(ids)
         relevant = [
             fact for fact in cast(tuple[ParsedAssertion, ...], self._decoded("assertions", ids))
             if _placement(fact, terms) or fact.predicate == terms.label_predicate
         ]
+        counts: dict[str, int] = defaultdict(int)
+        for fact in relevant:
+            counts[fact.subject_entity_id] += 1
         oversized = {
             fact.subject_entity_id for fact in relevant
             if len(fact.metadata.evidence_ref_ids) > MAX_EVENT_PASSAGE_ASSERTION_EVIDENCE
+            or counts[fact.subject_entity_id] > MAX_EVENT_PASSAGE_SUBJECT_ASSERTIONS
         }
         complete &= not oversized
         relevant = [fact for fact in relevant if fact.subject_entity_id not in oversized]
@@ -511,7 +527,7 @@ class SelectiveQueryRead:
         )
 
     def _source_support(
-        self, source_keys: Sequence[str], *, terms: EventPassageTerms, max_pages: int,
+        self, source_keys: Sequence[str], *, terms: EventPassageTerms, max_pages: int | None,
     ) -> tuple[tuple[tuple[str, str, str], ...], bool]:
         """Read verified source-key/assertion/evidence postings within a page budget."""
         if SOURCE_SUPPORT_DIRECTORY not in self._proof.buckets:
@@ -525,15 +541,16 @@ class SelectiveQueryRead:
                 pages = (count + SOURCE_SUPPORT_PAGE_SIZE - 1) // SOURCE_SUPPORT_PAGE_SIZE
                 total_pages += pages
                 page_counts.append((key, group, count, pages))
+        page_limit = total_pages if max_pages is None else max_pages
         requests = []
-        for offset in range(min(total_pages, max_pages)):
+        for offset in range(min(total_pages, page_limit)):
             for key, group, count, pages in page_counts:
-                if len(requests) == max_pages:
+                if len(requests) == page_limit:
                     break
                 if offset < pages:
                     size = min(SOURCE_SUPPORT_PAGE_SIZE, count - offset * SOURCE_SUPPORT_PAGE_SIZE)
                     requests.append((key, f"{key}:{group}:{offset}", size))
-            if len(requests) == max_pages:
+            if len(requests) == page_limit:
                 break
         buckets = self._buckets(SOURCE_SUPPORT_PAGE, [page for _, page, _ in requests])
         result = []
@@ -546,7 +563,13 @@ class SelectiveQueryRead:
                 ):
                     raise PersistenceIntegrityError("selective source support posting is malformed")
                 result.append((key, pair[0], pair[1]))
-        return tuple(result), total_pages <= max_pages
+        return tuple(result), total_pages <= page_limit
+
+    def _admit_event_assertions(self, ids: set[str]) -> set[str]:
+        if not ids:
+            return set()
+        context = self._context(ids)
+        return set(context.admit_candidates(sorted(ids)).admitted_assertion_ids)
 
     def _admitted_partitions(
         self, directories: Sequence[Sequence[Any]], terms: EventPassageTerms, *,
