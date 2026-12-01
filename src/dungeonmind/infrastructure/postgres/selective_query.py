@@ -21,6 +21,7 @@ from dungeonmind.application.vnext._selective_read_proof import (
     SUBJECT_ASSERTION_COUNT,
     SUBJECT_ASSERTION_PARTITION,
     SelectiveReadProof,
+    event_partition_matches,
     open_selective_read_proof,
     source_support_key,
     verify_selective_buckets,
@@ -590,18 +591,9 @@ class SelectiveQueryRead:
             for group, selector, count in entries:
                 if group != canonical_sha256(selector) or type(count) is not int or count <= 0:
                     raise PersistenceIntegrityError("selective assertion partition is invalid")
-                is_placement = (
-                    selector["predicate"] == terms.placement_predicate
-                    and selector["value_kind"] == "entity_ref"
-                    and not selector["self_edge"]
-                    and selector["claim_mode"] == terms.observed_claim_mode
-                    and selector["temporal_schema"] == terms.temporal_schema
-                )
-                is_label = (
-                    include_labels and selector["predicate"] == terms.label_predicate
-                    and selector["value_kind"] == "literal"
-                )
-                if (is_placement or is_label) and self._source_partition_visible(selector):
+                if event_partition_matches(
+                    selector, terms, include_labels=include_labels,
+                ) and self._source_partition_visible(selector):
                     evidence = tuple(selector["evidence_ref_ids"])
                     groups.append((group, count, evidence))
                     dependency_ids.update(evidence)
@@ -790,8 +782,10 @@ def read_selective_event_passages(
             raise PersistenceUnavailableError("event passage projection is unavailable")
         revision, digest, content = activation
         proof = open_selective_read_proof(content, expected_sha256=digest, revision=revision)
-        if SOURCE_SUPPORT_DIRECTORY not in proof.buckets:
+        if proof.event_terms is None:
             raise PersistenceUnavailableError("event passage projection requires reactivation")
+        if proof.event_terms != passage_request.terms:
+            raise ValueError("event passage terms do not match the activated projection")
         domain = _verified_source_domain(revision, domain_contract)
         # The Event query authenticates only the evidence reached by source postings.
         membership = NativeTextSourceMembership(_parse_revision_identity(revision), FrozenDict([]))

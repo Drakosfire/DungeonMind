@@ -22,7 +22,11 @@ from dungeonmind.domain.errors import PersistenceIntegrityError, PersistenceUnav
 
 from ._read_artifact import parse_verified_source_rows
 from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
-from .event_passage_reads import MAX_EVENT_PASSAGE_SOURCES, MAX_EVENT_PASSAGE_SUBJECTS
+from .event_passage_reads import (
+    MAX_EVENT_PASSAGE_SOURCES,
+    MAX_EVENT_PASSAGE_SUBJECTS,
+    EventPassageTerms,
+)
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA
 from .model import ParsedKnowledgeRevision
 from .records import ParsedEntityRefValue, StoredKnowledgeRevision
@@ -61,6 +65,7 @@ class _SelectiveReadProofWire(DungeonMindModel):
     revision_id: str
     revision_sha256: Sha256Hex
     payload_sha256: Sha256Hex
+    event_terms: EventPassageTerms | None = None
     records: dict[str, dict[str, Sha256Hex]]
     buckets: dict[str, dict[str, Sha256Hex]]
 
@@ -69,6 +74,7 @@ class _SelectiveReadProofWire(DungeonMindModel):
 class SelectiveReadProof:
     """Authenticated, deeply immutable seal directory for the checked pin."""
 
+    event_terms: EventPassageTerms | None
     records: Mapping[str, Mapping[str, str]]
     buckets: Mapping[str, Mapping[str, str]]
 
@@ -85,7 +91,7 @@ def build_selective_read_proof(stored: StoredKnowledgeRevision) -> bytes:
 
 
 def build_selective_read_projection(
-    stored: StoredKnowledgeRevision, *, include_source_support: bool = True,
+    stored: StoredKnowledgeRevision, *, event_terms: EventPassageTerms | None = None,
 ) -> SelectiveReadProjection:
     """Derive the published rows and their seals from one verified revision."""
     revision = stored.revision
@@ -126,9 +132,20 @@ def build_selective_read_projection(
             edges[key] = entries
         buckets[name] = edges
 
-    if include_source_support:
-        buckets.update(_source_support_buckets(parsed, records["assertions"]))
-        buckets.update(_subject_assertion_buckets(parsed, records["assertions"]))
+    if event_terms is not None:
+        selectors = {
+            key: _partition_selector(assertion) for key, assertion in records["assertions"].items()
+        }
+        placement = {
+            key: value for key, value in selectors.items()
+            if event_partition_matches(value, event_terms, include_labels=False)
+        }
+        subjects = {
+            key: value for key, value in selectors.items()
+            if event_partition_matches(value, event_terms, include_labels=True)
+        }
+        buckets.update(_source_support_buckets(parsed, placement))
+        buckets.update(_subject_assertion_buckets(parsed, subjects))
         _qualify_event_directory(
             buckets[SOURCE_SUPPORT_DIRECTORY], max_keys=MAX_EVENT_PASSAGE_SOURCES,
         )
@@ -138,12 +155,14 @@ def build_selective_read_projection(
 
     proof = _SelectiveReadProofWire(
         format_version=(
-            "dm_selective_read_proof_v2" if include_source_support else "dm_selective_read_proof_v1"
+            "dm_selective_read_proof_v2"
+            if event_terms is not None else "dm_selective_read_proof_v1"
         ),
         space_id=revision.space_id,
         revision_id=revision.revision_id,
         revision_sha256=canonical_sha256(revision.model_dump(mode="json")),
         payload_sha256=stored.graph_payload_sha256,
+        event_terms=event_terms,
         records={
             table: {key: canonical_sha256(row) for key, row in values.items()}
             for table, values in records.items()
@@ -156,7 +175,7 @@ def build_selective_read_projection(
 
 
     return SelectiveReadProjection(
-        proof=canonical_json(proof.model_dump(mode="json")).encode("utf-8"),
+        proof=canonical_json(proof.model_dump(mode="json", exclude_none=True)).encode("utf-8"),
         records=records,
         buckets=buckets,
     )
@@ -195,7 +214,7 @@ def source_support_key(artifact_id: str, revision_id: str) -> str:
 
 
 def _source_support_buckets(
-    parsed: ParsedKnowledgeRevision, assertions: Mapping[str, Mapping[str, Any]],
+    parsed: ParsedKnowledgeRevision, selectors: Mapping[str, dict[str, Any]],
 ) -> dict[str, dict[str, list[Any]]]:
     postings: dict[str, dict[str, list[list[str]]]] = {}
     partitions: dict[str, dict[str, Any]] = {}
@@ -210,7 +229,9 @@ def _source_support_buckets(
             continue
         key = source_support_key(evidence.source_artifact_id, evidence.source_revision_id)
         for assertion_id in parsed.evidence_supporters.get(evidence_id, ()):
-            selector = _partition_selector(assertions[assertion_id])
+            selector = selectors.get(assertion_id)
+            if selector is None:
+                continue
             group = canonical_sha256(selector)
             partitions[group] = selector
             postings.setdefault(key, {}).setdefault(group, []).append([assertion_id, evidence_id])
@@ -245,15 +266,32 @@ def _partition_selector(assertion: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def event_partition_matches(
+    selector: Mapping[str, Any], terms: EventPassageTerms, *, include_labels: bool,
+) -> bool:
+    return (
+        selector["predicate"] == terms.placement_predicate
+        and selector["value_kind"] == "entity_ref"
+        and not selector["self_edge"]
+        and selector["claim_mode"] == terms.observed_claim_mode
+        and selector["temporal_schema"] == terms.temporal_schema
+    ) or (
+        include_labels and selector["predicate"] == terms.label_predicate
+        and selector["value_kind"] == "literal"
+    )
+
+
 def _subject_assertion_buckets(
-    parsed: ParsedKnowledgeRevision, assertions: Mapping[str, Mapping[str, Any]],
+    parsed: ParsedKnowledgeRevision, selectors: Mapping[str, dict[str, Any]],
 ) -> dict[str, dict[str, list[Any]]]:
     directory: dict[str, list[Any]] = {}
     partitions: dict[str, list[Any]] = {}
     for subject, ids in parsed.assertions_by_subject.items():
         groups: dict[str, tuple[dict[str, Any], list[str]]] = {}
         for identifier in ids:
-            selector = _partition_selector(assertions[identifier])
+            selector = selectors.get(identifier)
+            if selector is None:
+                continue
             group = canonical_sha256(selector)
             groups.setdefault(group, (selector, []))[1].append(identifier)
         entries = []
@@ -285,6 +323,8 @@ def open_selective_read_proof(
         revision.graph_payload_sha256,
     ):
         raise PersistenceIntegrityError("selective proof revision binding mismatch")
+    if (proof.event_terms is not None) != (proof.format_version == "dm_selective_read_proof_v2"):
+        raise PersistenceIntegrityError("selective proof Event vocabulary binding mismatch")
     families = (
         _V2_BUCKET_FAMILIES
         if proof.format_version == "dm_selective_read_proof_v2"
@@ -293,6 +333,7 @@ def open_selective_read_proof(
     if proof.records.keys() != _RECORD_IDS.keys() or proof.buckets.keys() != families:
         raise PersistenceIntegrityError("selective proof families are incomplete or unknown")
     return SelectiveReadProof(
+        event_terms=proof.event_terms,
         records=MappingProxyType(
             {key: MappingProxyType(value) for key, value in proof.records.items()}
         ),

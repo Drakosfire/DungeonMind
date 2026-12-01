@@ -22,6 +22,7 @@ from dungeonmind.application.vnext._selective_read_proof import (
     verify_selective_records,
 )
 from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
+from dungeonmind.application.vnext.event_passage_reads import EventPassageTerms
 from dungeonmind.application.vnext.records import StoredKnowledgeRevision
 from dungeonmind.contracts.semantic_profile import SemanticProfileRef
 from dungeonmind.contracts.vnext.common import (
@@ -152,15 +153,8 @@ def test_source_support_groups_exact_pins_and_pages_in_stable_order():
         "self_edge": False, "claim_mode": "demo:fact", "temporal_schema": None,
         "metadata_schemas": [],
     }
-    records = {
-        identifier: {
-            "metadata": selector | {"temporal_scope": {"kind": "timeless"}, "domain_metadata": []},
-            "value": {"kind": "entity_ref", "entity_id": "b"},
-            "predicate": "demo:edge", "subject_entity_id": "a",
-        }
-        for identifier in (*ids, "other")
-    }
-    buckets = _source_support_buckets(parsed, records)
+    selectors = {identifier: selector for identifier in (*ids, "other")}
+    buckets = _source_support_buckets(parsed, selectors)
     group = canonical_sha256(selector)
     key = source_support_key("artifact", "r1")
     other_key = source_support_key("artifact", "r2")
@@ -183,10 +177,16 @@ def test_legacy_projection_keeps_existing_postings_readable(sample):
         "evidence": [],
     }
     stored = StoredKnowledgeRevision.seal(revision, payload)
-    legacy = build_selective_read_projection(stored, include_source_support=False)
-    projected = build_selective_read_projection(stored)
+    legacy = build_selective_read_projection(stored)
+    terms = EventPassageTerms(
+        placement_predicate="demo:edge", label_predicate="demo:name",
+        observed_claim_mode="demo:fact", temporal_schema="demo:anchor",
+    )
+    projected = build_selective_read_projection(stored, event_terms=terms)
     legacy_proof = open_trusted(revision, legacy.proof)
     current_proof = open_trusted(revision, projected.proof)
+    assert legacy_proof.event_terms is None
+    assert current_proof.event_terms == terms
     assert SOURCE_SUPPORT_DIRECTORY not in legacy_proof.buckets
     assert legacy_proof.records == current_proof.records
     assert legacy_proof.buckets == {

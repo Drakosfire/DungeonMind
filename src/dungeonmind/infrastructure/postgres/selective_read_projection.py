@@ -9,6 +9,7 @@ from dungeonmind.application.vnext._selective_read_proof import (
     build_selective_read_projection,
     open_selective_read_proof,
 )
+from dungeonmind.application.vnext.event_passage_reads import EventPassageTerms
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase, jsonb
@@ -25,7 +26,7 @@ def publish_selective_read_projection(
     *,
     space_id: str,
     revision_id: str,
-    include_source_support: bool = False,
+    event_terms: EventPassageTerms | None = None,
 ) -> str:
     """Derive one verified projection and make it visible in a single commit.
 
@@ -51,7 +52,7 @@ def publish_selective_read_projection(
         source_digest = source["source_sql_sha256"]
         source_fingerprint = source["record_fingerprint"]
         projection = build_selective_read_projection(
-            stored, include_source_support=include_source_support,
+            stored, event_terms=event_terms,
         )
         digest = sha256(projection.proof).hexdigest()
         inserted = connection.execute(
@@ -83,19 +84,21 @@ def publish_selective_read_projection(
             ):
                 raise PersistenceIntegrityError("selective projection activation drift")
             previous_digest = existing["proof_sha256"]
-            open_selective_read_proof(
+            existing_proof = open_selective_read_proof(
                 bytes(existing["content"]),
                 expected_sha256=previous_digest,
                 revision=stored.revision,
             )
             if previous_digest == digest:
                 return digest
-            if not include_source_support:
-                current = build_selective_read_projection(stored, include_source_support=True)
+            if event_terms is None and existing_proof.event_terms is not None:
+                current = build_selective_read_projection(
+                    stored, event_terms=existing_proof.event_terms,
+                )
                 if bytes(existing["content"]) != current.proof:
                     raise PersistenceIntegrityError("selective projection activation drift")
                 return previous_digest
-            legacy = build_selective_read_projection(stored, include_source_support=False)
+            legacy = build_selective_read_projection(stored)
             if bytes(existing["content"]) != legacy.proof:
                 raise PersistenceIntegrityError("selective projection activation drift")
             connection.execute(

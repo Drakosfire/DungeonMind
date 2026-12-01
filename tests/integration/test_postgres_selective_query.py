@@ -696,7 +696,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
     ))
     revision = child.revision.revision_id
     publish_selective_read_projection(
-        pg.database, space_id=space, revision_id=revision, include_source_support=True,
+        pg.database, space_id=space, revision_id=revision, event_terms=terms,
     )
     projection = ProjectionRequest(
         space_id=space, revision_id=revision, scope_selector=ScopeSelector(
@@ -795,6 +795,10 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
     assert read(request.model_copy(update={"sources": ()})).passages == ()
     with pytest.raises(ValueError, match="Graph pin"):
         read(request.model_copy(update={"graph_revision_id": "wrong"}))
+    with pytest.raises(ValueError, match="terms do not match"):
+        read(request.model_copy(update={
+            "terms": terms.model_copy(update={"observed_claim_mode": "test:planned"}),
+        }))
     with pytest.raises(ValueError, match="source pin"):
         read(request.model_copy(update={"sources": (
             source_pin.model_copy(update={"content_sha256": "0" * 64}),
@@ -837,19 +841,24 @@ def test_selective_projection_reactivates_v1_atomically(pg, selective_graph, mon
         SOURCE_SUPPORT_DIRECTORY,
         open_selective_read_proof,
     )
+    from dungeonmind.application.vnext.event_passage_reads import EventPassageTerms
     from dungeonmind.infrastructure.postgres import selective_read_projection
     from dungeonmind.infrastructure.postgres._selective_revision import _load_activation
 
     _, _, ordinary = selective_graph
     pin = (ordinary.parsed.space_id, ordinary.parsed.revision_id)
 
+    terms = EventPassageTerms(
+        placement_predicate="test:relates", label_predicate="test:title",
+        observed_claim_mode="test:fact", temporal_schema="test:anchor",
+    )
     legacy = neighborhood._publish(pg.database, ordinary)
     assert neighborhood._publish(pg.database, ordinary) == legacy
     with monkeypatch.context() as limits:
         limits.setattr(_selective_read_proof, "_MAX_EVENT_DIRECTORY_BYTES", 0)
         with pytest.raises(PersistenceUnavailableError, match="directory bytes"):
             selective_read_projection.publish_selective_read_projection(
-                pg.database, space_id=pin[0], revision_id=pin[1], include_source_support=True,
+                pg.database, space_id=pin[0], revision_id=pin[1], event_terms=terms,
             )
         assert neighborhood._publish(pg.database, ordinary) == legacy
 
@@ -859,7 +868,7 @@ def test_selective_projection_reactivates_v1_atomically(pg, selective_graph, mon
         proof = open_selective_read_proof(content, expected_sha256=digest, revision=revision)
         assert SOURCE_SUPPORT_DIRECTORY not in proof.buckets
         upgraded = selective_read_projection.publish_selective_read_projection(
-            pg.database, space_id=pin[0], revision_id=pin[1], include_source_support=True,
+            pg.database, space_id=pin[0], revision_id=pin[1], event_terms=terms,
         )
         assert _load_activation(connection, pin)[1] == upgraded
     assert legacy != upgraded

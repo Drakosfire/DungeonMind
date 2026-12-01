@@ -22,8 +22,9 @@ checked for overlap. The slice builds on Core main independently of those PRs.
 ## Existing proofs
 
 Version 1 stays readable for its existing consumers. The Event read requires
-version 2. Pass `include_source_support=True` to the projection publisher for each pinned
-revision needed by the consumer. It verifies the original revision and legacy
+version 2. Pass the owning adapter’s exact `event_terms` to the projection publisher
+for each pinned revision needed by the consumer. The publisher seals these
+terms, and the Event read refuses a request with different terms. It verifies the original revision and legacy
 proof before adding authenticated source postings and updating the activation
 in the same transaction. Deploy readers that understand both proof versions
 before publishing version 2 proofs.
@@ -157,3 +158,14 @@ The dense custom-policy case used 47 SELECTs and 3,618 rows at
 223.97 / 191.26 ms. These timings use warm database buffers. Returned
 SQL rows exclude PostgreSQL internal work, including rows rejected by a
 plan node and bytes hashed to verify the Graph and selected sources.
+
+The retained Elderwyld Graph revision
+`rev:5293c1b237a0064bd16fffd080bfa6b1` passed proof derivation with the
+adapter's exact vocabulary in a read-only evaluator check. Filtering
+unrelated Graph claims at publication reduced the worst 48-source wave
+from 19,519 members to 1,744. The worst 128-subject wave counts 575
+members. The derived proof was 4,439,047 bytes and took about 845 ms in
+process. Its SHA-256 was
+`ffce154e00de798c7632600b7feff708009a28a709b2ac3da58c0aa619103d49`.
+This digest is an in-memory derivation witness. An activation receipt,
+retained runtime reads, and serving/rollback verification remain pending.
