@@ -477,6 +477,7 @@ def test_selective_source_query_schema_factory_receives_the_verified_pin(pg, sel
         pytest.param("Q09", 48, True, "assertion", id="player-hidden-placements"),
         pytest.param("Q09", 48, True, "evidence", id="player-hidden-evidence"),
         pytest.param("Q09", 48, True, "planned", id="dense-planned-placements"),
+        pytest.param("Q09", 1, False, "conflict", id="contradictory-timeline-placement"),
     ],
 )
 def test_event_passages_return_verified_label_and_reopen_exact_bytes(
@@ -605,6 +606,16 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
             value=LiteralValue(value=label), metadata=metadata,
         ),
     ]
+    if denial == "conflict":
+        placement = assertions[0]
+        assertions.append(placement.model_copy(update={
+            "assertion_id": "other-placement",
+            "metadata": placement.metadata.model_copy(update={
+                "temporal_scope": DomainTemporalScope(
+                    schema_term=terms.temporal_schema, payload={"day": 2},
+                ),
+            }),
+        }))
     if dense:
         for source_index, evidence_id in enumerate(other_evidence):
             for index in range(64):
@@ -699,6 +710,10 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         assert ("source_support_page", 64) in cold_rows
         # The last source is still reached. Some unrelated postings are deliberately unread.
         assert ("assertions", 2017) in cold_rows
+    if denial == "conflict":
+        assert result.complete
+        assert result.passages == ()
+        return
     assert [(p.start_byte, p.end_byte) for p in result.passages] == [
         (0, split), (split, len(encoded)),
     ]
