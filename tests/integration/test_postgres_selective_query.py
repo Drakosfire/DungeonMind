@@ -476,6 +476,7 @@ def test_selective_source_query_schema_factory_receives_the_verified_pin(pg, sel
         ("Q09", 46, False, None), ("Q09", 48, False, None), ("Q09", 48, True, None),
         pytest.param("Q09", 48, True, "assertion", id="player-hidden-placements"),
         pytest.param("Q09", 48, True, "evidence", id="player-hidden-evidence"),
+        pytest.param("Q09", 48, True, "planned", id="dense-planned-placements"),
     ],
 )
 def test_event_passages_return_verified_label_and_reopen_exact_bytes(
@@ -520,7 +521,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         observed_claim_mode="test:observed", temporal_schema="test:anchor",
     )
     domain = _domain(visibility_labels=["test:gm"]).model_copy(update={
-        "claim_modes": [terms.observed_claim_mode],
+        "claim_modes": [terms.observed_claim_mode, "test:planned"],
         "temporal_extension_schemas": [terms.temporal_schema],
     })
     profile = type(_profile()).model_validate({
@@ -610,13 +611,12 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
                 assertions.append(Assertion(
                     assertion_id=f"other:{source_index:02}:{index:02}",
                     subject_entity_id="unrelated",
-                    predicate=terms.placement_predicate if denial else terms.label_predicate,
-                    value=(
-                        EntityRefValue(entity_id="timeline")
-                        if denial else LiteralValue(value="Unrelated entry")
-                    ),
+                    predicate=terms.placement_predicate,
+                    value=EntityRefValue(entity_id="timeline"),
                     metadata=metadata.model_copy(update={
                         "evidence_ref_ids": [evidence_id, *inaccessible_evidence],
+                        "claim_mode": "test:planned" if denial == "planned"
+                        else terms.observed_claim_mode,
                         "visibility": LabelsAllVisibility(labels=["test:gm"])
                         if denial == "assertion" else metadata.visibility,
                     }),

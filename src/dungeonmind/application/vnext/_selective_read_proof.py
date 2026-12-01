@@ -161,7 +161,13 @@ def _source_support_buckets(
     postings: dict[str, dict[str, list[list[str]]]] = {}
     partitions: dict[str, dict[str, Any]] = {}
     for evidence_id, evidence in parsed.evidence_by_id.items():
-        if not evidence.source_revision_id or not evidence.source_span_ref_id:
+        if (
+            evidence.evidence_role != "support"
+            or not evidence.can_open_source
+            or not evidence.can_highlight_span
+            or not evidence.source_revision_id
+            or not evidence.source_span_ref_id
+        ):
             continue
         key = source_support_key(evidence.source_artifact_id, evidence.source_revision_id)
         for assertion_id in parsed.evidence_supporters.get(evidence_id, ()):
@@ -184,9 +190,18 @@ def _source_support_buckets(
 
 def _partition_selector(assertion: Mapping[str, Any]) -> dict[str, Any]:
     metadata = assertion["metadata"]
+    value = assertion["value"]
+    temporal = metadata["temporal_scope"]
     return {
-        name: metadata.get(name)
-        for name in ("scope", "visibility", "standing", "lifecycle", "evidence_ref_ids")
+        **{
+            name: metadata.get(name)
+            for name in ("scope", "visibility", "standing", "lifecycle", "evidence_ref_ids")
+        },
+        "predicate": assertion["predicate"],
+        "value_kind": value["kind"],
+        "self_edge": value.get("entity_id") == assertion["subject_entity_id"],
+        "claim_mode": metadata["claim_mode"],
+        "temporal_schema": temporal.get("schema") if temporal["kind"] == "domain_ref" else None,
     }
 
 

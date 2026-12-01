@@ -133,9 +133,11 @@ def test_selected_fact_integrity_and_absence(sample):
 
 def test_source_support_groups_exact_pins_and_pages_in_stable_order():
     evidence = SimpleNamespace(
+        evidence_role="support", can_open_source=True, can_highlight_span=True,
         source_artifact_id="artifact", source_revision_id="r1", source_span_ref_id="span",
     )
     other = SimpleNamespace(
+        evidence_role="support", can_open_source=True, can_highlight_span=True,
         source_artifact_id="artifact", source_revision_id="r2", source_span_ref_id="span",
     )
     ids = tuple(f"assertion:{i:03}" for i in range(SOURCE_SUPPORT_PAGE_SIZE + 1))
@@ -145,9 +147,17 @@ def test_source_support_groups_exact_pins_and_pages_in_stable_order():
     )
     selector = {
         "scope": [], "visibility": {"kind": "public"}, "standing": "established", "lifecycle": None,
-        "evidence_ref_ids": [],
+        "evidence_ref_ids": [], "predicate": "demo:edge", "value_kind": "entity_ref",
+        "self_edge": False, "claim_mode": "demo:fact", "temporal_schema": None,
     }
-    records = {identifier: {"metadata": selector} for identifier in (*ids, "other")}
+    records = {
+        identifier: {
+            "metadata": selector | {"temporal_scope": {"kind": "timeless"}},
+            "value": {"kind": "entity_ref", "entity_id": "b"},
+            "predicate": "demo:edge", "subject_entity_id": "a",
+        }
+        for identifier in (*ids, "other")
+    }
     buckets = _source_support_buckets(parsed, records)
     group = canonical_sha256(selector)
     key = source_support_key("artifact", "r1")

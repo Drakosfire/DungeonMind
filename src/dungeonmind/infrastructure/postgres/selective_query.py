@@ -46,6 +46,7 @@ from dungeonmind.application.vnext.event_passage_reads import (
     EventPassage,
     EventPassageRequest,
     EventPassageResult,
+    EventPassageTerms,
     _bounded_passages,
     _event_labels,
     _placement,
@@ -396,7 +397,9 @@ class SelectiveQueryRead:
             ):
                 raise ValueError("event passage source pin is unavailable")
 
-        postings, complete = self._source_support(tuple(pins), max_pages=MAX_EVENT_PASSAGE_PAGES)
+        postings, complete = self._source_support(
+            tuple(pins), terms=terms, max_pages=MAX_EVENT_PASSAGE_PAGES,
+        )
         matches = {
             fact.assertion_id: fact
             for fact in cast(tuple[ParsedAssertion, ...], self._decoded(
@@ -409,7 +412,8 @@ class SelectiveQueryRead:
         subjects = subjects[:MAX_EVENT_PASSAGE_SUBJECTS]
         directories = self._buckets(SUBJECT_ASSERTION_COUNT, subjects)
         included = {}
-        for subject, groups in zip(subjects, self._admitted_partitions(directories), strict=True):
+        groups_by_subject = self._admitted_partitions(directories, terms, include_labels=True)
+        for subject, groups in zip(subjects, groups_by_subject, strict=True):
             if sum(count for _, count in groups) > MAX_EVENT_PASSAGE_SUBJECT_ASSERTIONS:
                 complete = False
                 continue
@@ -507,7 +511,7 @@ class SelectiveQueryRead:
         )
 
     def _source_support(
-        self, source_keys: Sequence[str], *, max_pages: int,
+        self, source_keys: Sequence[str], *, terms: EventPassageTerms, max_pages: int,
     ) -> tuple[tuple[tuple[str, str, str], ...], bool]:
         """Read verified source-key/assertion/evidence postings within a page budget."""
         if SOURCE_SUPPORT_DIRECTORY not in self._proof.buckets:
@@ -516,7 +520,7 @@ class SelectiveQueryRead:
         directory = self._buckets(SOURCE_SUPPORT_DIRECTORY, keys)
         page_counts = []
         total_pages = 0
-        for key, entries in zip(keys, self._admitted_partitions(directory), strict=True):
+        for key, entries in zip(keys, self._admitted_partitions(directory, terms), strict=True):
             for group, count in entries:
                 pages = (count + SOURCE_SUPPORT_PAGE_SIZE - 1) // SOURCE_SUPPORT_PAGE_SIZE
                 total_pages += pages
@@ -545,7 +549,8 @@ class SelectiveQueryRead:
         return tuple(result), total_pages <= max_pages
 
     def _admitted_partitions(
-        self, directories: Sequence[Sequence[Any]],
+        self, directories: Sequence[Sequence[Any]], terms: EventPassageTerms, *,
+        include_labels: bool = False,
     ) -> list[list[tuple[str, int]]]:
         candidates: list[list[tuple[str, int, tuple[str, ...]]]] = []
         dependency_ids: set[str] = set()
@@ -554,7 +559,18 @@ class SelectiveQueryRead:
             for group, selector, count in entries:
                 if group != canonical_sha256(selector) or type(count) is not int or count <= 0:
                     raise PersistenceIntegrityError("selective assertion partition is invalid")
-                if self._source_partition_visible(selector):
+                is_placement = (
+                    selector["predicate"] == terms.placement_predicate
+                    and selector["value_kind"] == "entity_ref"
+                    and not selector["self_edge"]
+                    and selector["claim_mode"] == terms.observed_claim_mode
+                    and selector["temporal_schema"] == terms.temporal_schema
+                )
+                is_label = (
+                    include_labels and selector["predicate"] == terms.label_predicate
+                    and selector["value_kind"] == "literal"
+                )
+                if (is_placement or is_label) and self._source_partition_visible(selector):
                     evidence = tuple(selector["evidence_ref_ids"])
                     groups.append((group, count, evidence))
                     dependency_ids.update(evidence)
