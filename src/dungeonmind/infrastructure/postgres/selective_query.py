@@ -29,6 +29,7 @@ from dungeonmind.application.vnext._selective_read_proof import (
 from dungeonmind.application.vnext.admission import (
     AlwaysAdmitPolicy,
     DomainAdmissionPolicy,
+    evidence_refs_pass,
     visibility_visible,
 )
 from dungeonmind.application.vnext.builder import _parse_revision_identity, _parse_visibility
@@ -408,8 +409,7 @@ class SelectiveQueryRead:
         subjects = subjects[:MAX_EVENT_PASSAGE_SUBJECTS]
         directories = self._buckets(SUBJECT_ASSERTION_COUNT, subjects)
         included = {}
-        for subject, directory in zip(subjects, directories, strict=True):
-            groups = list(self._visible_partitions(directory))
+        for subject, groups in zip(subjects, self._admitted_partitions(directories), strict=True):
             if sum(count for _, count in groups) > MAX_EVENT_PASSAGE_SUBJECT_ASSERTIONS:
                 complete = False
                 continue
@@ -516,8 +516,8 @@ class SelectiveQueryRead:
         directory = self._buckets(SOURCE_SUPPORT_DIRECTORY, keys)
         page_counts = []
         total_pages = 0
-        for key, entries in zip(keys, directory, strict=True):
-            for group, count in self._visible_partitions(entries):
+        for key, entries in zip(keys, self._admitted_partitions(directory), strict=True):
+            for group, count in entries:
                 pages = (count + SOURCE_SUPPORT_PAGE_SIZE - 1) // SOURCE_SUPPORT_PAGE_SIZE
                 total_pages += pages
                 page_counts.append((key, group, count, pages))
@@ -544,12 +544,51 @@ class SelectiveQueryRead:
                 result.append((key, pair[0], pair[1]))
         return tuple(result), total_pages <= max_pages
 
-    def _visible_partitions(self, entries: Sequence[Any]) -> Iterator[tuple[str, int]]:
-        for group, selector, count in entries:
-            if group != canonical_sha256(selector) or type(count) is not int or count <= 0:
-                raise PersistenceIntegrityError("selective assertion partition is invalid")
-            if self._source_partition_visible(selector):
-                yield group, count
+    def _admitted_partitions(
+        self, directories: Sequence[Sequence[Any]],
+    ) -> list[list[tuple[str, int]]]:
+        candidates: list[list[tuple[str, int, tuple[str, ...]]]] = []
+        dependency_ids: set[str] = set()
+        for entries in directories:
+            groups = []
+            for group, selector, count in entries:
+                if group != canonical_sha256(selector) or type(count) is not int or count <= 0:
+                    raise PersistenceIntegrityError("selective assertion partition is invalid")
+                if self._source_partition_visible(selector):
+                    evidence = tuple(selector["evidence_ref_ids"])
+                    groups.append((group, count, evidence))
+                    dependency_ids.update(evidence)
+            candidates.append(groups)
+        if not dependency_ids:
+            return [[(group, count) for group, count, _ in groups] for groups in candidates]
+
+        evidence_rows = cast(
+            tuple[ParsedEvidenceRef, ...], self._decoded("evidence", dependency_ids),
+        )
+        parsed = _SelectiveQueryFacts.from_decoded(
+            _parse_revision_identity(self._revision),
+            _DecodedFacts(entities=(), assertions=(), aliases=(), evidence=evidence_rows),
+            {},
+        )
+        provenance = self._source_context.source_view.get_provenance_snapshot(
+            artifact_ids=sorted({ref.source_artifact_id for ref in evidence_rows}),
+            revision_ids=sorted({
+                ref.source_revision_id for ref in evidence_rows if ref.source_revision_id
+            }),
+        )
+        audience = frozenset(self._request.audience_labels)
+        declared = frozenset(self._domain.visibility_labels)
+        memo: dict[str, str | None] = {}
+        return [
+            [
+                (group, count) for group, count, evidence in groups
+                if evidence_refs_pass(
+                    evidence, parsed=parsed, provenance=provenance, audience=audience,
+                    declared_labels=declared, domain_contract=self._domain, memo=memo,
+                ) is None
+            ]
+            for groups in candidates
+        ]
 
     def _source_partition_visible(self, selector: Mapping[str, Any]) -> bool:
         request = self._request

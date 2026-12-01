@@ -185,7 +185,8 @@ def _source_support_buckets(
 def _partition_selector(assertion: Mapping[str, Any]) -> dict[str, Any]:
     metadata = assertion["metadata"]
     return {
-        name: metadata.get(name) for name in ("scope", "visibility", "standing", "lifecycle")
+        name: metadata.get(name)
+        for name in ("scope", "visibility", "standing", "lifecycle", "evidence_ref_ids")
     }
 
 

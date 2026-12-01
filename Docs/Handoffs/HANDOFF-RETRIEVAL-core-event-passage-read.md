@@ -113,3 +113,13 @@ covered by the page cap. Later evidence-chain and custom policy exclusions
 still need work-limit non-interference proof. Buddy's current read-context
 builder uses the built-in AlwaysAdmitPolicy after Core's generic gates;
 that does not remove the evidence-chain requirement.
+
+Source and subject partitions also seal the exact immutable evidence
+dependencies of their members. The reader verifies each distinct evidence
+record and applies Core's existing evidence gate against current source
+provenance before either posting limit. The player regression also passes
+when otherwise public placement assertions cite a GM-only source.
+The number of distinct selectors and their evidence dependencies remains
+outside the posting limits. The current timings and row counts predate
+this extra admission wave. Custom policy and end-to-end work bounds
+remain open review items.

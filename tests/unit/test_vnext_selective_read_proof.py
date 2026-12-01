@@ -145,6 +145,7 @@ def test_source_support_groups_exact_pins_and_pages_in_stable_order():
     )
     selector = {
         "scope": [], "visibility": {"kind": "public"}, "standing": "established", "lifecycle": None,
+        "evidence_ref_ids": [],
     }
     records = {identifier: {"metadata": selector} for identifier in (*ids, "other")}
     buckets = _source_support_buckets(parsed, records)

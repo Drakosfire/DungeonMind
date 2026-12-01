@@ -470,15 +470,16 @@ def test_selective_source_query_schema_factory_receives_the_verified_pin(pg, sel
 
 
 @pytest.mark.parametrize(
-    ("witness", "scope_size", "dense", "hidden"),
+    ("witness", "scope_size", "dense", "denial"),
     [
-        ("Q04", 1, False, False), ("Q09", 1, False, False), ("Q04", 47, False, False),
-        ("Q09", 46, False, False), ("Q09", 48, False, False), ("Q09", 48, True, False),
-        pytest.param("Q09", 48, True, True, id="player-hidden-placements"),
+        ("Q04", 1, False, None), ("Q09", 1, False, None), ("Q04", 47, False, None),
+        ("Q09", 46, False, None), ("Q09", 48, False, None), ("Q09", 48, True, None),
+        pytest.param("Q09", 48, True, "assertion", id="player-hidden-placements"),
+        pytest.param("Q09", 48, True, "evidence", id="player-hidden-evidence"),
     ],
 )
 def test_event_passages_return_verified_label_and_reopen_exact_bytes(
-    pg, monkeypatch, witness, scope_size, dense, hidden,
+    pg, monkeypatch, witness, scope_size, dense, denial,
 ):
     from dataclasses import asdict
     from hashlib import sha256
@@ -494,7 +495,11 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
     from dungeonmind.application.vnext.native_source_admission import (
         publish_native_text_source_evidence,
     )
-    from dungeonmind.contracts.vnext.common import DomainTemporalScope, KnowledgeStanding
+    from dungeonmind.contracts.vnext.common import (
+        DomainTemporalScope,
+        KnowledgeStanding,
+        LabelsAnyVisibility,
+    )
     from dungeonmind.contracts.vnext.domain import Assertion, AssertionMetadata, EntityRefValue
     from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
     from dungeonmind.contracts.vnext.projection import ProjectionRequest
@@ -534,6 +539,19 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         "Session notes\nThe gate opened beneath the lanterns."
     )
     parent_revision = genesis.published_revision_id
+    inaccessible_evidence = []
+    if denial == "evidence":
+        private_request = _request(
+            space_id=space, parent_revision_id=parent_revision,
+            admission_id="admit:private", body="GM-only source.",
+            visibility=LabelsAnyVisibility(labels=["test:gm"]),
+        )
+        private = publish_native_text_source_evidence(
+            repository=repo, request=private_request, domain_contract=domain,
+            semantic_profile=profile,
+        )
+        parent_revision = private.published_revision_id
+        inaccessible_evidence = [private.bindings[0].evidence_ref_id]
     other_sources = []
     other_evidence = []
     for index in range(scope_size - 1):
@@ -592,18 +610,18 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
                 assertions.append(Assertion(
                     assertion_id=f"other:{source_index:02}:{index:02}",
                     subject_entity_id="unrelated",
-                    predicate=terms.placement_predicate if hidden else terms.label_predicate,
+                    predicate=terms.placement_predicate if denial else terms.label_predicate,
                     value=(
                         EntityRefValue(entity_id="timeline")
-                        if hidden else LiteralValue(value="Unrelated entry")
+                        if denial else LiteralValue(value="Unrelated entry")
                     ),
                     metadata=metadata.model_copy(update={
-                        "evidence_ref_ids": [evidence_id],
+                        "evidence_ref_ids": [evidence_id, *inaccessible_evidence],
                         "visibility": LabelsAllVisibility(labels=["test:gm"])
-                        if hidden else metadata.visibility,
+                        if denial == "assertion" else metadata.visibility,
                     }),
                 ))
-    if hidden:
+    if denial:
         for index in range(40):
             assertions.append(Assertion(
                 assertion_id=f"hidden-label:{index:02}",
@@ -676,8 +694,8 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         f"{witness} scope={scope_size} selective_rows={sum(n for _, n in cold_rows)} "
         f"result_bytes={returned_bytes} first_ms={first_ms:.2f} repeat_ms={second_ms:.2f}"
     )
-    assert result.complete is (hidden or not dense)
-    if dense and not hidden:
+    assert result.complete is (bool(denial) or not dense)
+    if dense and denial is None:
         assert ("source_support_page", 64) in cold_rows
         # The last source is still reached. Some unrelated postings are deliberately unread.
         assert ("assertions", 2017) in cold_rows
