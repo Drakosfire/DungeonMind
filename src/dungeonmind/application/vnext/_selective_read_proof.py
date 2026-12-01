@@ -23,6 +23,7 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 from ._read_artifact import parse_verified_source_rows
 from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA
+from .model import ParsedKnowledgeRevision
 from .records import ParsedEntityRefValue, StoredKnowledgeRevision
 
 _RECORD_IDS = {
@@ -37,10 +38,16 @@ _EMPTY_BUCKET_DIGEST = canonical_sha256([])
 _BUCKET_FAMILIES = frozenset(
     ("lexical", "predicate", "term", "subject", "aliases", "outgoing", "incoming")
 )
+SOURCE_SUPPORT_PAGE_SIZE = 32
+SOURCE_SUPPORT_DIRECTORY = "source_support_directory"
+SOURCE_SUPPORT_PAGE = "source_support_page"
+SUBJECT_ASSERTION_COUNT = "subject_assertion_count"
+_SOURCE_SUPPORT_FAMILIES = {SOURCE_SUPPORT_DIRECTORY, SOURCE_SUPPORT_PAGE, SUBJECT_ASSERTION_COUNT}
+_V2_BUCKET_FAMILIES = _BUCKET_FAMILIES | _SOURCE_SUPPORT_FAMILIES
 
 
 class _SelectiveReadProofWire(DungeonMindModel):
-    format_version: Literal["dm_selective_read_proof_v1"]
+    format_version: Literal["dm_selective_read_proof_v1", "dm_selective_read_proof_v2"]
     space_id: str
     revision_id: str
     revision_sha256: Sha256Hex
@@ -68,7 +75,9 @@ def build_selective_read_proof(stored: StoredKnowledgeRevision) -> bytes:
     return build_selective_read_projection(stored).proof
 
 
-def build_selective_read_projection(stored: StoredKnowledgeRevision) -> SelectiveReadProjection:
+def build_selective_read_projection(
+    stored: StoredKnowledgeRevision, *, include_source_support: bool = True,
+) -> SelectiveReadProjection:
     """Derive the published rows and their seals from one verified revision."""
     revision = stored.revision
     if (
@@ -108,8 +117,16 @@ def build_selective_read_projection(stored: StoredKnowledgeRevision) -> Selectiv
             edges[key] = entries
         buckets[name] = edges
 
+    if include_source_support:
+        buckets.update(_source_support_buckets(parsed))
+        buckets[SUBJECT_ASSERTION_COUNT] = {
+            subject: [len(ids)] for subject, ids in parsed.assertions_by_subject.items() if ids
+        }
+
     proof = _SelectiveReadProofWire(
-        format_version="dm_selective_read_proof_v1",
+        format_version=(
+            "dm_selective_read_proof_v2" if include_source_support else "dm_selective_read_proof_v1"
+        ),
         space_id=revision.space_id,
         revision_id=revision.revision_id,
         revision_sha256=canonical_sha256(revision.model_dump(mode="json")),
@@ -123,11 +140,40 @@ def build_selective_read_projection(stored: StoredKnowledgeRevision) -> Selectiv
             for family, values in buckets.items()
         },
     )
+
+
     return SelectiveReadProjection(
         proof=canonical_json(proof.model_dump(mode="json")).encode("utf-8"),
         records=records,
         buckets=buckets,
     )
+
+
+def source_support_key(artifact_id: str, revision_id: str) -> str:
+    return canonical_sha256([artifact_id, revision_id])
+
+
+def _source_support_buckets(parsed: ParsedKnowledgeRevision) -> dict[str, dict[str, list[Any]]]:
+    postings: dict[str, list[list[str]]] = {}
+    for evidence_id, evidence in parsed.evidence_by_id.items():
+        if not evidence.source_revision_id or not evidence.source_span_ref_id:
+            continue
+        supporters = parsed.evidence_supporters.get(evidence_id, ())
+        if supporters:
+            key = source_support_key(evidence.source_artifact_id, evidence.source_revision_id)
+            postings.setdefault(key, []).extend(
+                [assertion_id, evidence_id] for assertion_id in supporters
+            )
+    directory: dict[str, list[Any]] = {}
+    pages: dict[str, list[Any]] = {}
+    for key, entries in postings.items():
+        entries.sort()
+        directory[key] = [len(entries)]
+        for offset in range(0, len(entries), SOURCE_SUPPORT_PAGE_SIZE):
+            pages[f"{key}:{offset // SOURCE_SUPPORT_PAGE_SIZE}"] = entries[
+                offset:offset + SOURCE_SUPPORT_PAGE_SIZE
+            ]
+    return {SOURCE_SUPPORT_DIRECTORY: directory, SOURCE_SUPPORT_PAGE: pages}
 
 
 def open_selective_read_proof(
@@ -149,7 +195,12 @@ def open_selective_read_proof(
         revision.graph_payload_sha256,
     ):
         raise PersistenceIntegrityError("selective proof revision binding mismatch")
-    if proof.records.keys() != _RECORD_IDS.keys() or proof.buckets.keys() != _BUCKET_FAMILIES:
+    families = (
+        _V2_BUCKET_FAMILIES
+        if proof.format_version == "dm_selective_read_proof_v2"
+        else _BUCKET_FAMILIES
+    )
+    if proof.records.keys() != _RECORD_IDS.keys() or proof.buckets.keys() != families:
         raise PersistenceIntegrityError("selective proof families are incomplete or unknown")
     return SelectiveReadProof(
         records=MappingProxyType(

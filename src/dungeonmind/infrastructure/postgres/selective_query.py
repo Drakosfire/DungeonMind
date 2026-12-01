@@ -14,8 +14,13 @@ from dungeonmind.application.vnext._read_artifact import (
     _DecodedFacts,
 )
 from dungeonmind.application.vnext._selective_read_proof import (
+    SOURCE_SUPPORT_DIRECTORY,
+    SOURCE_SUPPORT_PAGE,
+    SOURCE_SUPPORT_PAGE_SIZE,
+    SUBJECT_ASSERTION_COUNT,
     SelectiveReadProof,
     open_selective_read_proof,
+    source_support_key,
     verify_selective_buckets,
     verify_selective_records,
 )
@@ -26,13 +31,29 @@ from dungeonmind.application.vnext.entity_reads import (
     EntityClaimsResult,
     EntityReadService,
 )
+from dungeonmind.application.vnext.event_passage_reads import (
+    MAX_EVENT_PASSAGE_ASSERTION_EVIDENCE,
+    MAX_EVENT_PASSAGE_PAGES,
+    MAX_EVENT_PASSAGE_SUBJECT_ASSERTIONS,
+    MAX_EVENT_PASSAGE_SUBJECTS,
+    EventPassage,
+    EventPassageRequest,
+    EventPassageResult,
+    _bounded_passages,
+    _event_labels,
+    _placement,
+)
 from dungeonmind.application.vnext.evidence_reads import (
     AssertionEvidenceResult,
     EvidenceReadService,
 )
+from dungeonmind.application.vnext.frozen_json import FrozenDict
 from dungeonmind.application.vnext.native_source_access import (
     NativeTextSourceAccessContext,
     NativeTextSourceMembership,
+    _contract_visibility_visible,
+    _eligible_evidence,
+    _metadata_allowed,
     _verified_source_domain,
 )
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
@@ -312,6 +333,202 @@ class SelectiveQueryRead:
         verify_selective_buckets(self._proof, family, requested, rows)
         return [value for _, value in rows]
 
+    def _read_event_passages(self, request: EventPassageRequest) -> EventPassageResult:
+        """Read only scoped postings and reapply policy in the current read scope."""
+        self._assert_open()
+        request = EventPassageRequest.model_validate(request.model_dump())
+        if request.graph_revision_id != self._revision.revision_id:
+            raise ValueError("event passage Graph pin does not match the read scope")
+        terms = request.terms
+        profile = {predicate.term: predicate.allowed_value_kinds
+                   for predicate in self._profile.predicates}
+        if (
+            "entity_ref" not in profile.get(terms.placement_predicate, ())
+            or "literal" not in profile.get(terms.label_predicate, ())
+            or terms.observed_claim_mode not in self._domain.claim_modes
+            or terms.temporal_schema not in self._domain.temporal_extension_schemas
+        ):
+            raise ValueError("event passage terms are outside the pinned descriptors")
+
+        context = self._source_context
+        view = context.source_view
+        lookup = getattr(view, "get_native_span_metadata", None)
+        if lookup is None:
+            raise PersistenceUnavailableError("event passage requires native span metadata")
+        pins = {
+            source_support_key(pin.source_artifact_id, pin.source_revision_id): pin
+            for pin in request.sources
+        }
+        if len(pins) != len(request.sources):
+            raise ValueError("event passage source pins must be unique")
+        metadata = view.get_native_metadata_snapshot(
+            artifact_ids=[pin.source_artifact_id for pin in pins.values()],
+            revision_ids=[pin.source_revision_id for pin in pins.values()],
+        ).provenance
+        for pin in pins.values():
+            artifact = metadata.get_artifact(pin.source_artifact_id)
+            revision = metadata.get_revision(pin.source_revision_id)
+            if (
+                artifact is None or revision is None
+                or artifact.status != "active"
+                or artifact.current_revision_id != pin.source_revision_id
+                or revision.source_artifact_id != pin.source_artifact_id
+                or revision.content_sha256 != pin.content_sha256
+                or revision.body_storage != "dm_native_utf8_body_v1"
+                or not _contract_visibility_visible(
+                    artifact, audience=context.audience_labels,
+                    declared_labels=context.declared_visibility_labels,
+                )
+                or any(item.schema_term not in context.source_annotation_schemas
+                       for item in artifact.domain_metadata)
+            ):
+                raise ValueError("event passage source pin is unavailable")
+
+        postings, complete = self._source_support(tuple(pins), max_pages=MAX_EVENT_PASSAGE_PAGES)
+        matches = {
+            fact.assertion_id: fact
+            for fact in cast(tuple[ParsedAssertion, ...], self._decoded(
+                "assertions", {assertion_id for _, assertion_id, _ in postings},
+            ))
+            if _placement(fact, terms)
+        }
+        subjects = sorted({fact.subject_entity_id for fact in matches.values()})
+        complete &= len(subjects) <= MAX_EVENT_PASSAGE_SUBJECTS
+        subjects = subjects[:MAX_EVENT_PASSAGE_SUBJECTS]
+        counts = self._buckets(SUBJECT_ASSERTION_COUNT, subjects)
+        included = []
+        for subject, count in zip(subjects, counts, strict=True):
+            if len(count) != 1 or type(count[0]) is not int or count[0] < 1:
+                raise PersistenceIntegrityError("event subject assertion count is invalid")
+            if count[0] > MAX_EVENT_PASSAGE_SUBJECT_ASSERTIONS:
+                complete = False
+            else:
+                included.append(subject)
+        ids = self._posting_ids("subject", included)
+        relevant = [
+            fact for fact in cast(tuple[ParsedAssertion, ...], self._decoded("assertions", ids))
+            if _placement(fact, terms) or fact.predicate == terms.label_predicate
+        ]
+        oversized = {
+            fact.subject_entity_id for fact in relevant
+            if len(fact.metadata.evidence_ref_ids) > MAX_EVENT_PASSAGE_ASSERTION_EVIDENCE
+        }
+        complete &= not oversized
+        relevant = [fact for fact in relevant if fact.subject_entity_id not in oversized]
+        evidence_results = self.get_assertions_evidence(
+            tuple(fact.assertion_id for fact in relevant),
+        )
+        visible = {item.requested_assertion_id: item for item in evidence_results if item.available}
+        uncertain = {
+            fact.subject_entity_id for fact in relevant
+            if fact.assertion_id in visible
+            and visible[fact.assertion_id].completeness.status != "complete"
+        }
+        complete &= not uncertain
+        labels = _event_labels([
+            fact for fact in relevant
+            if fact.assertion_id in visible and fact.subject_entity_id not in uncertain
+        ], terms)
+        evidence = {
+            (item.requested_assertion_id, ref.evidence_ref_id): ref
+            for item in visible.values()
+            for ref in item.evidence
+        }
+        pending = []
+        for source_key, assertion_id, evidence_id in postings:
+            fact = matches.get(assertion_id)
+            if fact is None or fact.subject_entity_id not in labels or assertion_id not in visible:
+                continue
+            ref = evidence.get((assertion_id, evidence_id))
+            if (
+                ref is None or ref.evidence_role != "support"
+                or not _eligible_evidence(context, ref)
+                or ref.source_span_ref_id is None
+            ):
+                continue
+            pin = pins[source_key]
+            if (ref.source_artifact_id, ref.source_revision_id) != (
+                pin.source_artifact_id, pin.source_revision_id,
+            ):
+                raise PersistenceIntegrityError("event passage posting source binding mismatch")
+            pending.append((fact, ref, pin, ref.source_span_ref_id))
+
+        records = lookup([
+            (pin.source_artifact_id, pin.source_revision_id, span)
+            for _, _, pin, span in pending
+        ])
+        passages = []
+        for (fact, ref, pin, span), record in zip(pending, records, strict=True):
+            if record is None:
+                complete = False
+                continue
+            if not _metadata_allowed(context, ref, record.artifact, record.revision):
+                continue
+            proof = record.proof
+            if (
+                proof.span_id != span or proof.evidence_ref_id != ref.evidence_ref_id
+                or proof.source_revision_id != pin.source_revision_id
+                or record.revision.content_sha256 != pin.content_sha256
+                or proof.end_byte > record.body_size
+            ):
+                raise PersistenceIntegrityError("event passage span binding mismatch")
+            assert isinstance(fact.value, ParsedEntityRefValue)
+            passages.append(EventPassage(
+                fact.subject_entity_id, labels[fact.subject_entity_id], fact.assertion_id,
+                fact.value.entity_id, ref.evidence_ref_id, pin.source_artifact_id,
+                pin.source_revision_id, pin.content_sha256, span, proof.start_byte,
+                proof.end_byte, proof.slice_sha256,
+            ))
+        passages.sort(key=lambda row: (
+            row.source_artifact_id, row.source_revision_id, row.start_byte, row.end_byte,
+            row.event_id, row.placement_assertion_id, row.evidence_ref_id,
+        ))
+        selected, within_limit = _bounded_passages(passages, request.limit)
+        return EventPassageResult(
+            request.graph_revision_id, view.epoch, complete and within_limit, selected,
+        )
+
+    def _source_support(
+        self, source_keys: Sequence[str], *, max_pages: int,
+    ) -> tuple[tuple[tuple[str, str, str], ...], bool]:
+        """Read verified source-key/assertion/evidence postings within a page budget."""
+        if SOURCE_SUPPORT_DIRECTORY not in self._proof.buckets:
+            raise PersistenceIntegrityError("source support requires projection reactivation")
+        keys = sorted(set(source_keys))
+        directory = self._buckets(SOURCE_SUPPORT_DIRECTORY, keys)
+        page_counts = []
+        total_pages = 0
+        for key, count in zip(keys, directory, strict=True):
+            if not count:
+                continue
+            if len(count) != 1 or type(count[0]) is not int or count[0] <= 0:
+                raise PersistenceIntegrityError("selective source support count is malformed")
+            pages = (count[0] + SOURCE_SUPPORT_PAGE_SIZE - 1) // SOURCE_SUPPORT_PAGE_SIZE
+            total_pages += pages
+            page_counts.append((key, count[0], pages))
+        requests = []
+        for offset in range(min(total_pages, max_pages)):
+            for key, count, pages in page_counts:
+                if len(requests) == max_pages:
+                    break
+                if offset < pages:
+                    size = min(SOURCE_SUPPORT_PAGE_SIZE, count - offset * SOURCE_SUPPORT_PAGE_SIZE)
+                    requests.append((key, f"{key}:{offset}", size))
+            if len(requests) == max_pages:
+                break
+        buckets = self._buckets(SOURCE_SUPPORT_PAGE, [page for _, page, _ in requests])
+        result = []
+        for (key, _, size), bucket in zip(requests, buckets, strict=True):
+            if len(bucket) != size:
+                raise PersistenceIntegrityError("selective source support page length mismatch")
+            for pair in bucket:
+                if not isinstance(pair, list) or len(pair) != 2 or not all(
+                    isinstance(value, str) for value in pair
+                ):
+                    raise PersistenceIntegrityError("selective source support posting is malformed")
+                result.append((key, pair[0], pair[1]))
+        return tuple(result), total_pages <= max_pages
+
     def _posting_ids(self, family: str, keys: Sequence[str]) -> set[str]:
         return {item for bucket in self._buckets(family, keys) for item in bucket}
 
@@ -398,6 +615,42 @@ class SelectiveQueryRead:
     def _assert_open(self) -> None:
         if self._closed:
             raise PersistenceUnavailableError("selective query scope is closed")
+
+
+def read_selective_event_passages(
+    repository: PostgresNativeSourceEvidenceRepository,
+    *,
+    request: ProjectionRequest | ProjectionRequestV2,
+    passage_request: EventPassageRequest,
+    domain_contract: DomainContractDescriptor,
+    semantic_profile: SemanticProfileDescriptorV2,
+    domain_policy: DomainAdmissionPolicy,
+    source_audience_labels: Sequence[str],
+) -> EventPassageResult:
+    """Open the current source scope and one exact, authenticated Graph projection."""
+    if request.revision_id is None or request.revision_id != passage_request.graph_revision_id:
+        raise ValueError("event passage Graph pin does not match the read scope")
+    pin = (request.space_id, request.revision_id)
+    with repository._database.transaction() as connection:
+        connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        activation = _load_activation(connection, pin)
+        if activation is None:
+            raise PersistenceUnavailableError("event passage projection is unavailable")
+        revision, digest, content = activation
+        proof = open_selective_read_proof(content, expected_sha256=digest, revision=revision)
+        if SOURCE_SUPPORT_DIRECTORY not in proof.buckets:
+            raise PersistenceUnavailableError("event passage projection requires reactivation")
+        domain = _verified_source_domain(revision, domain_contract)
+        # The Event query authenticates only the evidence reached by source postings.
+        membership = NativeTextSourceMembership(_parse_revision_identity(revision), FrozenDict([]))
+        source = _source_context(repository, membership, domain, source_audience_labels)
+        reader = SelectiveQueryRead(
+            connection, revision, proof, request, domain, semantic_profile, domain_policy, source,
+        )
+        try:
+            return reader._read_event_passages(passage_request)
+        finally:
+            reader._closed = True
 
 
 @contextmanager

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from psycopg import Connection, sql
@@ -1218,6 +1219,16 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
             return _PostgresNativeTextSourceView(transactions, space_id, row["epoch"])
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeSpanRecord:
+    artifact: SourceArtifactV3
+    revision: SourceRevisionV2
+    proof: NativeUtf8SpanProofV1
+    epoch: int
+    body: bytes | None
+    body_size: int
+
+
 class _PostgresNativeTextSourceView:
     __slots__ = ("_database", "_epoch", "_space_id")
 
@@ -1359,6 +1370,27 @@ class _PostgresNativeTextSourceView:
         self, keys: Sequence[tuple[str, str, str]]
     ) -> tuple[StoredNativeTextSource | None, ...]:
         """Resolve ordered exact span keys at this space and authority epoch."""
+        result = []
+        for record in self._read_native_span_records(keys, include_body=True):
+            if record is None:
+                result.append(None)
+                continue
+            if record.body is None:
+                raise PersistenceIntegrityError("native citation body is missing")
+            result.append(StoredNativeTextSource(
+                record.artifact, record.revision, record.body, record.proof, record.epoch,
+            ))
+        return tuple(result)
+
+    def get_native_span_metadata(
+        self, keys: Sequence[tuple[str, str, str]],
+    ) -> tuple[_NativeSpanRecord | None, ...]:
+        """Resolve persisted proofs and bounds without transferring source bodies."""
+        return self._read_native_span_records(keys, include_body=False)
+
+    def _read_native_span_records(
+        self, keys: Sequence[tuple[str, str, str]], *, include_body: bool,
+    ) -> tuple[_NativeSpanRecord | None, ...]:
         if not keys:
             return ()
         requested: dict[tuple[str, str], set[str]] = {}
@@ -1368,10 +1400,11 @@ class _PostgresNativeTextSourceView:
         resolved = {}
         with self._database.transaction() as conn:
             rows = conn.execute(
-                """
+                sql.SQL("""
                 SELECT a.space_id, a.admission_id, a.command_sha256, a.source_authority_epoch,
                        a.source_artifact_id, a.source_revision_id, a.published_revision_id,
-                       a.source_artifact, a.source_revision, a.origin, a.body_bytes, a.span_proofs,
+                       a.source_artifact, a.source_revision, a.origin, {},
+                       octet_length(a.body_bytes) AS body_size, a.span_proofs,
                        a.receipt_payload, a.record_fingerprint,
                        CASE WHEN jsonb_typeof(a.span_proofs) = 'array' THEN
                            jsonb_array_length(a.span_proofs) = (
@@ -1393,7 +1426,7 @@ class _PostgresNativeTextSourceView:
                   ON a.source_artifact_id = requested.artifact_id
                  AND a.source_revision_id = requested.revision_id
                 WHERE a.space_id = %s AND a.source_authority_epoch <= %s
-                """,
+                """).format(sql.SQL("a.body_bytes" if include_body else "NULL AS body_bytes")),
                 (
                     [artifact for artifact, _ in requested],
                     [revision for _, revision in requested],
@@ -1414,7 +1447,7 @@ class _PostgresNativeTextSourceView:
                     None,
                     self._space_id,
                     admission_id,
-                    include_body=True,
+                    include_body=include_body,
                 )
                 proofs = {proof.span_id: (proof, record["epoch"]) for proof in record["proofs"]}
                 missing = requested[pair] - proofs.keys()
@@ -1428,12 +1461,9 @@ class _PostgresNativeTextSourceView:
                     artifact = artifact.model_copy(update={"status": "retracted"})
                 for span_id in requested[pair] & proofs.keys():
                     proof, epoch = proofs[span_id]
-                    resolved[(*pair, span_id)] = StoredNativeTextSource(
-                        source_artifact=artifact,
-                        source_revision=record["revision"],
-                        body_bytes=record["body"],
-                        span_proof=proof,
-                        authority_epoch=epoch,
+                    resolved[(*pair, span_id)] = _NativeSpanRecord(
+                        artifact, record["revision"], proof, epoch, record["body"],
+                        row["body_size"],
                     )
         return tuple(resolved.get(key) for key in keys)
 

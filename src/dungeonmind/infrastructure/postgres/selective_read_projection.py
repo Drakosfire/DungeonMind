@@ -5,6 +5,7 @@ from hashlib import sha256
 from psycopg import sql
 
 from dungeonmind.application.vnext._selective_read_proof import (
+    _SOURCE_SUPPORT_FAMILIES,
     build_selective_read_projection,
     open_selective_read_proof,
 )
@@ -73,28 +74,52 @@ def publish_selective_read_projection(
             ).fetchone()
             if (
                 existing is None
-                or existing["proof_sha256"] != digest
                 or existing["source_sql_sha256"] != source_digest
                 or existing["source_record_fingerprint"] != source_fingerprint
             ):
                 raise PersistenceIntegrityError("selective projection activation drift")
+            previous_digest = existing["proof_sha256"]
             open_selective_read_proof(
                 bytes(existing["content"]),
-                expected_sha256=digest,
+                expected_sha256=previous_digest,
                 revision=stored.revision,
             )
-            return digest
-        connection.execute(
-            sql.SQL("""
-                INSERT INTO {}.selective_read_proofs (space_id, revision_id, content)
-                VALUES (%s, %s, %s)
-            """).format(sql.Identifier(SCHEMA)),
-            (*pin, projection.proof),
-        )
-        for table, families in (
-            ("selective_read_records", projection.records),
-            ("selective_read_buckets", projection.buckets),
-        ):
+            if previous_digest == digest:
+                return digest
+            legacy = build_selective_read_projection(stored, include_source_support=False)
+            if bytes(existing["content"]) != legacy.proof:
+                raise PersistenceIntegrityError("selective projection activation drift")
+            connection.execute(
+                sql.SQL("""
+                    UPDATE {}.selective_read_proofs SET content = %s
+                    WHERE space_id = %s AND revision_id = %s
+                """).format(sql.Identifier(SCHEMA)),
+                (projection.proof, *pin),
+            )
+            connection.execute(
+                sql.SQL("""
+                    UPDATE {}.selective_read_activations SET proof_sha256 = %s
+                    WHERE space_id = %s AND revision_id = %s
+                """).format(sql.Identifier(SCHEMA)),
+                (digest, *pin),
+            )
+            writes = (("selective_read_buckets", {
+                family: projection.buckets[family]
+                for family in sorted(_SOURCE_SUPPORT_FAMILIES)
+            }),)
+        else:
+            connection.execute(
+                sql.SQL("""
+                    INSERT INTO {}.selective_read_proofs (space_id, revision_id, content)
+                    VALUES (%s, %s, %s)
+                """).format(sql.Identifier(SCHEMA)),
+                (*pin, projection.proof),
+            )
+            writes = (
+                ("selective_read_records", projection.records),
+                ("selective_read_buckets", projection.buckets),
+            )
+        for table, families in writes:
             statement = sql.SQL("COPY {}.{} (space_id, revision_id, family, key, value) FROM STDIN")
             with (
                 connection.cursor() as cursor,

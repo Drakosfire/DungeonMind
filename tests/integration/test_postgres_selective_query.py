@@ -467,3 +467,237 @@ def test_selective_source_query_schema_factory_receives_the_verified_pin(pg, sel
         ),
     ):
         pytest.fail("mismatched factory result reached a query")
+
+
+@pytest.mark.parametrize(
+    ("witness", "scope_size"), [("Q04", 1), ("Q09", 1), ("Q04", 47), ("Q09", 46), ("Q09", 48)],
+)
+def test_event_passages_return_verified_label_and_reopen_exact_bytes(
+    pg, monkeypatch, witness, scope_size,
+):
+    from dataclasses import asdict
+    from hashlib import sha256
+    from time import perf_counter
+
+    from dungeonmind.application.vnext.event_passage_reads import (
+        EventPassageRequest,
+        EventPassageSourcePin,
+        EventPassageTerms,
+    )
+    from dungeonmind.application.vnext.initialization import initialize_empty_knowledge_space
+    from dungeonmind.application.vnext.native_source_access import open_admitted_native_text
+    from dungeonmind.application.vnext.native_source_admission import (
+        publish_native_text_source_evidence,
+    )
+    from dungeonmind.contracts.vnext.common import DomainTemporalScope, KnowledgeStanding
+    from dungeonmind.contracts.vnext.domain import Assertion, AssertionMetadata, EntityRefValue
+    from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
+    from dungeonmind.contracts.vnext.projection import ProjectionRequest
+    from dungeonmind.domain.canonical import canonical_json
+    from dungeonmind.infrastructure.postgres import selective_query
+    from dungeonmind.infrastructure.postgres.selective_query import read_selective_event_passages
+    from dungeonmind.infrastructure.postgres.selective_read_projection import (
+        publish_selective_read_projection,
+    )
+    from dungeonmind.infrastructure.postgres.vnext_sources import (
+        PostgresNativeSourceEvidenceRepository,
+    )
+    from tests.unit.test_vnext_native_source_admission import NOW, _domain, _profile, _request
+
+    repo = PostgresNativeSourceEvidenceRepository(pg.database)
+    terms = EventPassageTerms(
+        placement_predicate="test:on_timeline", label_predicate="test:name",
+        observed_claim_mode="test:observed", temporal_schema="test:anchor",
+    )
+    domain = _domain().model_copy(update={
+        "claim_modes": [terms.observed_claim_mode],
+        "temporal_extension_schemas": [terms.temporal_schema],
+    })
+    profile = type(_profile()).model_validate({
+        **_profile().model_dump(),
+        "predicates": [
+            {"term": terms.placement_predicate, "allowed_value_kinds": ["entity_ref"]},
+            {"term": terms.label_predicate, "allowed_value_kinds": ["literal"]},
+        ],
+    })
+    space = "space:event-passages"
+    genesis = initialize_empty_knowledge_space(
+        repository=repo, space_id=space, initialization_id="init:events",
+        created_at=NOW, domain_contract=domain, semantic_profile=profile,
+    )
+    body = "Under a violet dawn, the caravan departed." if witness == "Q04" else (
+        "Session notes\nThe gate opened beneath the lanterns."
+    )
+    parent_revision = genesis.published_revision_id
+    other_sources = []
+    for index in range(scope_size - 1):
+        other_request = _request(
+            space_id=space, parent_revision_id=parent_revision,
+            admission_id=f"admit:unseen-{index}", body=f"Unrelated source {index}",
+        )
+        other = publish_native_text_source_evidence(
+            repository=repo, request=other_request, domain_contract=domain,
+            semantic_profile=profile,
+        )
+        parent_revision = other.published_revision_id
+        other_sources.append(EventPassageSourcePin(
+            source_artifact_id=other.source_artifact_id,
+            source_revision_id=other.source_revision_id,
+            content_sha256=other_request.expected_body_sha256,
+        ))
+    source_request = _request(space_id=space, parent_revision_id=parent_revision, body=body)
+    encoded = body.encode()
+    split = encoded.index(b" ")
+    spans = [
+        source_request.spans[0].model_copy(update={
+            "client_ref": f"part-{index}", "start_byte": start, "end_byte": end,
+            "expected_slice_sha256": sha256(encoded[start:end]).hexdigest(),
+        })
+        for index, (start, end) in enumerate(((0, split), (split, len(encoded))))
+    ]
+    source_request = source_request.model_copy(update={"spans": spans})
+    source = publish_native_text_source_evidence(
+        repository=repo, request=source_request, domain_contract=domain, semantic_profile=profile,
+    )
+    parent = repo.get_revision(space, source.published_revision_id)
+    evidence_ids = [binding.evidence_ref_id for binding in source.bindings]
+    label = "The Northern Exodus" if witness == "Q04" else "Opening the Ash Gate"
+    metadata = AssertionMetadata(
+        standing="established", visibility={"kind": "public"}, epistemic_basis="asserted",
+        claim_mode=terms.observed_claim_mode,
+        temporal_scope=DomainTemporalScope(schema_term=terms.temporal_schema, payload={"day": 1}),
+    )
+    assertions = [
+        Assertion(
+            assertion_id="placement", subject_entity_id="event",
+            predicate=terms.placement_predicate,
+            value=EntityRefValue(entity_id="timeline"),
+            metadata=metadata.model_copy(update={"evidence_ref_ids": evidence_ids}),
+        ),
+        Assertion(
+            assertion_id="name", subject_entity_id="event", predicate=terms.label_predicate,
+            value=LiteralValue(value=label), metadata=metadata,
+        ),
+    ]
+    payload = {
+        **parent.graph_payload,
+        "entities": [
+            Entity(entity_id=key).model_dump(mode="json") for key in ("event", "timeline")
+        ],
+        "assertions": [item.model_dump(mode="json") for item in sorted(
+            assertions, key=lambda item: item.assertion_id,
+        )],
+    }
+    child = repo.publish_revision(PublishKnowledgeRevisionCommand(
+        space_id=space, parent_revision_id=source.published_revision_id,
+        expected_parent_revision_id=source.published_revision_id,
+        operation_ids=["op:event"], graph_schema=parent.revision.graph_schema,
+        graph_payload=payload,
+        domain_contract_ref=parent.revision.domain_contract_ref,
+        semantic_profile_ref=parent.revision.semantic_profile_ref, created_at=NOW,
+    ))
+    revision = child.revision.revision_id
+    publish_selective_read_projection(pg.database, space_id=space, revision_id=revision)
+    projection = ProjectionRequest(
+        space_id=space, revision_id=revision, scope_selector=ScopeSelector(include_unscoped=True),
+        standing_selector=[KnowledgeStanding.ESTABLISHED],
+    )
+    source_pin = EventPassageSourcePin(
+        source_artifact_id=source.source_artifact_id, source_revision_id=source.source_revision_id,
+        content_sha256=source_request.expected_body_sha256,
+    )
+    request = EventPassageRequest(
+        graph_revision_id=revision, sources=(*other_sources, source_pin), terms=terms,
+    )
+
+    def read(passage_request):
+        return read_selective_event_passages(
+            repo, request=projection, passage_request=passage_request, domain_contract=domain,
+            semantic_profile=profile, domain_policy=AlwaysAdmitPolicy(domain.admission_policy_id),
+            source_audience_labels=(),
+        )
+
+    fetch = selective_query._fetch
+    row_counts = []
+
+    def measure_fetch(*args, **kwargs):
+        fetched = fetch(*args, **kwargs)
+        row_counts.append((args[3], len(fetched)))
+        return fetched
+
+    monkeypatch.setattr(selective_query, "_fetch", measure_fetch)
+    started = perf_counter()
+    result = read(request)
+    first_ms = (perf_counter() - started) * 1000
+    cold_rows = row_counts.copy()
+    started = perf_counter()
+    assert read(request) == result
+    second_ms = (perf_counter() - started) * 1000
+    returned_bytes = len(canonical_json([asdict(row) for row in result.passages]).encode())
+    print(
+        f"{witness} scope={scope_size} selective_rows={sum(n for _, n in cold_rows)} "
+        f"result_bytes={returned_bytes} first_ms={first_ms:.2f} repeat_ms={second_ms:.2f}"
+    )
+    assert result.complete
+    assert [(p.start_byte, p.end_byte) for p in result.passages] == [
+        (0, split), (split, len(encoded)),
+    ]
+    source_context = open_native_text_source_access_context(
+        repository=repo, space_id=space, revision_id=revision, domain_contract=domain,
+    )
+    for passage in result.passages:
+        assert (passage.event_id, passage.label, passage.timeline_entity_id) == (
+            "event", label, "timeline",
+        )
+        reopened = open_admitted_native_text(source_context, passage.evidence_ref_id)
+        assert reopened.status == "available"
+        assert (
+            reopened.span_start_byte, reopened.span_end_byte, reopened.span_sha256,
+            reopened.body_text,
+        ) == (passage.start_byte, passage.end_byte, passage.slice_sha256, body)
+    truncated = read(request.model_copy(update={"limit": 1}))
+    assert not truncated.complete
+    assert truncated.passages == result.passages[:1]
+    assert read(request.model_copy(update={"sources": tuple(reversed(request.sources))})) == result
+    assert read(request.model_copy(update={"sources": ()})).passages == ()
+    with pytest.raises(ValueError, match="Graph pin"):
+        read(request.model_copy(update={"graph_revision_id": "wrong"}))
+    with pytest.raises(ValueError, match="source pin"):
+        read(request.model_copy(update={"sources": (
+            source_pin.model_copy(update={"content_sha256": "0" * 64}),
+        )}))
+
+
+def test_selective_projection_reactivates_v1_atomically(pg, selective_graph, monkeypatch):
+    from dungeonmind.application.vnext._selective_read_proof import (
+        SOURCE_SUPPORT_DIRECTORY,
+        build_selective_read_projection,
+        open_selective_read_proof,
+    )
+    from dungeonmind.infrastructure.postgres import selective_read_projection
+    from dungeonmind.infrastructure.postgres._selective_revision import _load_activation
+
+    _, _, ordinary = selective_graph
+    pin = (ordinary.parsed.space_id, ordinary.parsed.revision_id)
+
+    def legacy_projection(revision):
+        return build_selective_read_projection(revision, include_source_support=False)
+
+    with monkeypatch.context() as mock:
+        mock.setattr(
+            selective_read_projection, "build_selective_read_projection", legacy_projection,
+        )
+        legacy = neighborhood._publish(pg.database, ordinary)
+
+    with pg.database.transaction() as connection:
+        revision, digest, content = _load_activation(connection, pin)
+        proof = open_selective_read_proof(content, expected_sha256=digest, revision=revision)
+        assert SOURCE_SUPPORT_DIRECTORY not in proof.buckets
+        upgraded = neighborhood._publish(pg.database, ordinary)
+        assert _load_activation(connection, pin)[1] == upgraded
+    assert legacy != upgraded
+    assert neighborhood._publish(pg.database, ordinary) == upgraded
+    with pg.database.transaction() as connection:
+        revision, digest, content = _load_activation(connection, pin)
+        proof = open_selective_read_proof(content, expected_sha256=digest, revision=revision)
+        assert SOURCE_SUPPORT_DIRECTORY in proof.buckets

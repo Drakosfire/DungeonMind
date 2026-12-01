@@ -3,14 +3,20 @@
 import json
 from datetime import UTC, datetime
 from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
 
 from dungeonmind.application.vnext._read_artifact import _decode_authenticated_fact_rows
 from dungeonmind.application.vnext._selective_read_proof import (
+    SOURCE_SUPPORT_DIRECTORY,
+    SOURCE_SUPPORT_PAGE,
+    SOURCE_SUPPORT_PAGE_SIZE,
+    _source_support_buckets,
     build_selective_read_projection,
     build_selective_read_proof,
     open_selective_read_proof,
+    source_support_key,
     verify_selective_buckets,
     verify_selective_records,
 )
@@ -123,6 +129,50 @@ def test_selected_fact_integrity_and_absence(sample):
         verify_selective_records(
             proof, "assertions", ["ab"], [("ab", edge | {"subject_entity_id": "wrong"})]
         )
+
+
+def test_source_support_groups_exact_pins_and_pages_in_stable_order():
+    evidence = SimpleNamespace(
+        source_artifact_id="artifact", source_revision_id="r1", source_span_ref_id="span",
+    )
+    other = SimpleNamespace(
+        source_artifact_id="artifact", source_revision_id="r2", source_span_ref_id="span",
+    )
+    ids = tuple(f"assertion:{i:03}" for i in range(SOURCE_SUPPORT_PAGE_SIZE + 1))
+    parsed = SimpleNamespace(
+        evidence_by_id={"second": other, "first": evidence, "unreferenced": evidence},
+        evidence_supporters={"first": tuple(reversed(ids)), "second": ("other",)},
+    )
+    buckets = _source_support_buckets(parsed)
+    key = source_support_key("artifact", "r1")
+    other_key = source_support_key("artifact", "r2")
+    assert buckets[SOURCE_SUPPORT_DIRECTORY] == {key: [len(ids)], other_key: [1]}
+    assert buckets[SOURCE_SUPPORT_PAGE] == {
+        f"{key}:0": [[identifier, "first"] for identifier in ids[:-1]],
+        f"{key}:1": [[ids[-1], "first"]],
+        f"{other_key}:0": [["other", "second"]],
+    }
+
+
+def test_legacy_projection_keeps_existing_postings_readable(sample):
+    revision, edge, _ = sample
+    payload = {
+        "entities": [Entity(entity_id=name).model_dump(mode="json") for name in ("a", "b")],
+        "assertions": [edge],
+        "aliases": [],
+        "evidence": [],
+    }
+    stored = StoredKnowledgeRevision.seal(revision, payload)
+    legacy = build_selective_read_projection(stored, include_source_support=False)
+    projected = build_selective_read_projection(stored)
+    legacy_proof = open_trusted(revision, legacy.proof)
+    current_proof = open_trusted(revision, projected.proof)
+    assert SOURCE_SUPPORT_DIRECTORY not in legacy_proof.buckets
+    assert legacy_proof.records == current_proof.records
+    assert legacy_proof.buckets == {
+        key: current_proof.buckets[key] for key in legacy_proof.buckets
+    }
+    verify_selective_buckets(legacy_proof, "incoming", ["b"], [("b", [["ab", "a", "b"]])])
 
 
 def test_audience_graph_proof_binds_revision_and_decodes_selected_records(sample):
