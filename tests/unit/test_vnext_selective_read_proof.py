@@ -143,14 +143,21 @@ def test_source_support_groups_exact_pins_and_pages_in_stable_order():
         evidence_by_id={"second": other, "first": evidence, "unreferenced": evidence},
         evidence_supporters={"first": tuple(reversed(ids)), "second": ("other",)},
     )
-    buckets = _source_support_buckets(parsed)
+    selector = {
+        "scope": [], "visibility": {"kind": "public"}, "standing": "established", "lifecycle": None,
+    }
+    records = {identifier: {"metadata": selector} for identifier in (*ids, "other")}
+    buckets = _source_support_buckets(parsed, records)
+    group = canonical_sha256(selector)
     key = source_support_key("artifact", "r1")
     other_key = source_support_key("artifact", "r2")
-    assert buckets[SOURCE_SUPPORT_DIRECTORY] == {key: [len(ids)], other_key: [1]}
+    assert buckets[SOURCE_SUPPORT_DIRECTORY] == {
+        key: [[group, selector, len(ids)]], other_key: [[group, selector, 1]],
+    }
     assert buckets[SOURCE_SUPPORT_PAGE] == {
-        f"{key}:0": [[identifier, "first"] for identifier in ids[:-1]],
-        f"{key}:1": [[ids[-1], "first"]],
-        f"{other_key}:0": [["other", "second"]],
+        f"{key}:{group}:0": [[identifier, "first"] for identifier in ids[:-1]],
+        f"{key}:{group}:1": [[ids[-1], "first"]],
+        f"{other_key}:{group}:0": [["other", "second"]],
     }
 
 

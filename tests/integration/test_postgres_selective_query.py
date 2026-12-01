@@ -470,12 +470,15 @@ def test_selective_source_query_schema_factory_receives_the_verified_pin(pg, sel
 
 
 @pytest.mark.parametrize(
-    ("witness", "scope_size", "dense"),
-    [("Q04", 1, False), ("Q09", 1, False), ("Q04", 47, False),
-     ("Q09", 46, False), ("Q09", 48, False), ("Q09", 48, True)],
+    ("witness", "scope_size", "dense", "hidden"),
+    [
+        ("Q04", 1, False, False), ("Q09", 1, False, False), ("Q04", 47, False, False),
+        ("Q09", 46, False, False), ("Q09", 48, False, False), ("Q09", 48, True, False),
+        pytest.param("Q09", 48, True, True, id="player-hidden-placements"),
+    ],
 )
 def test_event_passages_return_verified_label_and_reopen_exact_bytes(
-    pg, monkeypatch, witness, scope_size, dense,
+    pg, monkeypatch, witness, scope_size, dense, hidden,
 ):
     from dataclasses import asdict
     from hashlib import sha256
@@ -511,7 +514,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         placement_predicate="test:on_timeline", label_predicate="test:name",
         observed_claim_mode="test:observed", temporal_schema="test:anchor",
     )
-    domain = _domain().model_copy(update={
+    domain = _domain(visibility_labels=["test:gm"]).model_copy(update={
         "claim_modes": [terms.observed_claim_mode],
         "temporal_extension_schemas": [terms.temporal_schema],
     })
@@ -588,9 +591,17 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
             for index in range(64):
                 assertions.append(Assertion(
                     assertion_id=f"other:{source_index:02}:{index:02}",
-                    subject_entity_id="unrelated", predicate=terms.label_predicate,
-                    value=LiteralValue(value="Unrelated entry"),
-                    metadata=metadata.model_copy(update={"evidence_ref_ids": [evidence_id]}),
+                    subject_entity_id="unrelated",
+                    predicate=terms.placement_predicate if hidden else terms.label_predicate,
+                    value=(
+                        EntityRefValue(entity_id="timeline")
+                        if hidden else LiteralValue(value="Unrelated entry")
+                    ),
+                    metadata=metadata.model_copy(update={
+                        "evidence_ref_ids": [evidence_id],
+                        "visibility": LabelsAllVisibility(labels=["test:gm"])
+                        if hidden else metadata.visibility,
+                    }),
                 ))
     payload = {
         **parent.graph_payload,
@@ -654,8 +665,8 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         f"{witness} scope={scope_size} selective_rows={sum(n for _, n in cold_rows)} "
         f"result_bytes={returned_bytes} first_ms={first_ms:.2f} repeat_ms={second_ms:.2f}"
     )
-    assert result.complete is not dense
-    if dense:
+    assert result.complete is (hidden or not dense)
+    if dense and not hidden:
         assert ("source_support_page", 64) in cold_rows
         # The last source is still reached. Some unrelated postings are deliberately unread.
         assert ("assertions", 2017) in cold_rows

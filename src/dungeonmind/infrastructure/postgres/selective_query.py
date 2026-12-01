@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Any, cast
 
 from psycopg import Connection, sql
+from pydantic import TypeAdapter
 
 from dungeonmind.application.vnext._read_artifact import (
     _decode_authenticated_fact_rows,
@@ -24,8 +25,12 @@ from dungeonmind.application.vnext._selective_read_proof import (
     verify_selective_buckets,
     verify_selective_records,
 )
-from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy, DomainAdmissionPolicy
-from dungeonmind.application.vnext.builder import _parse_revision_identity
+from dungeonmind.application.vnext.admission import (
+    AlwaysAdmitPolicy,
+    DomainAdmissionPolicy,
+    visibility_visible,
+)
+from dungeonmind.application.vnext.builder import _parse_revision_identity, _parse_visibility
 from dungeonmind.application.vnext.entity_reads import (
     CompleteEntityLookupResult,
     EntityClaimsResult,
@@ -72,6 +77,7 @@ from dungeonmind.application.vnext.search import (
 )
 from dungeonmind.application.vnext.search_normalize import tokenize_search_text
 from dungeonmind.contracts.semantic_profile import SemanticProfileRef
+from dungeonmind.contracts.vnext.common import ScopeBinding, VisibilityRequirement
 from dungeonmind.contracts.vnext.domain import (
     DomainContractDescriptor,
     DomainContractRef,
@@ -79,6 +85,7 @@ from dungeonmind.contracts.vnext.domain import (
 )
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
 from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
+from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError, PersistenceUnavailableError
 
 from ._selective_fact_cache import Fact, SelectiveFactCache
@@ -89,6 +96,9 @@ from .database import PostgresDatabase
 from .selective_native_sources import _read_membership, _source_context
 from .vnext_knowledge import SCHEMA
 from .vnext_sources import PostgresNativeSourceEvidenceRepository
+
+_PARTITION_SCOPE = TypeAdapter(list[ScopeBinding])
+_PARTITION_VISIBILITY = TypeAdapter(VisibilityRequirement)
 
 
 @dataclass(frozen=True, slots=True)
@@ -498,22 +508,25 @@ class SelectiveQueryRead:
         directory = self._buckets(SOURCE_SUPPORT_DIRECTORY, keys)
         page_counts = []
         total_pages = 0
-        for key, count in zip(keys, directory, strict=True):
-            if not count:
-                continue
-            if len(count) != 1 or type(count[0]) is not int or count[0] <= 0:
-                raise PersistenceIntegrityError("selective source support count is malformed")
-            pages = (count[0] + SOURCE_SUPPORT_PAGE_SIZE - 1) // SOURCE_SUPPORT_PAGE_SIZE
-            total_pages += pages
-            page_counts.append((key, count[0], pages))
+        for key, entries in zip(keys, directory, strict=True):
+            for group, selector, count in entries:
+                if (
+                    group != canonical_sha256(selector) or type(count) is not int or count <= 0
+                ):
+                    raise PersistenceIntegrityError("selective source support partition is invalid")
+                if not self._source_partition_visible(selector):
+                    continue
+                pages = (count + SOURCE_SUPPORT_PAGE_SIZE - 1) // SOURCE_SUPPORT_PAGE_SIZE
+                total_pages += pages
+                page_counts.append((key, group, count, pages))
         requests = []
         for offset in range(min(total_pages, max_pages)):
-            for key, count, pages in page_counts:
+            for key, group, count, pages in page_counts:
                 if len(requests) == max_pages:
                     break
                 if offset < pages:
                     size = min(SOURCE_SUPPORT_PAGE_SIZE, count - offset * SOURCE_SUPPORT_PAGE_SIZE)
-                    requests.append((key, f"{key}:{offset}", size))
+                    requests.append((key, f"{key}:{group}:{offset}", size))
             if len(requests) == max_pages:
                 break
         buckets = self._buckets(SOURCE_SUPPORT_PAGE, [page for _, page, _ in requests])
@@ -528,6 +541,40 @@ class SelectiveQueryRead:
                     raise PersistenceIntegrityError("selective source support posting is malformed")
                 result.append((key, pair[0], pair[1]))
         return tuple(result), total_pages <= max_pages
+
+    def _source_partition_visible(self, selector: Mapping[str, Any]) -> bool:
+        request = self._request
+        if isinstance(request, ProjectionRequestV2):
+            if selector["lifecycle"] != "active":
+                return False
+        elif selector["standing"] not in request.standing_selector:
+            return False
+        try:
+            scope = _PARTITION_SCOPE.validate_python(selector["scope"])
+            visibility = _parse_visibility(
+                _PARTITION_VISIBILITY.validate_python(selector["visibility"]),
+                record="source support partition",
+            )
+        except ValueError as exc:
+            raise PersistenceIntegrityError(
+                "selective source support partition is malformed",
+            ) from exc
+        requested = request.scope_selector
+        exact = {(binding.axis, binding.value) for binding in requested.bindings}
+        if not scope and not requested.include_unscoped:
+            return False
+        if any(
+            binding.axis not in self._domain.scope_axes
+            or ((binding.axis, binding.value) not in exact
+            and binding.axis not in requested.wildcard_axes)
+            for binding in scope
+        ):
+            return False
+        return visibility_visible(
+            visibility,
+            audience=frozenset(request.audience_labels),
+            declared_labels=frozenset(self._domain.visibility_labels),
+        )
 
     def _posting_ids(self, family: str, keys: Sequence[str]) -> set[str]:
         return {item for bucket in self._buckets(family, keys) for item in bucket}

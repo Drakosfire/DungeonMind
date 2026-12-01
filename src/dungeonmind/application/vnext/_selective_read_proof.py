@@ -118,7 +118,7 @@ def build_selective_read_projection(
         buckets[name] = edges
 
     if include_source_support:
-        buckets.update(_source_support_buckets(parsed))
+        buckets.update(_source_support_buckets(parsed, records["assertions"]))
         buckets[SUBJECT_ASSERTION_COUNT] = {
             subject: [len(ids)] for subject, ids in parsed.assertions_by_subject.items() if ids
         }
@@ -153,26 +153,34 @@ def source_support_key(artifact_id: str, revision_id: str) -> str:
     return canonical_sha256([artifact_id, revision_id])
 
 
-def _source_support_buckets(parsed: ParsedKnowledgeRevision) -> dict[str, dict[str, list[Any]]]:
-    postings: dict[str, list[list[str]]] = {}
+def _source_support_buckets(
+    parsed: ParsedKnowledgeRevision, assertions: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, list[Any]]]:
+    postings: dict[str, dict[str, list[list[str]]]] = {}
+    partitions: dict[str, dict[str, Any]] = {}
     for evidence_id, evidence in parsed.evidence_by_id.items():
         if not evidence.source_revision_id or not evidence.source_span_ref_id:
             continue
-        supporters = parsed.evidence_supporters.get(evidence_id, ())
-        if supporters:
-            key = source_support_key(evidence.source_artifact_id, evidence.source_revision_id)
-            postings.setdefault(key, []).extend(
-                [assertion_id, evidence_id] for assertion_id in supporters
-            )
+        key = source_support_key(evidence.source_artifact_id, evidence.source_revision_id)
+        for assertion_id in parsed.evidence_supporters.get(evidence_id, ()):
+            metadata = assertions[assertion_id]["metadata"]
+            selector = {
+                name: metadata.get(name)
+                for name in ("scope", "visibility", "standing", "lifecycle")
+            }
+            group = canonical_sha256(selector)
+            partitions[group] = selector
+            postings.setdefault(key, {}).setdefault(group, []).append([assertion_id, evidence_id])
     directory: dict[str, list[Any]] = {}
     pages: dict[str, list[Any]] = {}
-    for key, entries in postings.items():
-        entries.sort()
-        directory[key] = [len(entries)]
-        for offset in range(0, len(entries), SOURCE_SUPPORT_PAGE_SIZE):
-            pages[f"{key}:{offset // SOURCE_SUPPORT_PAGE_SIZE}"] = entries[
-                offset:offset + SOURCE_SUPPORT_PAGE_SIZE
-            ]
+    for key, groups in postings.items():
+        directory[key] = []
+        for group, entries in sorted(groups.items()):
+            entries.sort()
+            directory[key].append([group, partitions[group], len(entries)])
+            for offset in range(0, len(entries), SOURCE_SUPPORT_PAGE_SIZE):
+                page = offset // SOURCE_SUPPORT_PAGE_SIZE
+                pages[f"{key}:{group}:{page}"] = entries[offset:offset + SOURCE_SUPPORT_PAGE_SIZE]
     return {SOURCE_SUPPORT_DIRECTORY: directory, SOURCE_SUPPORT_PAGE: pages}
 
 
