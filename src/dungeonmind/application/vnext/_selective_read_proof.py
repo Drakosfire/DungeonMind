@@ -42,7 +42,11 @@ SOURCE_SUPPORT_PAGE_SIZE = 32
 SOURCE_SUPPORT_DIRECTORY = "source_support_directory"
 SOURCE_SUPPORT_PAGE = "source_support_page"
 SUBJECT_ASSERTION_COUNT = "subject_assertion_count"
-_SOURCE_SUPPORT_FAMILIES = {SOURCE_SUPPORT_DIRECTORY, SOURCE_SUPPORT_PAGE, SUBJECT_ASSERTION_COUNT}
+SUBJECT_ASSERTION_PARTITION = "subject_assertion_partition"
+_SOURCE_SUPPORT_FAMILIES = {
+    SOURCE_SUPPORT_DIRECTORY, SOURCE_SUPPORT_PAGE, SUBJECT_ASSERTION_COUNT,
+    SUBJECT_ASSERTION_PARTITION,
+}
 _V2_BUCKET_FAMILIES = _BUCKET_FAMILIES | _SOURCE_SUPPORT_FAMILIES
 
 
@@ -119,9 +123,7 @@ def build_selective_read_projection(
 
     if include_source_support:
         buckets.update(_source_support_buckets(parsed, records["assertions"]))
-        buckets[SUBJECT_ASSERTION_COUNT] = {
-            subject: [len(ids)] for subject, ids in parsed.assertions_by_subject.items() if ids
-        }
+        buckets.update(_subject_assertion_buckets(parsed, records["assertions"]))
 
     proof = _SelectiveReadProofWire(
         format_version=(
@@ -163,11 +165,7 @@ def _source_support_buckets(
             continue
         key = source_support_key(evidence.source_artifact_id, evidence.source_revision_id)
         for assertion_id in parsed.evidence_supporters.get(evidence_id, ()):
-            metadata = assertions[assertion_id]["metadata"]
-            selector = {
-                name: metadata.get(name)
-                for name in ("scope", "visibility", "standing", "lifecycle")
-            }
+            selector = _partition_selector(assertions[assertion_id])
             group = canonical_sha256(selector)
             partitions[group] = selector
             postings.setdefault(key, {}).setdefault(group, []).append([assertion_id, evidence_id])
@@ -182,6 +180,34 @@ def _source_support_buckets(
                 page = offset // SOURCE_SUPPORT_PAGE_SIZE
                 pages[f"{key}:{group}:{page}"] = entries[offset:offset + SOURCE_SUPPORT_PAGE_SIZE]
     return {SOURCE_SUPPORT_DIRECTORY: directory, SOURCE_SUPPORT_PAGE: pages}
+
+
+def _partition_selector(assertion: Mapping[str, Any]) -> dict[str, Any]:
+    metadata = assertion["metadata"]
+    return {
+        name: metadata.get(name) for name in ("scope", "visibility", "standing", "lifecycle")
+    }
+
+
+def _subject_assertion_buckets(
+    parsed: ParsedKnowledgeRevision, assertions: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, list[Any]]]:
+    directory: dict[str, list[Any]] = {}
+    partitions: dict[str, list[Any]] = {}
+    for subject, ids in parsed.assertions_by_subject.items():
+        groups: dict[str, tuple[dict[str, Any], list[str]]] = {}
+        for identifier in ids:
+            selector = _partition_selector(assertions[identifier])
+            group = canonical_sha256(selector)
+            groups.setdefault(group, (selector, []))[1].append(identifier)
+        entries = []
+        for group, (selector, members) in sorted(groups.items()):
+            key = canonical_sha256([subject, group])
+            entries.append([group, selector, len(members)])
+            partitions[key] = sorted(members)
+        if entries:
+            directory[subject] = entries
+    return {SUBJECT_ASSERTION_COUNT: directory, SUBJECT_ASSERTION_PARTITION: partitions}
 
 
 def open_selective_read_proof(

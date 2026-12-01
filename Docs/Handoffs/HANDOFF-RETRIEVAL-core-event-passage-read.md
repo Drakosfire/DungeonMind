@@ -98,3 +98,18 @@ revision publication digests, and actual rollback reader compatibility
 are still pending qualification. A new read can consume v1 and v2 for
 ordinary operations, but pre-change readers require v1. Do not re-activate
 a serving revision while its rollback reader still requires v1.
+
+## Admission before work limits
+
+The candidate now seals assertion partitions by scope, visibility, and
+lifecycle or standing. It checks those coordinates before spending either
+the source page budget or the per-subject assertion budget. A PostgreSQL
+regression verifies that 3,008 GM-only placements and 40 GM-only labels on
+the visible Event leave the player's two extents and complete disposition
+unchanged. Full admission still runs before assembling output.
+
+Partition directory enumeration is distinct from posting rows and is not
+covered by the page cap. Later evidence-chain and custom policy exclusions
+still need work-limit non-interference proof. Buddy's current read-context
+builder uses the built-in AlwaysAdmitPolicy after Core's generic gates;
+that does not remove the evidence-chain requirement.

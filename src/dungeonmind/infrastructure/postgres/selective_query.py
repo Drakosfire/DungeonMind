@@ -19,6 +19,7 @@ from dungeonmind.application.vnext._selective_read_proof import (
     SOURCE_SUPPORT_PAGE,
     SOURCE_SUPPORT_PAGE_SIZE,
     SUBJECT_ASSERTION_COUNT,
+    SUBJECT_ASSERTION_PARTITION,
     SelectiveReadProof,
     open_selective_read_proof,
     source_support_key,
@@ -405,16 +406,23 @@ class SelectiveQueryRead:
         subjects = sorted({fact.subject_entity_id for fact in matches.values()})
         complete &= len(subjects) <= MAX_EVENT_PASSAGE_SUBJECTS
         subjects = subjects[:MAX_EVENT_PASSAGE_SUBJECTS]
-        counts = self._buckets(SUBJECT_ASSERTION_COUNT, subjects)
-        included = []
-        for subject, count in zip(subjects, counts, strict=True):
-            if len(count) != 1 or type(count[0]) is not int or count[0] < 1:
-                raise PersistenceIntegrityError("event subject assertion count is invalid")
-            if count[0] > MAX_EVENT_PASSAGE_SUBJECT_ASSERTIONS:
+        directories = self._buckets(SUBJECT_ASSERTION_COUNT, subjects)
+        included = {}
+        for subject, directory in zip(subjects, directories, strict=True):
+            groups = list(self._visible_partitions(directory))
+            if sum(count for _, count in groups) > MAX_EVENT_PASSAGE_SUBJECT_ASSERTIONS:
                 complete = False
-            else:
-                included.append(subject)
-        ids = self._posting_ids("subject", included)
+                continue
+            for group, count in groups:
+                included[canonical_sha256([subject, group])] = count
+        ids = set()
+        for count, members in zip(
+            included.values(), self._buckets(SUBJECT_ASSERTION_PARTITION, tuple(included)),
+            strict=True,
+        ):
+            if len(members) != count or not all(isinstance(member, str) for member in members):
+                raise PersistenceIntegrityError("selective subject assertion partition is invalid")
+            ids.update(members)
         relevant = [
             fact for fact in cast(tuple[ParsedAssertion, ...], self._decoded("assertions", ids))
             if _placement(fact, terms) or fact.predicate == terms.label_predicate
@@ -509,13 +517,7 @@ class SelectiveQueryRead:
         page_counts = []
         total_pages = 0
         for key, entries in zip(keys, directory, strict=True):
-            for group, selector, count in entries:
-                if (
-                    group != canonical_sha256(selector) or type(count) is not int or count <= 0
-                ):
-                    raise PersistenceIntegrityError("selective source support partition is invalid")
-                if not self._source_partition_visible(selector):
-                    continue
+            for group, count in self._visible_partitions(entries):
                 pages = (count + SOURCE_SUPPORT_PAGE_SIZE - 1) // SOURCE_SUPPORT_PAGE_SIZE
                 total_pages += pages
                 page_counts.append((key, group, count, pages))
@@ -541,6 +543,13 @@ class SelectiveQueryRead:
                     raise PersistenceIntegrityError("selective source support posting is malformed")
                 result.append((key, pair[0], pair[1]))
         return tuple(result), total_pages <= max_pages
+
+    def _visible_partitions(self, entries: Sequence[Any]) -> Iterator[tuple[str, int]]:
+        for group, selector, count in entries:
+            if group != canonical_sha256(selector) or type(count) is not int or count <= 0:
+                raise PersistenceIntegrityError("selective assertion partition is invalid")
+            if self._source_partition_visible(selector):
+                yield group, count
 
     def _source_partition_visible(self, selector: Mapping[str, Any]) -> bool:
         request = self._request

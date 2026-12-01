@@ -603,6 +603,17 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
                         if hidden else metadata.visibility,
                     }),
                 ))
+    if hidden:
+        for index in range(40):
+            assertions.append(Assertion(
+                assertion_id=f"hidden-label:{index:02}",
+                subject_entity_id="event",
+                predicate=terms.label_predicate,
+                value=LiteralValue(value="GM-only conflicting label"),
+                metadata=metadata.model_copy(update={
+                    "visibility": LabelsAllVisibility(labels=["test:gm"]),
+                }),
+            ))
     payload = {
         **parent.graph_payload,
         "entities": [
