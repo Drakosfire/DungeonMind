@@ -740,7 +740,8 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
 
 
 
-def test_selective_projection_reactivates_v1_atomically(pg, selective_graph):
+def test_selective_projection_reactivates_v1_atomically(pg, selective_graph, monkeypatch):
+    from dungeonmind.application.vnext import _selective_read_proof
     from dungeonmind.application.vnext._selective_read_proof import (
         SOURCE_SUPPORT_DIRECTORY,
         open_selective_read_proof,
@@ -753,6 +754,14 @@ def test_selective_projection_reactivates_v1_atomically(pg, selective_graph):
 
     legacy = neighborhood._publish(pg.database, ordinary)
     assert neighborhood._publish(pg.database, ordinary) == legacy
+    with monkeypatch.context() as limits:
+        limits.setattr(_selective_read_proof, "_MAX_EVENT_DIRECTORY_BYTES", 0)
+        with pytest.raises(PersistenceUnavailableError, match="directory bytes"):
+            selective_read_projection.publish_selective_read_projection(
+                pg.database, space_id=pin[0], revision_id=pin[1], include_source_support=True,
+            )
+        assert neighborhood._publish(pg.database, ordinary) == legacy
+
 
     with pg.database.transaction() as connection:
         revision, digest, content = _load_activation(connection, pin)

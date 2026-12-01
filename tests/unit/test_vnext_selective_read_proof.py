@@ -12,6 +12,7 @@ from dungeonmind.application.vnext._selective_read_proof import (
     SOURCE_SUPPORT_DIRECTORY,
     SOURCE_SUPPORT_PAGE,
     SOURCE_SUPPORT_PAGE_SIZE,
+    _qualify_event_directory,
     _source_support_buckets,
     build_selective_read_projection,
     build_selective_read_proof,
@@ -38,7 +39,7 @@ from dungeonmind.contracts.vnext.domain import (
 )
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
 from dungeonmind.domain.canonical import canonical_sha256
-from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.domain.errors import PersistenceIntegrityError, PersistenceUnavailableError
 
 
 @pytest.fixture
@@ -229,3 +230,22 @@ def test_audience_graph_proof_binds_revision_and_decodes_selected_records(sample
             proof, "assertions", ["ab"],
             [("ab", {**selected, "metadata": {**selected["metadata"], "lifecycle": "active"}})],
         )
+
+@pytest.mark.parametrize(
+    ("constant", "ceiling", "message"),
+    [
+        ("_MAX_EVENT_DIRECTORY_ENTRIES", 2, "partitions"),
+        ("_MAX_EVENT_DIRECTORY_DEPENDENCIES", 4, "evidence references"),
+        ("_MAX_EVENT_DIRECTORY_BYTES", 1, "directory bytes"),
+    ],
+)
+def test_event_directory_checks_worst_scope_before_activation(monkeypatch, constant, ceiling,
+                                                            message):
+    from dungeonmind.application.vnext import _selective_read_proof
+
+    entry = ["group", {"evidence_ref_ids": ["a", "b"]}, 99]
+    directory = {"one": [entry], "two": [entry, entry], "three": [entry]}
+    _qualify_event_directory(directory, max_keys=2)
+    monkeypatch.setattr(_selective_read_proof, constant, ceiling)
+    with pytest.raises(PersistenceUnavailableError, match=message):
+        _qualify_event_directory(directory, max_keys=2)

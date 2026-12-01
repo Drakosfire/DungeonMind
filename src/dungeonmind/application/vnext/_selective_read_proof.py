@@ -18,10 +18,11 @@ from dungeonmind.contracts.base import DungeonMindModel
 from dungeonmind.contracts.vnext.common import Sha256Hex
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
-from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.domain.errors import PersistenceIntegrityError, PersistenceUnavailableError
 
 from ._read_artifact import parse_verified_source_rows
 from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
+from .event_passage_reads import MAX_EVENT_PASSAGE_SOURCES, MAX_EVENT_PASSAGE_SUBJECTS
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA
 from .model import ParsedKnowledgeRevision
 from .records import ParsedEntityRefValue, StoredKnowledgeRevision
@@ -48,6 +49,9 @@ _SOURCE_SUPPORT_FAMILIES = {
     SUBJECT_ASSERTION_PARTITION,
 }
 _V2_BUCKET_FAMILIES = _BUCKET_FAMILIES | _SOURCE_SUPPORT_FAMILIES
+_MAX_EVENT_DIRECTORY_ENTRIES = 8_192
+_MAX_EVENT_DIRECTORY_DEPENDENCIES = 16_384
+_MAX_EVENT_DIRECTORY_BYTES = 4 * 1024 * 1024
 
 
 class _SelectiveReadProofWire(DungeonMindModel):
@@ -124,6 +128,12 @@ def build_selective_read_projection(
     if include_source_support:
         buckets.update(_source_support_buckets(parsed, records["assertions"]))
         buckets.update(_subject_assertion_buckets(parsed, records["assertions"]))
+        _qualify_event_directory(
+            buckets[SOURCE_SUPPORT_DIRECTORY], max_keys=MAX_EVENT_PASSAGE_SOURCES,
+        )
+        _qualify_event_directory(
+            buckets[SUBJECT_ASSERTION_COUNT], max_keys=MAX_EVENT_PASSAGE_SUBJECTS,
+        )
 
     proof = _SelectiveReadProofWire(
         format_version=(
@@ -149,6 +159,31 @@ def build_selective_read_projection(
         records=records,
         buckets=buckets,
     )
+
+
+def _qualify_event_directory(
+    directory: Mapping[str, Sequence[Any]], *, max_keys: int,
+) -> None:
+    """Bound the worst allowed read shape before any Event activation is written.
+
+    Each metric uses its own worst-case choice of keys. Dependency accounting
+    charges each reference even if the query can reuse a previously verified row.
+    """
+    widths = []
+    references = []
+    sizes = []
+    for entries in directory.values():
+        widths.append(len(entries))
+        references.append(sum(len(selector["evidence_ref_ids"]) for _, selector, _ in entries))
+        sizes.append(len(canonical_json(entries).encode("utf-8")))
+
+    for values, maximum, label in (
+        (widths, _MAX_EVENT_DIRECTORY_ENTRIES, "partitions"),
+        (references, _MAX_EVENT_DIRECTORY_DEPENDENCIES, "evidence references"),
+        (sizes, _MAX_EVENT_DIRECTORY_BYTES, "directory bytes"),
+    ):
+        if sum(sorted(values, reverse=True)[:max_keys]) > maximum:
+            raise PersistenceUnavailableError(f"Event projection exceeds the {label} ceiling")
 
 
 def source_support_key(artifact_id: str, revision_id: str) -> str:

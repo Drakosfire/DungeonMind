@@ -83,17 +83,18 @@ from setup, so the first-read column is not a server cold-cache benchmark.
 
 | Witness | Source pins | Selective rows fetched | Result rows / bytes | First / repeat |
 | --- | ---: | ---: | ---: | ---: |
-| Q04 | 1 | 13 | 2 / 1,340 | 12.87 / 12.44 ms |
-| Q09 | 1 | 13 | 2 / 1,342 | 11.09 / 11.37 ms |
-| Q04 | 47 | 13 | 2 / 1,340 | 16.18 / 16.13 ms |
-| Q09 | 46 | 13 | 2 / 1,342 | 17.92 / 18.03 ms |
-| Q09 | 48 | 13 | 2 / 1,342 | 17.41 / 16.66 ms |
+| Q04 | 1 | 18 | 2 / 1,340 | 18.89 / 17.71 ms |
+| Q09 | 1 | 18 | 2 / 1,342 | 15.37 / 15.26 ms |
+| Q04 | 47 | 18 | 2 / 1,340 | 24.02 / 23.17 ms |
+| Q09 | 46 | 18 | 2 / 1,342 | 22.34 / 22.37 ms |
+| Q09 | 48 | 18 | 2 / 1,342 | 21.70 / 21.07 ms |
+| Q09 dense | 48 | 2,239 | 2 / 1,342 | 74.70 / 71.93 ms |
 
 Large scopes above are synthetic, with the two real postings in the last
 input source and no postings in the additional sources. Both spans
 reopen using the ordinary exact citation reader. A one-record limit
 returns the first sorted span and marks the result truncated. The 46–47
-retained campaign/session-pair runs, dense work-cap coverage, serving
+retained campaign/session-pair runs, serving
 revision publication digests, and actual rollback reader compatibility
 are still pending qualification. A new read can consume v1 and v2 for
 ordinary operations, but pre-change readers require v1. Do not re-activate
@@ -108,9 +109,8 @@ regression verifies that 3,008 GM-only placements and 40 GM-only labels on
 the visible Event leave the player's two extents and complete disposition
 unchanged. Full admission still runs before assembling output.
 
-Partition directory enumeration is distinct from posting rows and is not
-covered by the page cap. Later evidence-chain and custom policy exclusions
-still need work-limit non-interference proof. Buddy's current read-context
+Partition directory enumeration has its own publication-time limits below.
+Custom policy exclusions still need work-limit non-interference proof. Buddy's current read-context
 builder uses the built-in AlwaysAdmitPolicy after Core's generic gates;
 that does not remove the evidence-chain requirement.
 
@@ -119,7 +119,15 @@ dependencies of their members. The reader verifies each distinct evidence
 record and applies Core's existing evidence gate against current source
 provenance before either posting limit. The player regression also passes
 when otherwise public placement assertions cite a GM-only source.
-The number of distinct selectors and their evidence dependencies remains
-outside the posting limits. The current timings and row counts predate
-this extra admission wave. Custom policy and end-to-end work bounds
-remain open review items.
+Before activation, the publisher checks the worst possible 48-source
+directory read and the worst 128-subject directory read independently.
+Each wave allows at most 8,192 partition entries, 16,384 evidence
+reference occurrences, and 4 MiB of canonical directory data. Each
+metric sums the largest allowed set of buckets for that metric. An
+oversized revision cannot activate Event proof v2. The test also verifies
+that an existing v1 proof remains active if this qualification fails.
+
+These are directory and dependency bounds for a qualified revision. The
+measured selective-row totals omit the provenance receipt queries and
+primary Graph verification. Custom policy, total database work, and
+serving-size qualification remain open review items.
