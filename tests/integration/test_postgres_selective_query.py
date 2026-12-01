@@ -737,7 +737,25 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
             )
         with pytest.raises(PersistenceIntegrityError, match="source body digest"):
             read(request)
-
+        with pg.database.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE dungeonmind.knowledge_native_source_admissions SET body_bytes = %s
+                WHERE space_id = %s AND source_revision_id = %s
+                """,
+                (encoded, space, source.source_revision_id),
+            )
+        assert read(request) == result
+        head = repo.get_head(space)
+        withdrawal_epoch = repo.withdraw_native_source(
+            space_id=space,
+            source_artifact_id=source.source_artifact_id,
+            source_revision_id=source.source_revision_id,
+        )
+        assert withdrawal_epoch == result.source_authority_epoch + 1
+        assert repo.get_head(space) == head
+        with pytest.raises(ValueError, match="source pin is unavailable"):
+            read(request)
 
 
 def test_selective_projection_reactivates_v1_atomically(pg, selective_graph, monkeypatch):
