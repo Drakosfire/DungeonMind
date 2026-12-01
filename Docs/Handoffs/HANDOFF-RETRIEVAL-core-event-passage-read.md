@@ -12,6 +12,7 @@ checked for overlap. The slice builds on Core main independently of those PRs.
 
 - `Docs/Handoffs/HANDOFF-RETRIEVAL-core-event-passage-read.md`
 - `src/dungeonmind/application/vnext/_selective_read_proof.py`
+- `src/dungeonmind/application/vnext/admission.py`
 - `src/dungeonmind/application/vnext/event_passage_reads.py`
 - `src/dungeonmind/infrastructure/postgres/selective_query.py`
 - `src/dungeonmind/infrastructure/postgres/selective_read_projection.py`

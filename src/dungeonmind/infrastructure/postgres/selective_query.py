@@ -31,6 +31,7 @@ from dungeonmind.application.vnext.admission import (
     AlwaysAdmitPolicy,
     DomainAdmissionPolicy,
     evidence_refs_pass,
+    predicate_value_kind_allowed,
     visibility_visible,
 )
 from dungeonmind.application.vnext.builder import _parse_revision_identity, _parse_visibility
@@ -354,11 +355,13 @@ class SelectiveQueryRead:
         if request.graph_revision_id != self._revision.revision_id:
             raise ValueError("event passage Graph pin does not match the read scope")
         terms = request.terms
-        profile = {predicate.term: predicate.allowed_value_kinds
-                   for predicate in self._profile.predicates}
         if (
-            "entity_ref" not in profile.get(terms.placement_predicate, ())
-            or "literal" not in profile.get(terms.label_predicate, ())
+            not predicate_value_kind_allowed(
+                terms.placement_predicate, "entity_ref", semantic_profile=self._profile,
+            )
+            or not predicate_value_kind_allowed(
+                terms.label_predicate, "literal", semantic_profile=self._profile,
+            )
             or terms.observed_claim_mode not in self._domain.claim_modes
             or terms.temporal_schema not in self._domain.temporal_extension_schemas
         ):

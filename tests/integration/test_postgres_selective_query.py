@@ -525,8 +525,11 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
     from tests.unit.test_vnext_native_source_admission import NOW, _domain, _profile, _request
 
     repo = PostgresNativeSourceEvidenceRepository(pg.database)
+    from dungeonmind.contracts.vnext.domain import SemanticProfileDescriptorV3
+
     terms = EventPassageTerms(
-        placement_predicate="test:on_timeline", label_predicate="test:name",
+        placement_predicate="test:on_timeline" if witness == "Q04" else "test.custom:on_timeline",
+        label_predicate="test:name",
         observed_claim_mode="test:observed", temporal_schema="test:anchor",
     )
     domain = _domain(visibility_labels=["test:gm"]).model_copy(update={
@@ -541,6 +544,16 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
             {"term": terms.label_predicate, "allowed_value_kinds": ["literal"]},
         ],
     })
+    if witness == "Q09":
+        profile = SemanticProfileDescriptorV3.model_validate({
+            **profile.model_dump(),
+            "schema_version": "dm_semantic_profile_v3",
+            "term_namespaces": ["test", "test.custom"],
+            "predicates": [{"term": terms.label_predicate, "allowed_value_kinds": ["literal"]}],
+            "open_predicate_namespaces": [
+                {"namespace": "test.custom", "allowed_value_kinds": ["entity_ref"]},
+            ],
+        })
     space = "space:event-passages"
     genesis = initialize_empty_knowledge_space(
         repository=repo, space_id=space, initialization_id="init:events",

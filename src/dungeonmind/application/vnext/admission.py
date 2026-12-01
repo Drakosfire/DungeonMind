@@ -294,28 +294,31 @@ def semantic_profile_passes(
     *,
     semantic_profile: SemanticProfileDescriptorV2,
 ) -> str | None:
+    return (
+        None if predicate_value_kind_allowed(
+            assertion.predicate, assertion.value.kind, semantic_profile=semantic_profile,
+        ) else "semantic_profile"
+    )
+
+
+def predicate_value_kind_allowed(
+    predicate: str, value_kind: str, *, semantic_profile: SemanticProfileDescriptorV2,
+) -> bool:
     if (
         not isinstance(semantic_profile, SemanticProfileDescriptorV3)
         and not semantic_profile.predicates
     ):
-        return None
-    predicate_map = {item.term: item for item in semantic_profile.predicates}
-    spec = predicate_map.get(assertion.predicate)
-    if spec is None:
-        if isinstance(semantic_profile, SemanticProfileDescriptorV3):
-            namespace = assertion.predicate.split(":", 1)[0]
-            for rule in semantic_profile.open_predicate_namespaces:
-                if namespace == rule.namespace:
-                    return (
-                        None
-                        if assertion.value.kind in rule.allowed_value_kinds
-                        else "semantic_profile"
-                    )
-        return "semantic_profile"
-    value_kind = assertion.value.kind
-    if value_kind not in spec.allowed_value_kinds:
-        return "semantic_profile"
-    return None
+        return True
+    spec = next((item for item in semantic_profile.predicates if item.term == predicate), None)
+    if spec is not None:
+        return value_kind in spec.allowed_value_kinds
+    if isinstance(semantic_profile, SemanticProfileDescriptorV3):
+        namespace = predicate.split(":", 1)[0]
+        return any(
+            namespace == rule.namespace and value_kind in rule.allowed_value_kinds
+            for rule in semantic_profile.open_predicate_namespaces
+        )
+    return False
 
 
 def validate_request_vocabulary(
