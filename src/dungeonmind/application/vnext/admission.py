@@ -309,7 +309,10 @@ def predicate_value_kind_allowed(
         and not semantic_profile.predicates
     ):
         return True
-    spec = next((item for item in semantic_profile.predicates if item.term == predicate), None)
+    # Legacy descriptors permit repeated fixed terms. The last declaration wins.
+    spec = next(
+        (item for item in reversed(semantic_profile.predicates) if item.term == predicate), None,
+    )
     if spec is not None:
         return value_kind in spec.allowed_value_kinds
     if isinstance(semantic_profile, SemanticProfileDescriptorV3):

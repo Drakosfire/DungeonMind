@@ -21,6 +21,7 @@ from dungeonmind.application.vnext._selective_read_proof import (
     verify_selective_buckets,
     verify_selective_records,
 )
+from dungeonmind.application.vnext.admission import predicate_value_kind_allowed
 from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from dungeonmind.application.vnext.event_passage_reads import EventPassageTerms
 from dungeonmind.application.vnext.records import StoredKnowledgeRevision
@@ -37,6 +38,8 @@ from dungeonmind.contracts.vnext.domain import (
     DomainContractRef,
     Entity,
     EntityRefValue,
+    SemanticProfileDescriptorV2,
+    SemanticProfileDescriptorV3,
 )
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
 from dungeonmind.domain.canonical import canonical_sha256
@@ -250,3 +253,26 @@ def test_event_directory_checks_worst_scope_before_activation(monkeypatch, const
     monkeypatch.setattr(_selective_read_proof, constant, ceiling)
     with pytest.raises(PersistenceUnavailableError, match=message):
         _qualify_event_directory(directory, max_keys=2)
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_last_fixed_predicate_declaration_remains_authoritative(version):
+    profile_data = {
+        "profile_id": "demo.profile",
+        "profile_revision": "1",
+        "term_namespaces": ["demo", "open"],
+        "predicates": [
+            {"term": "demo:edge", "allowed_value_kinds": ["literal"]},
+            {"term": "demo:edge", "allowed_value_kinds": ["entity_ref"]},
+        ],
+    }
+    if version == 3:
+        profile = SemanticProfileDescriptorV3.model_validate({
+            **profile_data,
+            "open_predicate_namespaces": [
+                {"namespace": "open", "allowed_value_kinds": ["entity_ref"]},
+            ],
+        })
+    else:
+        profile = SemanticProfileDescriptorV2.model_validate(profile_data)
+    assert predicate_value_kind_allowed("demo:edge", "entity_ref", semantic_profile=profile)
+    assert not predicate_value_kind_allowed("demo:edge", "literal", semantic_profile=profile)
