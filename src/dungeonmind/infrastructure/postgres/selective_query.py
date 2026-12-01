@@ -418,7 +418,20 @@ class SelectiveQueryRead:
             ))
             if _placement(fact, terms)
         }
-        subjects = sorted({fact.subject_entity_id for fact in matches.values()})
+        source_ranks = {
+            source_support_key(pin.source_artifact_id, pin.source_revision_id): position
+            for position, pin in enumerate(request.source_priority)
+        }
+        unranked = len(source_ranks)
+        subject_ranks: dict[str, int] = {}
+        for source_key, assertion_id, _ in postings:
+            fact = matches.get(assertion_id)
+            if fact is not None:
+                subject = fact.subject_entity_id
+                subject_ranks[subject] = min(
+                    subject_ranks.get(subject, unranked), source_ranks.get(source_key, unranked),
+                )
+        subjects = sorted(subject_ranks, key=lambda subject: (subject_ranks[subject], subject))
         complete &= len(subjects) <= MAX_EVENT_PASSAGE_SUBJECTS
         subjects = subjects[:MAX_EVENT_PASSAGE_SUBJECTS]
         directories = self._buckets(SUBJECT_ASSERTION_COUNT, subjects)
@@ -521,11 +534,14 @@ class SelectiveQueryRead:
                 pin.source_revision_id, pin.content_sha256, span, proof.start_byte,
                 proof.end_byte, proof.slice_sha256,
             ))
-        passages.sort(key=lambda row: (
-            row.source_artifact_id, row.source_revision_id, row.start_byte, row.end_byte,
-            row.event_id, row.placement_assertion_id, row.evidence_ref_id,
-        ))
+        passages.sort(key=_event_passage_identity_order)
+        if source_ranks:
+            passages.sort(key=lambda row: source_ranks.get(
+                source_support_key(row.source_artifact_id, row.source_revision_id), unranked,
+            ))
         selected, within_limit = _bounded_passages(passages, request.limit)
+        if source_ranks:
+            selected = tuple(sorted(selected, key=_event_passage_identity_order))
         return EventPassageResult(
             request.graph_revision_id, view.epoch, complete and within_limit, selected,
         )
@@ -762,6 +778,13 @@ class SelectiveQueryRead:
     def _assert_open(self) -> None:
         if self._closed:
             raise PersistenceUnavailableError("selective query scope is closed")
+
+
+def _event_passage_identity_order(row: EventPassage) -> tuple[str, str, int, int, str, str, str]:
+    return (
+        row.source_artifact_id, row.source_revision_id, row.start_byte, row.end_byte,
+        row.event_id, row.placement_assertion_id, row.evidence_ref_id,
+    )
 
 
 def read_selective_event_passages(

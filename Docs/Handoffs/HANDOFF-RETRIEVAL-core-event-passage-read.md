@@ -170,3 +170,22 @@ process. Its SHA-256 was
 `ffce154e00de798c7632600b7feff708009a28a709b2ac3da58c0aa619103d49`.
 This digest is an in-memory derivation witness. An activation receipt,
 retained runtime reads, and serving/rollback verification remain pending.
+
+## Optional source priority
+
+Pass `EventPassageRequest.source_priority` as exact source pins, highest
+priority first. Each listed artifact, source revision, and content digest
+must match a member of `sources`. Duplicate priority pins are invalid.
+Omitted pins share the lowest rank. The best rank among an Event's admitted
+placement postings determines its subject rank. Equal-ranked subjects
+sort by Event ID. The reader uses this order before the 128-subject cap.
+It then selects verified passages by source rank before the record and
+byte caps, breaking passage ties by the existing identity order. The
+selected rows are returned in that same canonical identity order used
+by the original reader. An omitted or empty priority preserves the
+original ordering, selection, and disposition.
+
+Priority changes only selection within the already admitted and bounded
+posting set. It does not change source page scheduling, proof publication
+or validation, source authority, or work and result ceilings. Existing
+v1 and v2 proof readers and activations retain their previous compatibility.

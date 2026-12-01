@@ -481,6 +481,8 @@ def test_selective_source_query_schema_factory_receives_the_verified_pin(pg, sel
         pytest.param("Q09", 48, True, "metadata", id="undeclared-domain-metadata"),
         pytest.param("Q09", 48, False, "fair", id="multipartition-source-fairness"),
         pytest.param("Q09", 1, False, "conflict", id="contradictory-timeline-placement"),
+        pytest.param("Q09", 8, False, "passage-priority", id="priority-before-passage-cap"),
+        pytest.param("Q09", 8, False, "subject-priority", id="priority-before-subject-cap"),
     ],
 )
 def test_event_passages_return_verified_label_and_reopen_exact_bytes(
@@ -628,6 +630,27 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
             value=LiteralValue(value=label), metadata=metadata,
         ),
     ]
+    filler_entities = []
+    if denial in {"passage-priority", "subject-priority"}:
+        earlier = min(range(len(other_sources)), key=lambda i: other_sources[i].source_artifact_id)
+        assert other_sources[earlier].source_artifact_id < source.source_artifact_id
+        for index in range(128 if denial == "subject-priority" else 40):
+            entity_id = f"aaa:{index:03}"
+            filler_entities.append(entity_id)
+            assertions.extend((
+                Assertion(
+                    assertion_id=f"filler-placement:{index:03}", subject_entity_id=entity_id,
+                    predicate=terms.placement_predicate, value=EntityRefValue(entity_id="timeline"),
+                    metadata=metadata.model_copy(update={
+                        "evidence_ref_ids": [other_evidence[earlier]],
+                    }),
+                ),
+                Assertion(
+                    assertion_id=f"filler-name:{index:03}", subject_entity_id=entity_id,
+                    predicate=terms.label_predicate, value=LiteralValue(value=f"Other {index}"),
+                    metadata=metadata,
+                ),
+            ))
     if denial == "conflict":
         placement = assertions[0]
         assertions.append(placement.model_copy(update={
@@ -674,7 +697,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
                     "scope": [ScopeBinding(axis="test:partition", value=str(index))],
                 }),
             ))
-    if denial:
+    if denial in {"assertion", "evidence", "planned", "policy", "metadata", "fair", "conflict"}:
         for index in range(40):
             assertions.append(Assertion(
                 assertion_id=f"hidden-label:{index:02}",
@@ -693,7 +716,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         **parent.graph_payload,
         "entities": [
             Entity(entity_id=key).model_dump(mode="json")
-            for key in ("event", "timeline", "unrelated")
+            for key in sorted(("event", "timeline", "unrelated", *filler_entities))
         ],
         "assertions": [item.model_dump(mode="json") for item in sorted(
             assertions, key=lambda item: item.assertion_id,
@@ -739,6 +762,52 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
             semantic_profile=profile, domain_policy=policy,
             source_audience_labels=(),
         )
+
+    if filler_entities:
+        from pydantic import ValidationError
+
+        subjects_read = []
+        buckets = SelectiveQueryRead._buckets
+
+        def record_subjects(reader, family, keys):
+            if family == "subject_assertion_count":
+                subjects_read.append(tuple(keys))
+            return buckets(reader, family, keys)
+
+        monkeypatch.setattr(SelectiveQueryRead, "_buckets", record_subjects)
+        ordinary = read(request)
+        assert ordinary == read(request.model_copy(update={"source_priority": ()}))
+        assert not ordinary.complete and len(ordinary.passages) == 32
+        assert all(row.event_id != "event" for row in ordinary.passages)
+
+        prioritized = request.model_copy(update={"source_priority": (source_pin,)})
+        result = read(prioritized)
+        assert not result.complete and len(result.passages) == 32
+        assert tuple(row.event_id for row in result.passages[:-2]) == tuple(filler_entities[:30])
+        assert tuple(row.event_id for row in result.passages[-2:]) == ("event", "event")
+        assert result == read(prioritized.model_copy(update={"sources": request.sources[::-1]}))
+        if denial == "subject-priority":
+            assert subjects_read[0] == tuple(filler_entities)
+            assert subjects_read[2] == ("event", *filler_entities[:-1])
+        else:
+            assert set(subjects_read[0]) == set(subjects_read[2]) == {"event", *filler_entities}
+
+        context = open_native_text_source_access_context(
+            repository=repo, space_id=space, revision_id=revision, domain_contract=domain,
+        )
+        for row in result.passages[-2:]:
+            reopened = open_admitted_native_text(context, row.evidence_ref_id)
+            assert reopened.status == "available"
+            assert (
+                reopened.span_start_byte, reopened.span_end_byte, reopened.span_sha256,
+            ) == (row.start_byte, row.end_byte, row.slice_sha256)
+
+        wrong_digest = source_pin.model_copy(update={"content_sha256": "0" * 64})
+        with pytest.raises(ValidationError, match="outside the exact request scope"):
+            read(request.model_copy(update={"source_priority": (wrong_digest,)}))
+        with pytest.raises(ValidationError, match="priority pins must be unique"):
+            read(request.model_copy(update={"source_priority": (source_pin, source_pin)}))
+        return
 
     fetch = selective_query._fetch
     row_counts = []
