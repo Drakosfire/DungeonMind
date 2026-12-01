@@ -90,7 +90,7 @@ def build_selective_read_projection(
     parsed = parse_verified_source_rows(stored, rows)
     if parsed is None:
         raise PersistenceIntegrityError("selective proof requires native revision facts")
-    buckets = {
+    buckets: dict[str, dict[str, list[Any]]] = {
         name: {key: list(ids) for key, ids in index.items() if ids}
         for name, index in (
             ("lexical", parsed.lexical_assertion_index),

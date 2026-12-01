@@ -25,12 +25,14 @@ def publish_selective_read_projection(
     *,
     space_id: str,
     revision_id: str,
+    include_source_support: bool = False,
 ) -> str:
     """Derive one verified projection and make it visible in a single commit.
 
     The authoritative writer owns the activation row. Read-model rows and the
     proof directory cannot establish authority without the activation digest.
     This operation is explicit and does not run in normal Graph publication.
+    Source postings require opt-in. Ordinary calls preserve existing activations.
     """
     pin = (space_id, revision_id)
     with database.transaction() as connection:
@@ -48,7 +50,9 @@ def publish_selective_read_projection(
             raise PersistenceIntegrityError("selective projection locked revision disappeared")
         source_digest = source["source_sql_sha256"]
         source_fingerprint = source["record_fingerprint"]
-        projection = build_selective_read_projection(stored)
+        projection = build_selective_read_projection(
+            stored, include_source_support=include_source_support,
+        )
         digest = sha256(projection.proof).hexdigest()
         inserted = connection.execute(
             sql.SQL("""
@@ -86,6 +90,11 @@ def publish_selective_read_projection(
             )
             if previous_digest == digest:
                 return digest
+            if not include_source_support:
+                current = build_selective_read_projection(stored, include_source_support=True)
+                if bytes(existing["content"]) != current.proof:
+                    raise PersistenceIntegrityError("selective projection activation drift")
+                return previous_digest
             legacy = build_selective_read_projection(stored, include_source_support=False)
             if bytes(existing["content"]) != legacy.proof:
                 raise PersistenceIntegrityError("selective projection activation drift")

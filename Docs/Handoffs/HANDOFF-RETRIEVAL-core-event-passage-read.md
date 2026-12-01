@@ -22,7 +22,7 @@ checked for overlap. The slice builds on Core main independently of those PRs.
 ## Existing proofs
 
 Version 1 stays readable for its existing consumers. The Event read requires
-version 2. Use the existing explicit projection publisher for each pinned
+version 2. Pass `include_source_support=True` to the projection publisher for each pinned
 revision needed by the consumer. It verifies the original revision and legacy
 proof before adding authenticated source postings and updating the activation
 in the same transaction. Deploy readers that understand both proof versions
@@ -64,7 +64,8 @@ canonical UTF-8 JSON array. Sort by artifact, source revision, byte start,
 byte end, Event ID, placement assertion ID, and evidence ID. Each record
 contains the visible label, timeline target, source pin, and original span
 identity, interval and digest. No source body is transferred by the
-metadata reader.
+metadata reader. PostgreSQL hashes the stored source bytes for selected
+span proofs to reject same-length corruption before returning metadata.
 
 `complete=True` includes a verified empty result. `complete=False` can
 carry verified results and means unreturned evidence is unexplored. Keep

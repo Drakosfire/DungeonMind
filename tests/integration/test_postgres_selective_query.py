@@ -470,10 +470,12 @@ def test_selective_source_query_schema_factory_receives_the_verified_pin(pg, sel
 
 
 @pytest.mark.parametrize(
-    ("witness", "scope_size"), [("Q04", 1), ("Q09", 1), ("Q04", 47), ("Q09", 46), ("Q09", 48)],
+    ("witness", "scope_size", "dense"),
+    [("Q04", 1, False), ("Q09", 1, False), ("Q04", 47, False),
+     ("Q09", 46, False), ("Q09", 48, False), ("Q09", 48, True)],
 )
 def test_event_passages_return_verified_label_and_reopen_exact_bytes(
-    pg, monkeypatch, witness, scope_size,
+    pg, monkeypatch, witness, scope_size, dense,
 ):
     from dataclasses import asdict
     from hashlib import sha256
@@ -530,6 +532,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
     )
     parent_revision = genesis.published_revision_id
     other_sources = []
+    other_evidence = []
     for index in range(scope_size - 1):
         other_request = _request(
             space_id=space, parent_revision_id=parent_revision,
@@ -540,6 +543,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
             semantic_profile=profile,
         )
         parent_revision = other.published_revision_id
+        other_evidence.append(other.bindings[0].evidence_ref_id)
         other_sources.append(EventPassageSourcePin(
             source_artifact_id=other.source_artifact_id,
             source_revision_id=other.source_revision_id,
@@ -579,10 +583,20 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
             value=LiteralValue(value=label), metadata=metadata,
         ),
     ]
+    if dense:
+        for source_index, evidence_id in enumerate(other_evidence):
+            for index in range(64):
+                assertions.append(Assertion(
+                    assertion_id=f"other:{source_index:02}:{index:02}",
+                    subject_entity_id="unrelated", predicate=terms.label_predicate,
+                    value=LiteralValue(value="Unrelated entry"),
+                    metadata=metadata.model_copy(update={"evidence_ref_ids": [evidence_id]}),
+                ))
     payload = {
         **parent.graph_payload,
         "entities": [
-            Entity(entity_id=key).model_dump(mode="json") for key in ("event", "timeline")
+            Entity(entity_id=key).model_dump(mode="json")
+            for key in ("event", "timeline", "unrelated")
         ],
         "assertions": [item.model_dump(mode="json") for item in sorted(
             assertions, key=lambda item: item.assertion_id,
@@ -597,7 +611,9 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         semantic_profile_ref=parent.revision.semantic_profile_ref, created_at=NOW,
     ))
     revision = child.revision.revision_id
-    publish_selective_read_projection(pg.database, space_id=space, revision_id=revision)
+    publish_selective_read_projection(
+        pg.database, space_id=space, revision_id=revision, include_source_support=True,
+    )
     projection = ProjectionRequest(
         space_id=space, revision_id=revision, scope_selector=ScopeSelector(include_unscoped=True),
         standing_selector=[KnowledgeStanding.ESTABLISHED],
@@ -638,7 +654,11 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         f"{witness} scope={scope_size} selective_rows={sum(n for _, n in cold_rows)} "
         f"result_bytes={returned_bytes} first_ms={first_ms:.2f} repeat_ms={second_ms:.2f}"
     )
-    assert result.complete
+    assert result.complete is not dense
+    if dense:
+        assert ("source_support_page", 64) in cold_rows
+        # The last source is still reached. Some unrelated postings are deliberately unread.
+        assert ("assertions", 2017) in cold_rows
     assert [(p.start_byte, p.end_byte) for p in result.passages] == [
         (0, split), (split, len(encoded)),
     ]
@@ -666,12 +686,23 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         read(request.model_copy(update={"sources": (
             source_pin.model_copy(update={"content_sha256": "0" * 64}),
         )}))
+    if scope_size == 1:
+        with pg.database.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE dungeonmind.knowledge_native_source_admissions SET body_bytes = %s
+                WHERE space_id = %s AND source_revision_id = %s
+                """,
+                (b"x" * len(encoded), space, source.source_revision_id),
+            )
+        with pytest.raises(PersistenceIntegrityError, match="source body digest"):
+            read(request)
 
 
-def test_selective_projection_reactivates_v1_atomically(pg, selective_graph, monkeypatch):
+
+def test_selective_projection_reactivates_v1_atomically(pg, selective_graph):
     from dungeonmind.application.vnext._selective_read_proof import (
         SOURCE_SUPPORT_DIRECTORY,
-        build_selective_read_projection,
         open_selective_read_proof,
     )
     from dungeonmind.infrastructure.postgres import selective_read_projection
@@ -680,20 +711,16 @@ def test_selective_projection_reactivates_v1_atomically(pg, selective_graph, mon
     _, _, ordinary = selective_graph
     pin = (ordinary.parsed.space_id, ordinary.parsed.revision_id)
 
-    def legacy_projection(revision):
-        return build_selective_read_projection(revision, include_source_support=False)
-
-    with monkeypatch.context() as mock:
-        mock.setattr(
-            selective_read_projection, "build_selective_read_projection", legacy_projection,
-        )
-        legacy = neighborhood._publish(pg.database, ordinary)
+    legacy = neighborhood._publish(pg.database, ordinary)
+    assert neighborhood._publish(pg.database, ordinary) == legacy
 
     with pg.database.transaction() as connection:
         revision, digest, content = _load_activation(connection, pin)
         proof = open_selective_read_proof(content, expected_sha256=digest, revision=revision)
         assert SOURCE_SUPPORT_DIRECTORY not in proof.buckets
-        upgraded = neighborhood._publish(pg.database, ordinary)
+        upgraded = selective_read_projection.publish_selective_read_projection(
+            pg.database, space_id=pin[0], revision_id=pin[1], include_source_support=True,
+        )
         assert _load_activation(connection, pin)[1] == upgraded
     assert legacy != upgraded
     assert neighborhood._publish(pg.database, ordinary) == upgraded

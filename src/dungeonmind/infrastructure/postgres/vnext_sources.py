@@ -1405,6 +1405,7 @@ class _PostgresNativeTextSourceView:
                        a.source_artifact_id, a.source_revision_id, a.published_revision_id,
                        a.source_artifact, a.source_revision, a.origin, {},
                        octet_length(a.body_bytes) AS body_size, a.span_proofs,
+                       {} AS stored_body_sha256,
                        a.receipt_payload, a.record_fingerprint,
                        CASE WHEN jsonb_typeof(a.span_proofs) = 'array' THEN
                            jsonb_array_length(a.span_proofs) = (
@@ -1426,7 +1427,10 @@ class _PostgresNativeTextSourceView:
                   ON a.source_artifact_id = requested.artifact_id
                  AND a.source_revision_id = requested.revision_id
                 WHERE a.space_id = %s AND a.source_authority_epoch <= %s
-                """).format(sql.SQL("a.body_bytes" if include_body else "NULL AS body_bytes")),
+                """).format(
+                    sql.SQL("a.body_bytes" if include_body else "NULL AS body_bytes"),
+                    sql.SQL("NULL" if include_body else "encode(sha256(a.body_bytes), 'hex')"),
+                ),
                 (
                     [artifact for artifact, _ in requested],
                     [revision for _, revision in requested],
@@ -1449,6 +1453,11 @@ class _PostgresNativeTextSourceView:
                     admission_id,
                     include_body=include_body,
                 )
+                if (
+                    not include_body
+                    and row["stored_body_sha256"] != record["revision"].content_sha256
+                ):
+                    raise PersistenceIntegrityError("native source body digest drift")
                 proofs = {proof.span_id: (proof, record["epoch"]) for proof in record["proofs"]}
                 missing = requested[pair] - proofs.keys()
                 if missing:
