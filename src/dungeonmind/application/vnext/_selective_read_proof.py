@@ -240,6 +240,7 @@ def _partition_selector(assertion: Mapping[str, Any]) -> dict[str, Any]:
         "value_kind": value["kind"],
         "self_edge": value.get("entity_id") == assertion["subject_entity_id"],
         "claim_mode": metadata["claim_mode"],
+        "metadata_schemas": sorted({item["schema"] for item in metadata["domain_metadata"]}),
         "temporal_schema": temporal.get("schema") if temporal["kind"] == "domain_ref" else None,
     }
 

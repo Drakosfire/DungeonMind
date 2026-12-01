@@ -478,6 +478,8 @@ def test_selective_source_query_schema_factory_receives_the_verified_pin(pg, sel
         pytest.param("Q09", 48, True, "evidence", id="player-hidden-evidence"),
         pytest.param("Q09", 48, True, "planned", id="dense-planned-placements"),
         pytest.param("Q09", 48, True, "policy", id="dense-custom-policy-denials"),
+        pytest.param("Q09", 48, True, "metadata", id="undeclared-domain-metadata"),
+        pytest.param("Q09", 48, False, "fair", id="multipartition-source-fairness"),
         pytest.param("Q09", 1, False, "conflict", id="contradictory-timeline-placement"),
     ],
 )
@@ -488,6 +490,9 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
     from hashlib import sha256
     from time import perf_counter
 
+    from psycopg import Connection
+
+    from dungeonmind.application.vnext._selective_read_proof import source_support_key
     from dungeonmind.application.vnext.event_passage_reads import (
         EventPassageRequest,
         EventPassageSourcePin,
@@ -499,9 +504,11 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         publish_native_text_source_evidence,
     )
     from dungeonmind.contracts.vnext.common import (
+        DomainMetadataEntry,
         DomainTemporalScope,
         KnowledgeStanding,
         LabelsAnyVisibility,
+        ScopeBinding,
     )
     from dungeonmind.contracts.vnext.domain import Assertion, AssertionMetadata, EntityRefValue
     from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
@@ -524,6 +531,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
     )
     domain = _domain(visibility_labels=["test:gm"]).model_copy(update={
         "claim_modes": [terms.observed_claim_mode, "test:planned"],
+        "scope_axes": ["test:partition"],
         "temporal_extension_schemas": [terms.temporal_schema],
     })
     profile = type(_profile()).model_validate({
@@ -627,12 +635,32 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
                     value=EntityRefValue(entity_id="timeline"),
                     metadata=metadata.model_copy(update={
                         "evidence_ref_ids": [evidence_id, *inaccessible_evidence],
+                        "domain_metadata": [
+                            DomainMetadataEntry(schema="test:undeclared", payload={}),
+                        ] if denial == "metadata" else [],
                         "claim_mode": "test:planned" if denial == "planned"
                         else terms.observed_claim_mode,
                         "visibility": LabelsAllVisibility(labels=["test:gm"])
                         if denial == "assertion" else metadata.visibility,
                     }),
                 ))
+    if denial == "fair":
+        def key(item):
+            return source_support_key(item.source_artifact_id, item.source_revision_id)
+
+        early = min(range(len(other_sources)), key=lambda index: key(other_sources[index]))
+        assert key(other_sources[early]) < source_support_key(
+            source.source_artifact_id, source.source_revision_id,
+        )
+        for index in range(64):
+            assertions.append(Assertion(
+                assertion_id=f"partition:{index:02}", subject_entity_id="unrelated",
+                predicate=terms.placement_predicate, value=EntityRefValue(entity_id="timeline"),
+                metadata=metadata.model_copy(update={
+                    "evidence_ref_ids": [other_evidence[early]],
+                    "scope": [ScopeBinding(axis="test:partition", value=str(index))],
+                }),
+            ))
     if denial:
         for index in range(40):
             assertions.append(Assertion(
@@ -642,7 +670,10 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
                 value=LiteralValue(value="GM-only conflicting label"),
                 metadata=metadata.model_copy(update={
                     "visibility": LabelsAllVisibility(labels=["test:gm"])
-                    if denial != "policy" else metadata.visibility,
+                    if denial not in {"policy", "metadata"} else metadata.visibility,
+                    "domain_metadata": [
+                        DomainMetadataEntry(schema="test:undeclared", payload={}),
+                    ] if denial == "metadata" else [],
                 }),
             ))
     payload = {
@@ -668,7 +699,9 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         pg.database, space_id=space, revision_id=revision, include_source_support=True,
     )
     projection = ProjectionRequest(
-        space_id=space, revision_id=revision, scope_selector=ScopeSelector(include_unscoped=True),
+        space_id=space, revision_id=revision, scope_selector=ScopeSelector(
+            include_unscoped=True, wildcard_axes=["test:partition"],
+        ),
         standing_selector=[KnowledgeStanding.ESTABLISHED],
     )
     source_pin = EventPassageSourcePin(
@@ -703,19 +736,34 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         return fetched
 
     monkeypatch.setattr(selective_query, "_fetch", measure_fetch)
-    started = perf_counter()
-    result = read(request)
-    first_ms = (perf_counter() - started) * 1000
-    cold_rows = row_counts.copy()
-    started = perf_counter()
-    assert read(request) == result
-    second_ms = (perf_counter() - started) * 1000
+    execute = Connection.execute
+    sql_selects = []
+
+    def measure_sql(connection, query, *args, **kwargs):
+        cursor = execute(connection, query, *args, **kwargs)
+        if cursor.statusmessage and cursor.statusmessage.startswith("SELECT "):
+            sql_selects.append(cursor.rowcount)
+        return cursor
+
+    with monkeypatch.context() as metrics:
+        metrics.setattr(Connection, "execute", measure_sql)
+        started = perf_counter()
+        result = read(request)
+        first_ms = (perf_counter() - started) * 1000
+        cold_rows = row_counts.copy()
+        first_selects = tuple(sql_selects)
+        sql_selects.clear()
+        started = perf_counter()
+        assert read(request) == result
+        second_ms = (perf_counter() - started) * 1000
+        assert tuple(sql_selects) == first_selects
     returned_bytes = len(canonical_json([asdict(row) for row in result.passages]).encode())
     print(
         f"{witness} scope={scope_size} selective_rows={sum(n for _, n in cold_rows)} "
+        f"sql_selects={len(first_selects)} sql_returned_rows={sum(first_selects)} "
         f"result_bytes={returned_bytes} first_ms={first_ms:.2f} repeat_ms={second_ms:.2f}"
     )
-    assert result.complete is (bool(denial) or not dense)
+    assert result.complete is (denial != "fair" and (bool(denial) or not dense))
     if dense and denial is None:
         assert ("source_support_page", 64) in cold_rows
         # The last source is still reached. Some unrelated postings are deliberately unread.

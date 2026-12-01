@@ -150,10 +150,11 @@ def test_source_support_groups_exact_pins_and_pages_in_stable_order():
         "scope": [], "visibility": {"kind": "public"}, "standing": "established", "lifecycle": None,
         "evidence_ref_ids": [], "predicate": "demo:edge", "value_kind": "entity_ref",
         "self_edge": False, "claim_mode": "demo:fact", "temporal_schema": None,
+        "metadata_schemas": [],
     }
     records = {
         identifier: {
-            "metadata": selector | {"temporal_scope": {"kind": "timeless"}},
+            "metadata": selector | {"temporal_scope": {"kind": "timeless"}, "domain_metadata": []},
             "value": {"kind": "entity_ref", "entity_id": "b"},
             "predicate": "demo:edge", "subject_entity_id": "a",
         }

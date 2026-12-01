@@ -139,3 +139,21 @@ otherwise visible placements and 40 conflicting labels while preserving
 both exact spans and the complete disposition. At 48 pins it fetched
 3,313 selective rows and took 229.62 / 194.91 ms first / repeat with
 warm database buffers.
+
+The scheduler advances one page per source in canonical source-key
+order, even when a source has many admissible partitions. A fixture with
+64 partitions on the first source still returned both exact spans from a
+later source and reported truncation. Undeclared assertion metadata,
+claim modes, and temporal schemas are rejected before page and subject
+caps. At dense scope, a fixture with 3,008 undeclared-metadata placements
+and 40 undeclared labels preserved both spans and complete disposition.
+
+SQL instrumentation counted SELECTs and rows returned to the client,
+including provenance and activation reads. Typical one-pin Q09 used
+33 SELECTs and 35 returned rows at 16.18 / 15.58 ms first / repeat.
+Sparse 48-pin Q09 used 33 SELECTs and 129 rows at 22.08 / 22.84 ms.
+Dense 48-pin Q09 used 33 SELECTs and 2,538 rows at 76.15 / 73.60 ms.
+The dense custom-policy case used 47 SELECTs and 3,618 rows at
+223.97 / 191.26 ms. These timings use warm database buffers. Returned
+SQL rows exclude PostgreSQL internal work, including rows rejected by a
+plan node and bytes hashed to verify the Graph and selected sources.

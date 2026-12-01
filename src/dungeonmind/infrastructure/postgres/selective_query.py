@@ -1,6 +1,6 @@
 """Exact-pin search and claim reads over sealed PostgreSQL projections."""
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -534,24 +534,32 @@ class SelectiveQueryRead:
             raise PersistenceIntegrityError("source support requires projection reactivation")
         keys = sorted(set(source_keys))
         directory = self._buckets(SOURCE_SUPPORT_DIRECTORY, keys)
-        page_counts = []
-        total_pages = 0
-        for key, entries in zip(keys, self._admitted_partitions(directory, terms), strict=True):
+        def pages_for_source(
+            key: str, entries: Sequence[tuple[str, int]],
+        ) -> Iterator[tuple[str, str, int]]:
             for group, count in entries:
-                pages = (count + SOURCE_SUPPORT_PAGE_SIZE - 1) // SOURCE_SUPPORT_PAGE_SIZE
-                total_pages += pages
-                page_counts.append((key, group, count, pages))
+                for start in range(0, count, SOURCE_SUPPORT_PAGE_SIZE):
+                    offset = start // SOURCE_SUPPORT_PAGE_SIZE
+                    size = min(SOURCE_SUPPORT_PAGE_SIZE, count - start)
+                    yield key, f"{key}:{group}:{offset}", size
+
+        admitted = self._admitted_partitions(directory, terms)
+        total_pages = sum(
+            (count + SOURCE_SUPPORT_PAGE_SIZE - 1) // SOURCE_SUPPORT_PAGE_SIZE
+            for entries in admitted for _, count in entries
+        )
         page_limit = total_pages if max_pages is None else max_pages
+        remaining = deque(
+            pages_for_source(key, entries)
+            for key, entries in zip(keys, admitted, strict=True) if entries
+        )
         requests = []
-        for offset in range(min(total_pages, page_limit)):
-            for key, group, count, pages in page_counts:
-                if len(requests) == page_limit:
-                    break
-                if offset < pages:
-                    size = min(SOURCE_SUPPORT_PAGE_SIZE, count - offset * SOURCE_SUPPORT_PAGE_SIZE)
-                    requests.append((key, f"{key}:{group}:{offset}", size))
-            if len(requests) == page_limit:
-                break
+        while remaining and len(requests) < page_limit:
+            source_pages = remaining.popleft()
+            page = next(source_pages, None)
+            if page is not None:
+                requests.append(page)
+                remaining.append(source_pages)
         buckets = self._buckets(SOURCE_SUPPORT_PAGE, [page for _, page, _ in requests])
         result = []
         for (key, _, size), bucket in zip(requests, buckets, strict=True):
@@ -630,6 +638,16 @@ class SelectiveQueryRead:
         ]
 
     def _source_partition_visible(self, selector: Mapping[str, Any]) -> bool:
+        if (
+            selector["claim_mode"] not in self._domain.claim_modes
+            or (selector["temporal_schema"] is not None
+            and selector["temporal_schema"] not in self._domain.temporal_extension_schemas)
+            or any(
+                schema not in self._domain.domain_metadata_schemas
+                for schema in selector["metadata_schemas"]
+            )
+        ):
+            return False
         request = self._request
         if isinstance(request, ProjectionRequestV2):
             if selector["lifecycle"] != "active":
