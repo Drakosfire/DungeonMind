@@ -303,7 +303,10 @@ def test_open_ordered_native_evidence_spans_batches_only_authorized_ranges(
     assert result.passages[1] is result.passages[3] is None
     for passage, opened in zip(picked, legacy, strict=True):
         assert opened.status == "available"
-        selected = opened.body_text.encode()[opened.span_start_byte:opened.span_end_byte]
+        body = opened.body_text.encode()
+        selected = body[opened.span_start_byte:opened.span_end_byte]
+        assert passage.source_body_size == len(body)
+        assert len(selected) < passage.source_body_size
         assert passage.text == selected.decode()
         assert passage.pin.slice_sha256 == opened.span_sha256
         assert open_admitted_native_span(context, passage.pin) == passage
