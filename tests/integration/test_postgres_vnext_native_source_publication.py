@@ -11,6 +11,11 @@ from dungeonmind.application.vnext.errors import (
     KnowledgeStaleParentRevisionError,
     NativeTextSourceAdmissionIntegrityError,
 )
+from dungeonmind.application.vnext.native_source_access import (
+    open_admitted_native_span,
+    open_native_text_source_access_context,
+    search_admitted_native_spans,
+)
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from tests.integration.test_postgres_vnext_native_source_evidence_extension import snapshot
 from tests.unit.test_vnext_native_source_evidence_extension import setup_source
@@ -46,6 +51,15 @@ def test_postgres_atomic_commit_reopen_and_recovery(pg, mode, migrated):
         span_id=proof.span_id,
     )
     assert expected is not None
+    context = open_native_text_source_access_context(
+        repository=reopened, space_id=root.space_id,
+        revision_id=receipt.publication_receipt.published_revision_id, domain_contract=domain,
+    )
+    exact_text = "quiet " if mode == "new_intervals" else "A"
+    result = search_admitted_native_spans(context, (proof.evidence_ref_id,), (exact_text.strip(),))
+    assert result.complete and len(result.matches) == 1
+    exact = open_admitted_native_span(context, result.matches[0].pin)
+    assert exact is not None and exact.text == exact_text
     assert view.get_native_text_sources((
         (root.source_artifact_id, root.source_revision_id, proof.span_id),
     )) == (expected,)

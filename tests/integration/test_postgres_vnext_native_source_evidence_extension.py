@@ -10,6 +10,11 @@ from dungeonmind.application.vnext.errors import (
     KnowledgeStaleParentRevisionError,
     NativeTextSourceAdmissionIntegrityError,
 )
+from dungeonmind.application.vnext.native_source_access import (
+    open_admitted_native_span,
+    open_native_text_source_access_context,
+    search_admitted_native_spans,
+)
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from tests.unit.test_vnext_native_source_evidence_extension import (
@@ -56,6 +61,16 @@ def test_postgres_extension_readers_replay_and_repository_reopen(pg):
     reopened = repository(pg)
     assert publish(reopened, domain, profile, req) == receipt
     assert access(reopened, domain, root, receipt.bindings[0].evidence_ref_id).status == "available"
+    context = open_native_text_source_access_context(
+        repository=reopened, space_id=root.space_id,
+        revision_id=receipt.publication_receipt.published_revision_id, domain_contract=domain,
+    )
+    result = search_admitted_native_spans(
+        context, (receipt.bindings[0].evidence_ref_id,), ("quiet",),
+    )
+    assert result.complete and len(result.matches) == 1
+    passage = open_admitted_native_span(context, result.matches[0].pin)
+    assert passage is not None and passage.text == "quiet "
 
 
 def test_postgres_extension_reads_historical_links_without_graph_bodies(pg, monkeypatch):
@@ -391,7 +406,7 @@ def test_populated_extension_authority_refuses_downgrade(pg):
             conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()[
                 "version_num"
             ]
-            == "0024_selective_read_projection"
+            == "0025_native_span_terms"
         )
 
 
