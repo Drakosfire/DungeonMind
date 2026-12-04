@@ -103,6 +103,7 @@ class NativeTextPassage:
     pin: NativeTextSpanPin
     text: str
     source_authority_epoch: int
+    source_body_size: int  # Verified byte length, with no body payload.
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,7 +532,7 @@ def open_admitted_native_span(
     if not pin.matches(source.span_proof, source.content_sha256):
         raise NativeTextSourceAccessIntegrityError("bounded source span differs from its pin")
     return NativeTextPassage(
-        pin, _verified_native_span_text(context, source), source.authority_epoch,
+        pin, _verified_native_span_text(context, source), source.authority_epoch, source.body_size,
     )
 
 
@@ -693,6 +694,7 @@ def _read_native_evidence_spans(
             ),
             _verified_native_span_text(context, source),
             source.authority_epoch,
+            source.body_size,
         ))
     return tuple(passages), complete
 

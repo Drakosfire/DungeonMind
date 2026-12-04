@@ -294,6 +294,11 @@ size. The aggregate caps are 512 input IDs and 1 MiB of returned spans.
 Anything omitted when a cap is reached is unexplored. Keep the verified
 positions in their original order. The lexical reader uses one wave.
 
+Each opened passage also carries `source_body_size`, the byte length from
+the same verified source view. A consumer can bind a published partial
+passage and enforce a source-wide byte limit without reopening the body.
+Exact single reopens and the ordered batch report the same length.
+
 The owned PostgreSQL fixture returned the same three ordered spans from two
 source revisions, with 61 passage bytes transferred versus 524,369 body
 bytes in the existing batch reader. It took four SQL statements including
