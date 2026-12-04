@@ -37,6 +37,8 @@ from dungeonmind.contracts.vnext.knowledge import (
     PublishKnowledgeRevisionCommand,
 )
 from dungeonmind.contracts.vnext.native_source import (
+    MAX_NATIVE_SPAN_SEARCH_BYTES,
+    MAX_NATIVE_SPAN_SEARCH_CANDIDATES,
     MAX_NATIVE_TEXT_PASSAGE_BYTES,
     GovernedNativeSourceEvidenceExtensionReceiptV1,
     NativeSourceAdmissionReceiptV1,
@@ -1394,6 +1396,7 @@ class _PostgresNativeTextSourceView:
     def _read_native_span_records(
         self, keys: Sequence[tuple[str, str, str]], *, include_body: bool,
         connection: Connection[Any] | None = None,
+        hash_stored_body: bool = True,
     ) -> tuple[_NativeSpanRecord | None, ...]:
         if not keys:
             return ()
@@ -1436,7 +1439,8 @@ class _PostgresNativeTextSourceView:
                 WHERE a.space_id = %s AND a.source_authority_epoch <= %s
                 """).format(
                     sql.SQL("a.body_bytes" if include_body else "NULL AS body_bytes"),
-                    sql.SQL("NULL" if include_body else "encode(sha256(a.body_bytes), 'hex')"),
+                    sql.SQL("encode(sha256(a.body_bytes), 'hex')"
+                            if not include_body and hash_stored_body else "NULL"),
                 ),
                 (
                     [artifact for artifact, _ in requested],
@@ -1462,6 +1466,7 @@ class _PostgresNativeTextSourceView:
                 )
                 if (
                     not include_body
+                    and hash_stored_body
                     and row["stored_body_sha256"] != record["revision"].content_sha256
                 ):
                     raise PersistenceIntegrityError("native source body digest drift")
@@ -1469,7 +1474,10 @@ class _PostgresNativeTextSourceView:
                 missing = requested[pair] - proofs.keys()
                 if missing:
                     proofs.update(
-                        self._read_additional_spans(conn, pair, record, missing, narrow=True)
+                        self._read_additional_spans(
+                            conn, pair, record, missing, narrow=True,
+                            diagnose_missing=hash_stored_body,
+                        )
                     )
 
                 artifact = record["artifact"]
@@ -1505,21 +1513,89 @@ class _PostgresNativeTextSourceView:
                 record.proof, record.revision.content_sha256,
             ):
                 return None
-            row = conn.execute(
-                """
-                SELECT substring(body_bytes FROM %s FOR %s) AS span_bytes
-                FROM dungeonmind.knowledge_native_source_admissions
-                WHERE space_id = %s AND source_artifact_id = %s
-                  AND source_revision_id = %s AND source_authority_epoch <= %s
-                """,
-                (pin.start_byte + 1, length, self._space_id, *key[:2], self._epoch),
-            ).fetchone()
-            if row is None:
-                raise PersistenceIntegrityError("verified native source span disappeared")
-            return StoredNativeTextSpan(
+            result, = self._read_span_bytes(conn, [(key, record)])
+            return result
+
+    def read_native_span_candidates(
+        self,
+        keys: tuple[tuple[str, str, str], ...],
+        *,
+        allow: Callable[
+            [tuple[str, str, str], SourceArtifactV3, SourceRevisionV2, NativeUtf8SpanProofV1],
+            bool,
+        ],
+    ) -> tuple[tuple[StoredNativeTextSpan, ...], bool]:
+        """Read only bounded, eligible spans for lexical nomination."""
+        if len(keys) > MAX_NATIVE_SPAN_SEARCH_CANDIDATES:
+            raise ValueError("native span search exceeds its candidate limit")
+        with self._database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            records = self._read_native_span_records(
+                keys, include_body=False, connection=conn, hash_stored_body=False,
+            )
+            selected = []
+            source_bytes: dict[tuple[str, str], int] = {}
+            total = 0
+            complete = True
+            for key, record in zip(keys, records, strict=True):
+                if record is None:
+                    complete = False
+                    continue
+                if not allow(key, record.artifact, record.revision, record.proof):
+                    continue
+                proof = record.proof
+                if proof.source_revision_id != key[1] or proof.end_byte > record.body_size:
+                    raise PersistenceIntegrityError("native search span differs from its source")
+                length = proof.end_byte - proof.start_byte
+                pair = (key[0], key[1])
+                per_source = source_bytes.get(pair, 0) + length
+                if (
+                    length > MAX_NATIVE_TEXT_PASSAGE_BYTES
+                    or per_source >= record.body_size
+                    or total + length > MAX_NATIVE_SPAN_SEARCH_BYTES
+                ):
+                    complete = False
+                    continue
+                source_bytes[pair] = per_source
+                total += length
+                selected.append((key, record))
+            return self._read_span_bytes(conn, selected), complete
+
+    def _read_span_bytes(
+        self,
+        conn: Connection[Any],
+        selected: Sequence[tuple[tuple[str, str, str], _NativeSpanRecord]],
+    ) -> tuple[StoredNativeTextSpan, ...]:
+        if not selected:
+            return ()
+        rows = conn.execute(
+            """
+            SELECT requested.position, substring(body_bytes FROM requested.start_byte + 1
+                                                 FOR requested.width) AS span_bytes
+            FROM unnest(%s::text[], %s::text[], %s::int[], %s::int[]) WITH ORDINALITY
+               AS requested(artifact_id, revision_id, start_byte, width, position)
+            JOIN dungeonmind.knowledge_native_source_admissions AS a
+              ON a.source_artifact_id = requested.artifact_id
+             AND a.source_revision_id = requested.revision_id
+            WHERE a.space_id = %s AND a.source_authority_epoch <= %s
+            ORDER BY requested.position
+            """,
+            (
+                [key[0] for key, _ in selected], [key[1] for key, _ in selected],
+                [record.proof.start_byte for _, record in selected],
+                [record.proof.end_byte - record.proof.start_byte for _, record in selected],
+                self._space_id, self._epoch,
+            ),
+        ).fetchall()
+        if [row["position"] for row in rows] != list(range(1, len(selected) + 1)):
+            raise PersistenceIntegrityError("verified native source span group changed")
+        return tuple(
+            StoredNativeTextSpan(
                 record.revision.content_sha256, bytes(row["span_bytes"]),
                 record.proof, record.epoch, record.body_size,
             )
+            for (_, record), row in zip(selected, rows, strict=True)
+        )
 
     def _read_additional_spans(
         self,
@@ -1529,6 +1605,7 @@ class _PostgresNativeTextSourceView:
         span_ids: set[str],
         *,
         narrow: bool = False,
+        diagnose_missing: bool = True,
     ) -> dict[str, tuple[NativeUtf8SpanProofV1, int]]:
         keys = [jsonb([{"span_id": span_id}]) for span_id in sorted(span_ids)]
         scope = (self._space_id, *pair, self._epoch)
@@ -1606,7 +1683,7 @@ class _PostgresNativeTextSourceView:
                 raise PersistenceIntegrityError("composed proof source drift")
             add(publication.proofs, publication.source_authority_epoch_after)
 
-        if narrow and span_ids - matches.keys():
+        if narrow and diagnose_missing and span_ids - matches.keys():
             # A damaged receipt could hide a requested key from the SQL filter.
             # Check unselected legacy receipts before returning an unresolved span.
             remaining = conn.execute(

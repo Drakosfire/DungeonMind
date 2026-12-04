@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -14,10 +15,15 @@ from dungeonmind.contracts.semantic_profile import SemanticProfileRef
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor, DomainContractRef
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
 from dungeonmind.contracts.vnext.native_source import (
+    MAX_NATIVE_SPAN_SEARCH_BYTES,
+    MAX_NATIVE_SPAN_SEARCH_CANDIDATES,
+    MAX_NATIVE_SPAN_SEARCH_MATCHES,
+    MAX_NATIVE_SPAN_SEARCH_TERMS,
     MAX_NATIVE_TEXT_PASSAGE_BYTES,
     NativeTextSourceAccessV1,
     NativeTextSourceOriginV1,
     NativeTextSpanPin,
+    NativeUtf8SpanProofV1,
 )
 from dungeonmind.contracts.vnext.source import SourceArtifactV3, SourceRevisionV2
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
@@ -95,6 +101,24 @@ class NativeTextPassage:
     pin: NativeTextSpanPin
     text: str
     source_authority_epoch: int
+
+
+@dataclass(frozen=True, slots=True)
+class NativeTextSpanMatch:
+    pin: NativeTextSpanPin
+    matched_terms: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NativeTextSpanSearch:
+    """Literal nominations for a requested scope. No source prose is returned."""
+
+    graph_revision_id: str
+    source_authority_epoch: int
+    matches: tuple[NativeTextSpanMatch, ...]
+    complete: bool
+    scanned_spans: int
+    scanned_bytes: int
 
 
 class NativeParsedRevisionCache:
@@ -496,22 +520,116 @@ def open_admitted_native_span(
         raise NativeTextSourceAccessIntegrityError("source record integrity failed") from exc
     if source is None:
         return None
+    if not pin.matches(source.span_proof, source.content_sha256):
+        raise NativeTextSourceAccessIntegrityError("bounded source span differs from its pin")
+    return NativeTextPassage(
+        pin, _verified_native_span_text(context, source), source.authority_epoch,
+    )
+
+
+def _verified_native_span_text(
+    context: NativeTextSourceAccessContext, source: StoredNativeTextSpan,
+) -> str:
+    proof = source.span_proof
     if (
-        not pin.matches(source.span_proof, source.content_sha256)
-        or not 0 <= source.authority_epoch <= context.source_view.epoch
-        or pin.end_byte > source.body_size
-        or len(source.span_bytes) != length
+        not 0 <= source.authority_epoch <= context.source_view.epoch
+        or proof.end_byte > source.body_size
+        or len(source.span_bytes) != proof.end_byte - proof.start_byte
         or len(source.span_bytes) >= source.body_size
-        or hashlib.sha256(source.span_bytes).hexdigest() != pin.slice_sha256
+        or len(source.span_bytes) > MAX_NATIVE_TEXT_PASSAGE_BYTES
+        or hashlib.sha256(source.span_bytes).hexdigest() != proof.slice_sha256
     ):
         raise NativeTextSourceAccessIntegrityError(
             "bounded source span differs from committed bytes"
         )
     try:
-        text = source.span_bytes.decode("utf-8", errors="strict")
+        return source.span_bytes.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         raise NativeTextSourceAccessIntegrityError("span is not valid UTF-8") from exc
-    return NativeTextPassage(pin, text, source.authority_epoch)
+
+
+def search_admitted_native_spans(
+    context: NativeTextSourceAccessContext,
+    evidence_ref_ids: Sequence[str],
+    terms: Sequence[str],
+) -> NativeTextSpanSearch:
+    """Rank literal matches in caller-prioritized published spans within fixed limits."""
+    if isinstance(terms, str) or not 1 <= len(terms) <= MAX_NATIVE_SPAN_SEARCH_TERMS:
+        raise ValueError("native span search requires 1 to 16 literal terms")
+    if any(len(term) > 64 or not re.fullmatch(r"\w+", term) for term in terms):
+        raise ValueError("native span search requires word tokens up to 64 characters")
+    requested_terms = {term.casefold() for term in terms}
+    evidence_by_key = {}
+    evidence_by_id = {}
+    for identity in evidence_ref_ids[:MAX_NATIVE_SPAN_SEARCH_CANDIDATES]:
+        if not isinstance(identity, str) or not identity.strip():
+            continue
+        evidence = context.parsed.get_evidence(identity)
+        if evidence is not None and _eligible_evidence(context, evidence):
+            key = (
+                evidence.source_artifact_id, cast(str, evidence.source_revision_id),
+                cast(str, evidence.source_span_ref_id),
+            )
+            evidence_by_key[key] = evidence
+            evidence_by_id[evidence.evidence_ref_id] = evidence
+
+    complete = len(evidence_ref_ids) <= MAX_NATIVE_SPAN_SEARCH_CANDIDATES
+    if not evidence_by_key:
+        return NativeTextSpanSearch(
+            context.revision_id, context.source_view.epoch, (), complete, 0, 0,
+        )
+
+    def allow(
+        key: tuple[str, str, str],
+        artifact: SourceArtifactV3,
+        revision: SourceRevisionV2,
+        proof: NativeUtf8SpanProofV1,
+    ) -> bool:
+        evidence = evidence_by_key[key]
+        if proof.evidence_ref_id != evidence.evidence_ref_id:
+            raise NativeTextSourceAccessIntegrityError("native search span evidence mismatch")
+        return _metadata_allowed(context, evidence, artifact, revision)
+
+    load = getattr(context.source_view, "read_native_span_candidates", None)
+    if load is None:
+        raise PersistenceUnavailableError("bounded native span search unavailable for this source")
+    try:
+        scanned: tuple[StoredNativeTextSpan, ...]
+        scanned, scanned_scope = load(tuple(evidence_by_key), allow=allow)
+    except PersistenceIntegrityError as exc:
+        raise NativeTextSourceAccessIntegrityError("source search integrity failed") from exc
+    scanned_bytes = sum(len(source.span_bytes) for source in scanned)
+    if len(scanned) > len(evidence_by_key) or scanned_bytes > MAX_NATIVE_SPAN_SEARCH_BYTES:
+        raise NativeTextSourceAccessIntegrityError("native span search exceeded its scan limit")
+    matches = []
+    for source in scanned:
+        proof = source.span_proof
+        evidence = evidence_by_id.get(proof.evidence_ref_id)
+        if evidence is None or (evidence.source_revision_id, evidence.source_span_ref_id) != (
+            proof.source_revision_id, proof.span_id,
+        ):
+            raise NativeTextSourceAccessIntegrityError("native span search left its evidence scope")
+        text = _verified_native_span_text(context, source)
+        found = requested_terms.intersection(word.casefold() for word in re.findall(r"\w+", text))
+        if found:
+            matches.append(NativeTextSpanMatch(
+                NativeTextSpanPin(
+                    evidence_ref_id=proof.evidence_ref_id, span_id=proof.span_id,
+                    source_artifact_id=evidence.source_artifact_id,
+                    source_revision_id=proof.source_revision_id,
+                    content_sha256=source.content_sha256,
+                    start_byte=proof.start_byte, end_byte=proof.end_byte,
+                    slice_sha256=proof.slice_sha256,
+                ),
+                tuple(sorted(found)),
+            ))
+    matches.sort(key=lambda match: -len(match.matched_terms))
+    return NativeTextSpanSearch(
+        context.revision_id, context.source_view.epoch,
+        tuple(matches[:MAX_NATIVE_SPAN_SEARCH_MATCHES]),
+        complete and scanned_scope and len(matches) <= MAX_NATIVE_SPAN_SEARCH_MATCHES,
+        len(scanned), scanned_bytes,
+    )
 
 
 def open_admitted_native_text(

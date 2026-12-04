@@ -23,12 +23,16 @@ from dungeonmind.application.vnext.native_source_access import (
     open_native_text_source_access_context,
     refresh_native_text_source_access_context,
     refresh_native_text_source_access_scope,
+    search_admitted_native_spans,
 )
 from dungeonmind.application.vnext.native_source_admission import (
     publish_native_text_source_evidence,
 )
 from dungeonmind.contracts.vnext.common import LabelsAnyVisibility
 from dungeonmind.contracts.vnext.native_source import (
+    MAX_NATIVE_SPAN_SEARCH_BYTES,
+    MAX_NATIVE_SPAN_SEARCH_CANDIDATES,
+    MAX_NATIVE_SPAN_SEARCH_MATCHES,
     MAX_NATIVE_TEXT_PASSAGE_BYTES,
     NativeTextEvidenceSpanRequestV1,
     NativeTextSpanPin,
@@ -202,6 +206,165 @@ def test_postgres_reopens_only_exact_authorized_span(pg, monkeypatch, padding, r
             with pytest.raises(NativeTextSourceAccessIntegrityError):
                 open_admitted_native_span(context, pin)
         assert not any("substring(body_bytes" in sql for sql in statements)
+
+
+def test_native_span_search_nominates_source_only_witnesses_without_opening_bodies(
+    pg, monkeypatch, record_property,
+):
+    from psycopg import Connection
+
+    repository = _repository(pg)
+    label = "test.visibility:gm"
+    domain, profile, genesis = _init(repository, visibility_labels=[label])
+    stronger = "Éphanna opened the gate marked İ.\r\n"
+    weaker = "The gate closed at dawn."
+    left = "Earlier scene.\r\n"
+    body = left + stronger + weaker + "\r\n" + "x" * 262_144
+    request = _request(
+        space_id=genesis.space_id, parent_revision_id=genesis.published_revision_id,
+        body=body, visibility=LabelsAnyVisibility(kind="labels_any", labels=[label]),
+    )
+    first = len(left.encode())
+    second = first + len(stronger.encode())
+    receipt = publish_native_text_source_evidence(
+        repository=repository, domain_contract=domain, semantic_profile=profile,
+        request=request.model_copy(update={
+            "spans": [*request.spans, *[
+                NativeTextEvidenceSpanRequestV1(
+                    client_ref=name, evidence_role="support",
+                    start_byte=start, end_byte=start + len(text.encode()),
+                    expected_slice_sha256=sha256(text.encode()).hexdigest(),
+                )
+                for name, start, text in (
+                    ("stronger", first, stronger), ("weaker", second, weaker),
+                )
+            ]],
+        }),
+    )
+    context_args = dict(
+        repository=repository, space_id=genesis.space_id,
+        revision_id=receipt.published_revision_id, domain_contract=domain,
+    )
+    context = open_native_text_source_access_context(**context_args, audience_labels=[label])
+    hidden = open_native_text_source_access_context(**context_args)
+    full, strong, weak = receipt.bindings
+    requested = (full.evidence_ref_id, weak.evidence_ref_id, strong.evidence_ref_id)
+    terms = ("ÉPHANNA", "gate")
+    statements = []
+    execute = Connection.execute
+
+    def record(connection, query, *args, **kwargs):
+        statements.append(query if isinstance(query, str) else query.as_string(connection))
+        return execute(connection, query, *args, **kwargs)
+
+    with monkeypatch.context() as capture:
+        capture.setattr(Connection, "execute", record)
+        denied = search_admitted_native_spans(hidden, requested, terms)
+        assert denied.complete and denied.matches == () and not denied.scanned_bytes
+        assert not any("substring(body_bytes" in sql for sql in statements)
+        statements.clear()
+        started = perf_counter_ns()
+        found = search_admitted_native_spans(context, requested, terms)
+        first_ms = (perf_counter_ns() - started) / 1_000_000
+
+    assert not found.complete
+    assert found.graph_revision_id == receipt.published_revision_id
+    assert found.source_authority_epoch == context.source_view.epoch
+    expected = (strong.evidence_ref_id, weak.evidence_ref_id)
+    assert tuple(match.pin.evidence_ref_id for match in found.matches) == expected
+    assert [match.matched_terms for match in found.matches] == [("gate", "éphanna"), ("gate",)]
+    dotted = search_admitted_native_spans(context, expected, ("İ",))
+    assert dotted.complete and len(dotted.matches) == 1
+    assert dotted.matches[0].pin == found.matches[0].pin
+    assert dotted.matches[0].matched_terms == ("İ".casefold(),)
+    assert found.scanned_spans == 2
+    assert found.scanned_bytes == len((stronger + weaker).encode())
+    assert sum("substring(body_bytes" in sql for sql in statements) == 1
+    assert sum("NULL AS body_bytes" in sql for sql in statements) == 1
+    assert not any("sha256(a.body_bytes)" in sql for sql in statements)
+    started = perf_counter_ns()
+    assert search_admitted_native_spans(context, requested, terms) == found
+    record_property("scan_first_ms", first_ms)
+    record_property("scan_repeat_ms", (perf_counter_ns() - started) / 1_000_000)
+    record_property("source_bytes", len(body.encode()))
+    record_property("scan_bytes", found.scanned_bytes)
+    record_property("scan_sql_statements", len(statements))
+    for match, text in zip(found.matches, (stronger, weaker), strict=True):
+        reopened = open_admitted_native_span(context, match.pin)
+        assert reopened is not None and reopened.text == text
+    miss = search_admitted_native_spans(context, expected, ("unmatched",))
+    assert miss.complete and miss.matches == () and miss.scanned_bytes == found.scanned_bytes
+
+    def corrupt_byte(position):
+        with pg.database.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE dungeonmind.knowledge_native_source_admissions
+                SET body_bytes = set_byte(body_bytes, %s, 90)
+                WHERE space_id = %s AND source_revision_id = %s
+                """,
+                (position, genesis.space_id, receipt.source_revision_id),
+            )
+
+    # The selected slice still matches, but reopening checks the entire body.
+    corrupt_byte(0)
+    assert search_admitted_native_spans(context, requested, terms) == found
+    with pytest.raises(NativeTextSourceAccessIntegrityError) as full_digest:
+        open_admitted_native_span(context, found.matches[0].pin)
+    assert full_digest.value.reason == "source record integrity failed"
+
+    # Search fails closed when the selected slice itself changes.
+    corrupt_byte(first)
+    with pytest.raises(NativeTextSourceAccessIntegrityError) as corrupt:
+        search_admitted_native_spans(context, expected, terms)
+    assert corrupt.value.reason == "bounded source span differs from committed bytes"
+
+    repository.withdraw_native_source(
+        space_id=genesis.space_id, source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    refreshed = refresh_native_text_source_access_context(repository=repository, context=context)
+    withdrawn = search_admitted_native_spans(refreshed, expected, terms)
+    assert withdrawn.complete and withdrawn.matches == () and not withdrawn.scanned_bytes
+
+
+@pytest.mark.parametrize("width", [16, MAX_NATIVE_TEXT_PASSAGE_BYTES])
+def test_native_span_search_bounds_bytes_and_result_count(pg, width):
+    repository = _repository(pg)
+    domain, profile, genesis = _init(repository)
+    fragment = "witness " * (width // 8)
+    count = MAX_NATIVE_SPAN_SEARCH_MATCHES + 1 if width == 16 else 9
+    request = _request(
+        space_id=genesis.space_id, parent_revision_id=genesis.published_revision_id,
+        body=fragment * count + "unsearched tail",
+    )
+    slice_digest = sha256(fragment.encode()).hexdigest()
+    receipt = publish_native_text_source_evidence(
+        repository=repository, domain_contract=domain, semantic_profile=profile,
+        request=request.model_copy(update={
+            "spans": [NativeTextEvidenceSpanRequestV1(
+                client_ref=f"span-{index}", evidence_role="support",
+                start_byte=width * index, end_byte=width * (index + 1),
+                expected_slice_sha256=slice_digest,
+            ) for index in range(count)],
+        }),
+    )
+    context = open_native_text_source_access_context(
+        repository=repository, space_id=genesis.space_id,
+        revision_id=receipt.published_revision_id, domain_contract=domain,
+    )
+    requested = tuple(binding.evidence_ref_id for binding in reversed(receipt.bindings))
+    found = search_admitted_native_spans(context, requested, ("witness",))
+    scanned = min(count, MAX_NATIVE_SPAN_SEARCH_BYTES // width)
+    assert not found.complete and found.scanned_spans == scanned
+    assert found.scanned_bytes == scanned * width
+    assert tuple(match.pin.evidence_ref_id for match in found.matches) == requested[
+        :min(scanned, MAX_NATIVE_SPAN_SEARCH_MATCHES)
+    ]
+    prefix = requested[:1] * MAX_NATIVE_SPAN_SEARCH_CANDIDATES
+    capped = search_admitted_native_spans(context, prefix + requested[1:], ("witness",))
+    assert not capped.complete and capped.scanned_spans == 1
+    assert capped.matches[0].pin.evidence_ref_id == requested[0]
 
 
 def test_postgres_commits_exact_source_and_replays_after_descendant(pg, monkeypatch):
