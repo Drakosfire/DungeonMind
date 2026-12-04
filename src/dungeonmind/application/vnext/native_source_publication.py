@@ -68,6 +68,7 @@ class SourcePublicationPlan:
     proofs: tuple[NativeUtf8SpanProofV1, ...]
     bindings: tuple[NativeTextSourceAdmissionBindingV1, ...]
     result_bindings: tuple[ProspectiveResultBinding, ...]
+    verified_body: bytes | None
 
 
 RequestT = TypeVar("RequestT", bound=NativeSourcePublicationBasisV1)
@@ -500,6 +501,7 @@ def _compose(
         tuple(proofs),
         tuple(bindings),
         resolved.committed_result_bindings,
+        body if proofs else None,
     )
 
 

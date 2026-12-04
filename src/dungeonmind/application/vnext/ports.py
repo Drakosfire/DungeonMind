@@ -132,6 +132,17 @@ class StoredNativeTextSpan:
 
 
 @dataclass(frozen=True, slots=True)
+class StoredNativeSpanTerms:
+    """Query term hits for one authorized, qualified exact span."""
+
+    content_sha256: str
+    span_proof: NativeUtf8SpanProofV1
+    authority_epoch: int
+    body_size: int
+    matched_terms: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class NativeTextSourceSnapshot:
     """Pinned native metadata plus persisted producer links; never read authority."""
 
