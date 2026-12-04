@@ -494,6 +494,17 @@ def test_native_span_search_bounds_bytes_and_result_count(pg, width):
     capped = search_admitted_native_spans(context, prefix + requested[1:], ("witness",))
     assert not capped.complete and capped.scanned_spans == 1
     assert capped.matches[0].pin.evidence_ref_id == requested[0]
+    expanded = search_admitted_native_spans(
+        context, prefix + requested[1:], ("witness",), transfer_waves=2, max_matches=count,
+    )
+    assert expanded.complete and expanded.scanned_spans == count
+    assert expanded.scanned_bytes == count * width
+    assert tuple(match.pin.evidence_ref_id for match in expanded.matches) == requested
+    shorter = search_admitted_native_spans(
+        context, requested, ("witness",), transfer_waves=2, max_matches=2,
+    )
+    assert not shorter.complete and shorter.scanned_spans == count
+    assert shorter.matches == expanded.matches[:2]
     batch = open_admitted_native_evidence_spans(context, requested)
     assert batch.complete == (scanned == count)
     returned = tuple(p.pin.evidence_ref_id for p in batch.passages if p is not None)
@@ -508,7 +519,7 @@ def test_ordered_native_span_waves_share_proof_and_whole_source_limit(pg, monkey
     domain, profile, genesis = _init(repository)
     receipt = genesis
     width = MAX_NATIVE_TEXT_PASSAGE_BYTES
-    fragment = "w" * width
+    fragment = "witness " * (width // 8)
     slice_digest = sha256(fragment.encode()).hexdigest()
     refs = []
     for index, (count, tail) in enumerate(((9, ""), (1, "unselected tail"))):
@@ -558,6 +569,26 @@ def test_ordered_native_span_waves_share_proof_and_whole_source_limit(pg, monkey
     assert expanded.passages[:8] == batch.passages[:8]
     assert tuple(p.pin.evidence_ref_id for p in expanded.passages[:-1]) == ordered[:-1]
     assert open_admitted_native_span(context, expanded.passages[8].pin) == expanded.passages[8]
+
+    statements.clear()
+    with monkeypatch.context() as capture:
+        capture.setattr(Connection, "execute", record)
+        for options in ({"transfer_waves": 5}, {"max_matches": 129}):
+            with pytest.raises(ValueError):
+                search_admitted_native_spans(context, ordered, ("witness",), **options)
+        assert not statements
+        nominations = search_admitted_native_spans(
+            context, ordered, ("witness",), transfer_waves=2, max_matches=len(ordered),
+        )
+    assert not nominations.complete
+    assert nominations.scanned_spans == len(ordered) - 1
+    assert nominations.scanned_bytes == (len(ordered) - 1) * width
+    assert tuple(match.pin.evidence_ref_id for match in nominations.matches) == ordered[:-1]
+    assert all(match.matched_terms == ("witness",) for match in nominations.matches)
+    assert all(not hasattr(match, "text") for match in nominations.matches)
+    assert sum("span_index_matches" in sql for sql in statements) == 1
+    assert sum("substring(body_bytes" in sql for sql in statements) == 2
+    assert not any("sha256(a.body_bytes)" in sql for sql in statements)
 
 
 def test_postgres_commits_exact_source_and_replays_after_descendant(pg, monkeypatch):

@@ -561,15 +561,29 @@ def search_admitted_native_spans(
     context: NativeTextSourceAccessContext,
     evidence_ref_ids: Sequence[str],
     terms: Sequence[str],
+    *,
+    transfer_waves: int = 1,
+    max_matches: int = MAX_NATIVE_SPAN_SEARCH_MATCHES,
 ) -> NativeTextSpanSearch:
-    """Rank literal matches in caller-prioritized published spans within fixed limits."""
+    """Return ranked term matches and exact pins without transferring prose to callers.
+
+    Candidate work is bounded by the existing one-to-four passage waves in a
+    single source snapshot. A caller can keep more matches for its own ordering.
+    Incomplete results leave omitted evidence unexplored.
+    """
+    if type(transfer_waves) is not int or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES:
+        raise ValueError("invalid native passage transfer wave count")
+    candidate_limit = MAX_NATIVE_SPAN_SEARCH_CANDIDATES * transfer_waves
+    if type(max_matches) is not int or not 1 <= max_matches <= candidate_limit:
+        raise ValueError("native span search matches exceed the candidate limit")
     if isinstance(terms, str) or not 1 <= len(terms) <= MAX_NATIVE_SPAN_SEARCH_TERMS:
         raise ValueError("native span search requires 1 to 16 literal terms")
     if any(len(term) > 64 or not re.fullmatch(r"\w+", term) for term in terms):
         raise ValueError("native span search requires word tokens up to 64 characters")
     requested_terms = {term.casefold() for term in terms}
     passages, complete = _read_native_evidence_spans(
-        context, evidence_ref_ids[:MAX_NATIVE_SPAN_SEARCH_CANDIDATES], verify_body_digest=False,
+        context, evidence_ref_ids[:candidate_limit], verify_body_digest=False,
+        transfer_waves=transfer_waves,
     )
     matches = []
     for passage in passages:
@@ -581,9 +595,8 @@ def search_admitted_native_spans(
     matches.sort(key=lambda match: -len(match.matched_terms))
     return NativeTextSpanSearch(
         context.revision_id, context.source_view.epoch,
-        tuple(matches[:MAX_NATIVE_SPAN_SEARCH_MATCHES]),
-        complete and len(evidence_ref_ids) <= MAX_NATIVE_SPAN_SEARCH_CANDIDATES
-        and len(matches) <= MAX_NATIVE_SPAN_SEARCH_MATCHES,
+        tuple(matches[:max_matches]),
+        complete and len(evidence_ref_ids) <= candidate_limit and len(matches) <= max_matches,
         len(passages), sum(p.pin.end_byte - p.pin.start_byte for p in passages),
     )
 

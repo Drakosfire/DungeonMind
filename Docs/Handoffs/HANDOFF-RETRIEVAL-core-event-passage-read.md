@@ -234,11 +234,15 @@ Unicode words and ranks hits by the number of distinct requested terms found.
 The caller's evidence order breaks ties. Each hit contains matched terms and
 an exact pin for `open_admitted_native_span`.
 
-The read considers at most 128 input evidence IDs, scans up to 256 KiB of
-qualified passage bytes, and returns up to 32 pins. Each span is at most
-32 KiB. PostgreSQL fetches the selected byte ranges in a single batch after
-checking visibility, provenance, and proof membership in a read-only
-snapshot. A complete body is ineligible, and the summed selected widths
+The default read considers at most 128 evidence IDs, scans up to 256 KiB of
+qualified passage bytes, and returns up to 32 pins. Choose `transfer_waves`
+from one to four when the caller needs a wider bounded candidate set. Each
+wave has the same 128-ID and 256 KiB limits. Choose `max_matches` from one
+through the candidate limit to keep more matches for caller-side nomination.
+The result carries only terms and pins. Each span is at most 32 KiB.
+PostgreSQL resolves proofs once and fetches the selected byte ranges in
+ordered waves under one read-only snapshot. A complete body is ineligible,
+and the summed selected widths across all waves
 for one source revision must stay below its body size. The lexical scan
 checks the committed slice digest and UTF-8, and returns no source text.
 Exact reopening independently checks the stored body digest. A changed
