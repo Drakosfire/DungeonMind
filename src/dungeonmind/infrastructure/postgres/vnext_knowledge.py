@@ -923,15 +923,27 @@ def _insert_prospective_result(
 def _read_parent_graph_schema(
     conn: Connection[Any], space_id: str, revision_id: str
 ) -> str | None:
-    """Authenticate the small immutable envelope without loading the Graph payload."""
+    revision = _read_revision_header(conn, space_id, revision_id)
+    return revision.graph_schema if revision is not None else None
+
+
+def _read_revision_header(
+    conn: Connection[Any], space_id: str, revision_id: str
+) -> KnowledgeRevision | None:
+    """Authenticate the immutable revision link without loading its Graph payload."""
     row = conn.execute(
-        f"""SELECT graph_schema, revision_payload FROM {SCHEMA}.knowledge_revisions
+        f"""SELECT parent_revision_id, created_at, graph_schema, graph_payload_sha256,
+                   schema_version, revision_payload
+            FROM {SCHEMA}.knowledge_revisions
             WHERE space_id = %s AND revision_id = %s""",
         (space_id, revision_id),
     ).fetchone()
     if row is None:
         return None
-    revision = KnowledgeRevision.model_validate(row["revision_payload"])
+    try:
+        revision = KnowledgeRevision.model_validate(row["revision_payload"])
+    except Exception as exc:
+        raise PersistenceIntegrityError(f"failed to reconstruct KnowledgeRevision: {exc}") from exc
     expected = compute_knowledge_revision_id(
         space_id=revision.space_id,
         parent_revision_id=revision.parent_revision_id,
@@ -946,10 +958,14 @@ def _read_parent_graph_schema(
         revision.space_id != space_id
         or revision.revision_id != revision_id
         or expected != revision_id
+        or revision.parent_revision_id != row["parent_revision_id"]
         or revision.graph_schema != row["graph_schema"]
+        or revision.graph_payload_sha256 != row["graph_payload_sha256"]
+        or revision.schema_version != row["schema_version"]
+        or _normalize(revision.created_at) != _normalize(row["created_at"])
     ):
         raise PersistenceIntegrityError("publication parent Graph header drift")
-    return revision.graph_schema
+    return revision
 
 
 def _reconstruct(row: dict[str, Any]) -> StoredKnowledgeRevision:
