@@ -85,6 +85,8 @@ from .native_source_access import (
     NativeTextSourceAccessContext,
     NativeTextSourceCatalog,
     NativeTextSourceMetadata,
+    NativeTextSpanMatch,
+    NativeTextSpanSearch,
     list_admitted_native_text_sources,
     open_admitted_native_span,
     open_admitted_native_text,
@@ -92,6 +94,7 @@ from .native_source_access import (
     open_native_text_source_access_context,
     refresh_native_text_source_access_context,
     refresh_native_text_source_access_scope,
+    search_admitted_native_spans,
 )
 from .native_source_admission import (
     publish_native_text_source_evidence,
@@ -218,6 +221,8 @@ __all__ = [
     "NativeTextSourceAdmissionIntegrityError",
     "NativeTextSourceCatalog",
     "NativeTextSourceMetadata",
+    "NativeTextSpanMatch",
+    "NativeTextSpanSearch",
     "NeighborhoodLayerWork",
     "NeighborhoodReadIdentity",
     "NeighborhoodReadIntegrityError",
@@ -292,6 +297,7 @@ __all__ = [
     "refresh_native_text_source_access_context",
     "refresh_native_text_source_access_scope",
     "resolve_prospective_contribution",
+    "search_admitted_native_spans",
     "thaw_json_value",
     "transition_knowledge_semantic_profile",
 ]

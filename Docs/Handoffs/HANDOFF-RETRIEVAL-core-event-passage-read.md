@@ -223,3 +223,41 @@ measurements. The synthetic Q04 and Q09 Event witnesses and governed
 publication spans reopened exactly. The same checks cover metadata-only
 refusal before selecting text, withdrawal on a refreshed source view, and
 corruption of an unselected byte.
+
+## Nominate published passages by literal terms
+
+`dungeonmind.application.vnext.search_admitted_native_spans(context, evidence_ref_ids, terms)`
+searches already-published native evidence in the pinned Graph revision and
+source authority epoch. Pass evidence IDs in the order Buddy wants searched
+and one to sixteen word tokens, each up to 64 characters. Core case-folds
+Unicode words and ranks hits by the number of distinct requested terms found.
+The caller's evidence order breaks ties. Each hit contains matched terms and
+an exact pin for `open_admitted_native_span`.
+
+The read considers at most 128 input evidence IDs, scans up to 256 KiB of
+qualified passage bytes, and returns up to 32 pins. Each span is at most
+32 KiB. PostgreSQL fetches the selected byte ranges in a single batch after
+checking visibility, provenance, and proof membership in a read-only
+snapshot. A complete body is ineligible, and the summed selected widths
+for one source revision must stay below its body size. The lexical scan
+checks the committed slice digest and UTF-8, and returns no source text.
+Exact reopening independently checks the stored body digest.
+
+`complete` describes this requested evidence set. A work or result cap,
+an unavailable proof, or an ineligible range leaves the result incomplete.
+Treat omitted evidence as unexplored and keep the ordinary offers. An
+empty complete result means the authorized ranges searched contained no
+literal match. It says nothing about unpublished text. Integrity failures
+fail the entire search. The logical limits cover candidates and passage
+bytes sent to Core. PostgreSQL storage access, proof metadata queries, and
+physical bytes processed inside the database can exceed those byte counts.
+
+In a disposable PostgreSQL fixture, two source-only literal matches reopened
+exactly. Search examined 51 passage bytes from a 262,213-byte source in four
+SQL statements including transaction setup. The first measured and repeated
+searches took 5.51 ms and 4.87 ms after fixture setup. These timings cover
+only the Core search on that fixture.
+
+Buddy owns candidate selection, per-turn budgets, and adoption in the
+ordinary Build, Plan, and Play paths. Verify source-only witnesses, exact
+citation reopening, and zero whole-recap reads before shipping the consumer.
