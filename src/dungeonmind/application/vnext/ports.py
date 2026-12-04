@@ -121,6 +121,17 @@ class StoredNativeTextSource:
 
 
 @dataclass(frozen=True, slots=True)
+class StoredNativeTextSpan:
+    """Selected bytes and the proofs needed by the native source access owner."""
+
+    content_sha256: str
+    span_bytes: bytes
+    span_proof: NativeUtf8SpanProofV1
+    authority_epoch: int
+    body_size: int
+
+
+@dataclass(frozen=True, slots=True)
 class NativeTextSourceSnapshot:
     """Pinned native metadata plus persisted producer links; never read authority."""
 

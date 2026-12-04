@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from ..base import DungeonMindModel
 from .common import (
@@ -26,7 +26,39 @@ from .publication import KnowledgePublicationReceipt
 
 MAX_NATIVE_TEXT_BYTES = 1_048_576
 MAX_NATIVE_TEXT_SPANS = 64
+MAX_NATIVE_TEXT_PASSAGE_BYTES = 32_768
 NATIVE_TEXT_BODY_STORAGE = "dm_native_utf8_body_v1"
+
+
+class NativeTextSpanPin(DungeonMindModel):
+    """An exact published span selected by a consumer of source evidence."""
+
+    model_config = ConfigDict(frozen=True)
+
+    evidence_ref_id: NonBlankId
+    source_artifact_id: NonBlankId
+    source_revision_id: NonBlankId
+    content_sha256: Sha256Hex
+    span_id: NonBlankId
+    start_byte: int = Field(ge=0, lt=MAX_NATIVE_TEXT_BYTES, strict=True)
+    end_byte: int = Field(gt=0, le=MAX_NATIVE_TEXT_BYTES, strict=True)
+    slice_sha256: Sha256Hex
+
+    @model_validator(mode="after")
+    def _bounded(self) -> NativeTextSpanPin:
+        if not 0 < self.end_byte - self.start_byte <= MAX_NATIVE_TEXT_PASSAGE_BYTES:
+            raise ValueError("native passage must be a nonempty interval of at most 32768 bytes")
+        return self
+
+    def matches(self, proof: NativeUtf8SpanProofV1, content_sha256: str) -> bool:
+        return (
+            self.content_sha256 == content_sha256
+            and self.source_revision_id == proof.source_revision_id
+            and self.evidence_ref_id == proof.evidence_ref_id
+            and self.span_id == proof.span_id
+            and (self.start_byte, self.end_byte) == (proof.start_byte, proof.end_byte)
+            and self.slice_sha256 == proof.slice_sha256
+        )
 
 
 class NativeTextSourceOriginV1(DungeonMindModel):

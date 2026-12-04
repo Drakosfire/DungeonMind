@@ -395,6 +395,7 @@ def test_new_publication_reopens_through_derived_read_artifact(pg, mode, monkeyp
     from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy
     from dungeonmind.application.vnext.entity_reads import EntityReadService
     from dungeonmind.application.vnext.read_context import KnowledgeReadContext
+    from dungeonmind.contracts.vnext.native_source import NativeTextSpanPin
     from dungeonmind.contracts.vnext.projection import ProjectionRequest
     from tests.unit.test_vnext_native_source_admission import BODY
 
@@ -466,6 +467,16 @@ def test_new_publication_reopens_through_derived_read_artifact(pg, mode, monkeyp
         proof.end_byte,
         proof.slice_sha256,
     )
+    assert opened.body_sha256 is not None
+    pin = NativeTextSpanPin(
+        evidence_ref_id=proof.evidence_ref_id, span_id=proof.span_id,
+        source_artifact_id=root.source_artifact_id, source_revision_id=root.source_revision_id,
+        content_sha256=opened.body_sha256, start_byte=proof.start_byte, end_byte=proof.end_byte,
+        slice_sha256=proof.slice_sha256,
+    )
+    selected = native_source_access.open_admitted_native_span(source_context, pin)
+    assert selected is not None
+    assert selected.text.encode("utf-8") == BODY.encode("utf-8")[proof.start_byte:proof.end_byte]
     assert hashlib.sha256(
         opened.body_text.encode("utf8")[proof.start_byte : proof.end_byte]
     ).hexdigest() == proof.slice_sha256

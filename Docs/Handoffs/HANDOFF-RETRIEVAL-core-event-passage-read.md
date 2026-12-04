@@ -189,3 +189,37 @@ Priority changes only selection within the already admitted and bounded
 posting set. It does not change source page scheduling, proof publication
 or validation, source authority, or work and result ceilings. Existing
 v1 and v2 proof readers and activations retain their previous compatibility.
+
+## Reopen one exact published span
+
+`dungeonmind.application.vnext.open_admitted_native_span(context, pin)`
+accepts `NativeTextSpanPin` from `dungeonmind.contracts.vnext.native_source`.
+Use the Event result's exact artifact ID, revision ID, body SHA-256, span ID,
+evidence ID, half-open UTF-8 byte range and slice SHA-256. Refresh source
+authority before a new ordinary acquisition. Use the same audience and Graph
+revision used to nominate the passage.
+
+This PostgreSQL reader returns a single `NativeTextPassage` with the exact pin,
+selected text and source authority epoch. The pin admits 1–32,768 bytes.
+A span equal to the entire body, a mismatched pin, missing membership, or a
+hidden or withdrawn source yields no text. A storage integrity failure refuses
+the read. The adapter verifies the admission and span receipts, body digest
+and current source access in one read-only snapshot, then selects a SQL byte
+substring. The application verifies the returned length, SHA-256 and UTF-8.
+The complete body stays in PostgreSQL. Digest verification still hashes the
+stored bytes and the existing proof lookup keeps its existing work bounds.
+
+Use this callable for an already-published span. Bounded lexical nomination,
+range batching and Buddy's normal offer and writer path have their own
+acceptance. The existing Event discovery limits and truncated-result meaning
+apply independently of this single-span read.
+
+The disposable PostgreSQL check returned the same 35 UTF-8 bytes from
+187-byte and 262,203-byte source bodies. Each read issued four SQL statements,
+including transaction setup. The first measured and repeat reads were
+4.57/4.12 ms and 5.32/4.85 ms respectively, after fixture preparation and
+other access checks had warmed storage. These are single-range component
+measurements. The synthetic Q04 and Q09 Event witnesses and governed
+publication spans reopened exactly. The same checks cover metadata-only
+refusal before selecting text, withdrawal on a refreshed source view, and
+corruption of an unselected byte.

@@ -501,7 +501,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         EventPassageTerms,
     )
     from dungeonmind.application.vnext.initialization import initialize_empty_knowledge_space
-    from dungeonmind.application.vnext.native_source_access import open_admitted_native_text
+    from dungeonmind.application.vnext.native_source_access import open_admitted_native_span
     from dungeonmind.application.vnext.native_source_admission import (
         publish_native_text_source_evidence,
     )
@@ -514,6 +514,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
     )
     from dungeonmind.contracts.vnext.domain import Assertion, AssertionMetadata, EntityRefValue
     from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
+    from dungeonmind.contracts.vnext.native_source import NativeTextSpanPin
     from dungeonmind.contracts.vnext.projection import ProjectionRequest
     from dungeonmind.domain.canonical import canonical_json
     from dungeonmind.infrastructure.postgres import selective_query
@@ -763,6 +764,15 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
             source_audience_labels=(),
         )
 
+    def verify_reopen(context, row):
+        pin = NativeTextSpanPin.model_validate({
+            field: getattr(row, field) for field in NativeTextSpanPin.model_fields
+        })
+        reopened = open_admitted_native_span(context, pin)
+        assert reopened is not None
+        assert reopened.pin == pin
+        assert reopened.text.encode("utf-8") == encoded[row.start_byte:row.end_byte]
+
     if filler_entities:
         from pydantic import ValidationError
 
@@ -796,11 +806,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
             repository=repo, space_id=space, revision_id=revision, domain_contract=domain,
         )
         for row in result.passages[-2:]:
-            reopened = open_admitted_native_text(context, row.evidence_ref_id)
-            assert reopened.status == "available"
-            assert (
-                reopened.span_start_byte, reopened.span_end_byte, reopened.span_sha256,
-            ) == (row.start_byte, row.end_byte, row.slice_sha256)
+            verify_reopen(context, row)
 
         wrong_digest = source_pin.model_copy(update={"content_sha256": "0" * 64})
         with pytest.raises(ValidationError, match="outside the exact request scope"):
@@ -864,12 +870,7 @@ def test_event_passages_return_verified_label_and_reopen_exact_bytes(
         assert (passage.event_id, passage.label, passage.timeline_entity_id) == (
             "event", label, "timeline",
         )
-        reopened = open_admitted_native_text(source_context, passage.evidence_ref_id)
-        assert reopened.status == "available"
-        assert (
-            reopened.span_start_byte, reopened.span_end_byte, reopened.span_sha256,
-            reopened.body_text,
-        ) == (passage.start_byte, passage.end_byte, passage.slice_sha256, body)
+        verify_reopen(source_context, passage)
     truncated = read(request.model_copy(update={"limit": 1}))
     assert not truncated.complete
     assert truncated.passages == result.passages[:1]
