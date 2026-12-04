@@ -216,7 +216,7 @@ def test_native_span_search_nominates_source_only_witnesses_without_opening_bodi
     repository = _repository(pg)
     label = "test.visibility:gm"
     domain, profile, genesis = _init(repository, visibility_labels=[label])
-    stronger = "Éphanna opened the gate.\r\n"
+    stronger = "Éphanna opened the gate marked İ.\r\n"
     weaker = "The gate closed at dawn."
     left = "Earlier scene.\r\n"
     body = left + stronger + weaker + "\r\n" + "x" * 262_144
@@ -273,6 +273,10 @@ def test_native_span_search_nominates_source_only_witnesses_without_opening_bodi
     expected = (strong.evidence_ref_id, weak.evidence_ref_id)
     assert tuple(match.pin.evidence_ref_id for match in found.matches) == expected
     assert [match.matched_terms for match in found.matches] == [("gate", "éphanna"), ("gate",)]
+    dotted = search_admitted_native_spans(context, expected, ("İ",))
+    assert dotted.complete and len(dotted.matches) == 1
+    assert dotted.matches[0].pin == found.matches[0].pin
+    assert dotted.matches[0].matched_terms == ("İ".casefold(),)
     assert found.scanned_spans == 2
     assert found.scanned_bytes == len((stronger + weaker).encode())
     assert sum("substring(body_bytes" in sql for sql in statements) == 1
@@ -291,17 +295,26 @@ def test_native_span_search_nominates_source_only_witnesses_without_opening_bodi
     miss = search_admitted_native_spans(context, expected, ("unmatched",))
     assert miss.complete and miss.matches == () and miss.scanned_bytes == found.scanned_bytes
 
-    # A digest mismatch in the nominated range must stop search before any
-    # matches from the changed bytes can be returned.
-    with pg.database.transaction() as connection:
-        connection.execute(
-            """
-            UPDATE dungeonmind.knowledge_native_source_admissions
-            SET body_bytes = set_byte(body_bytes, %s, 90)
-            WHERE space_id = %s AND source_revision_id = %s
-            """,
-            (first, genesis.space_id, receipt.source_revision_id),
-        )
+    def corrupt_byte(position):
+        with pg.database.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE dungeonmind.knowledge_native_source_admissions
+                SET body_bytes = set_byte(body_bytes, %s, 90)
+                WHERE space_id = %s AND source_revision_id = %s
+                """,
+                (position, genesis.space_id, receipt.source_revision_id),
+            )
+
+    # The selected slice still matches, but reopening checks the entire body.
+    corrupt_byte(0)
+    assert search_admitted_native_spans(context, requested, terms) == found
+    with pytest.raises(NativeTextSourceAccessIntegrityError) as full_digest:
+        open_admitted_native_span(context, found.matches[0].pin)
+    assert full_digest.value.reason == "source record integrity failed"
+
+    # Search fails closed when the selected slice itself changes.
+    corrupt_byte(first)
     with pytest.raises(NativeTextSourceAccessIntegrityError) as corrupt:
         search_admitted_native_spans(context, expected, terms)
     assert corrupt.value.reason == "bounded source span differs from committed bytes"

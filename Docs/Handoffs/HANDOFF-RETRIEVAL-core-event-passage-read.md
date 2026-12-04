@@ -241,7 +241,9 @@ checking visibility, provenance, and proof membership in a read-only
 snapshot. A complete body is ineligible, and the summed selected widths
 for one source revision must stay below its body size. The lexical scan
 checks the committed slice digest and UTF-8, and returns no source text.
-Exact reopening independently checks the stored body digest.
+Exact reopening independently checks the stored body digest. A changed
+byte elsewhere in the body can leave a nomination intact while reopening
+fails. Buddy drops the pin and keeps the ordinary offers.
 
 `complete` describes this requested evidence set. A work or result cap,
 an unavailable proof, or an ineligible range leaves the result incomplete.
@@ -253,9 +255,9 @@ bytes sent to Core. PostgreSQL storage access, proof metadata queries, and
 physical bytes processed inside the database can exceed those byte counts.
 
 In a disposable PostgreSQL fixture, two source-only literal matches reopened
-exactly. Search examined 51 passage bytes from a 262,213-byte source in four
+exactly. Search examined 61 passage bytes from a 262,223-byte source in four
 SQL statements including transaction setup. The first measured and repeated
-searches took 5.51 ms and 4.87 ms after fixture setup. These timings cover
+searches took 4.78 ms and 4.21 ms after fixture setup. These timings cover
 only the Core search on that fixture.
 
 Buddy owns candidate selection, per-turn budgets, and adoption in the

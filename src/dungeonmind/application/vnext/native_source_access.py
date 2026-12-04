@@ -610,7 +610,7 @@ def search_admitted_native_spans(
         ):
             raise NativeTextSourceAccessIntegrityError("native span search left its evidence scope")
         text = _verified_native_span_text(context, source)
-        found = requested_terms.intersection(re.findall(r"\w+", text.casefold()))
+        found = requested_terms.intersection(word.casefold() for word in re.findall(r"\w+", text))
         if found:
             matches.append(NativeTextSpanMatch(
                 NativeTextSpanPin(
