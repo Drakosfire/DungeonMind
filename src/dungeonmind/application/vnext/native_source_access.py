@@ -44,6 +44,7 @@ from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payl
 from .model import ParsedKnowledgeRevision
 from .ports import (
     NativeSourceEvidenceRepository,
+    NativeSpanTransferReservation,
     NativeTextSourceView,
     StoredNativeSpanTerms,
     StoredNativeTextSource,
@@ -607,11 +608,17 @@ def open_admitted_native_evidence_spans(
     evidence_ref_ids: Sequence[str],
     *,
     transfer_waves: int = 1,
+    reserve_transfer: NativeSpanTransferReservation | None = None,
 ) -> NativeTextPassageBatch:
     """Open proper published spans by unique evidence IDs in caller order.
 
     Unavailable entries contain no text. A storage integrity error refuses
     the call. A scope or transfer limit can leave the result incomplete.
+    An optional caller reservation sees the admitted artifact, revision,
+    proof and full body size before any selected bytes are read. Reservations
+    charge attempted transfers, including bytes made unavailable by a later
+    failure. A refusal leaves its ordered slot empty and makes the batch
+    incomplete. Term nomination and historical citation reopen do not reserve.
     """
     if type(transfer_waves) is not int or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES:
         raise ValueError("invalid native passage transfer wave count")
@@ -624,11 +631,12 @@ def open_admitted_native_evidence_spans(
         raise ValueError("native passage batch requires nonempty evidence IDs")
     if len(set(evidence_ref_ids)) != len(evidence_ref_ids):
         raise ValueError("native passage batch repeats an evidence ID")
+    load = getattr(context.source_view, "read_native_evidence_spans", None)
+    if load is not None and reserve_transfer is not None:
+        load = partial(load, reserve_transfer=reserve_transfer)
     scanned: tuple[tuple[NativeTextSpanPin, StoredNativeTextSpan], ...]
     scanned, complete = _read_native_evidence_rows(
-        context, evidence_ref_ids,
-        load=getattr(context.source_view, "read_native_evidence_spans", None),
-        transfer_waves=transfer_waves,
+        context, evidence_ref_ids, load=load, transfer_waves=transfer_waves,
     )
     by_id = {
         pin.evidence_ref_id: NativeTextPassage(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -164,6 +164,11 @@ class NativeTextSourceSnapshot:
     def get_origin(self, artifact_id: str, revision_id: str) -> NativeTextSourceOriginV1 | None:
         origin = self._origins.get((artifact_id, revision_id))
         return None if origin is None else origin.model_copy(deep=True)
+
+
+NativeSpanTransferReservation = Callable[
+    [SourceArtifactV3, SourceRevisionV2, NativeUtf8SpanProofV1, int], bool
+]
 
 
 class NativeTextSourceView(KnowledgeSourceReader, Protocol):

@@ -18,6 +18,7 @@ from dungeonmind.application.vnext.native_source_admission import (
     validate_native_source_write,
 )
 from dungeonmind.application.vnext.ports import (
+    NativeSpanTransferReservation,
     NativeTextSourceSnapshot,
     NativeTextSourceView,
     StoredNativeSpanTerms,
@@ -1602,11 +1603,14 @@ class _PostgresNativeTextSourceView:
             bool,
         ],
         transfer_waves: int = 1,
+        reserve_transfer: NativeSpanTransferReservation | None = None,
     ) -> tuple[tuple[StoredNativeTextSpan, ...], bool]:
         """Select and verify bounded byte ranges in one source snapshot."""
         with self._database.transaction() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            waves, complete = self._native_passage_waves(conn, keys, allow, transfer_waves)
+            waves, complete = self._native_passage_waves(
+                conn, keys, allow, transfer_waves, reserve_transfer=reserve_transfer,
+            )
             return tuple(
                 span for wave in waves for span in self._read_span_bytes(
                     conn, wave, verify_body_digest=True,
@@ -1656,6 +1660,8 @@ class _PostgresNativeTextSourceView:
             bool,
         ],
         transfer_waves: int,
+        *,
+        reserve_transfer: NativeSpanTransferReservation | None = None,
     ) -> tuple[list[list[tuple[tuple[str, str, str], _NativeSpanRecord]]], bool]:
         if (
             type(transfer_waves) is not int
@@ -1690,13 +1696,19 @@ class _PostgresNativeTextSourceView:
             ):
                 complete = False
                 continue
-            if (
+            needs_wave = (
                 len(selected) == MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS
                 or total + length > MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES
+            )
+            if needs_wave and len(waves) + 1 == transfer_waves:
+                complete = False
+                continue
+            if reserve_transfer is not None and not reserve_transfer(
+                record.artifact, record.revision, proof, record.body_size,
             ):
-                if len(waves) + 1 == transfer_waves:
-                    complete = False
-                    continue
+                complete = False
+                continue
+            if needs_wave:
                 waves.append(selected)
                 selected = []
                 total = 0
