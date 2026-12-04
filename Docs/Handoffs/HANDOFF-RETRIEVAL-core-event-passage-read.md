@@ -263,3 +263,50 @@ only the Core search on that fixture.
 Buddy owns candidate selection, per-turn budgets, and adoption in the
 ordinary Build, Plan, and Play paths. Verify source-only witnesses, exact
 citation reopening, and zero whole-recap reads before shipping the consumer.
+
+## Read selected Graph support as an ordered passage batch
+
+`dungeonmind.application.vnext.open_admitted_native_evidence_spans(context, evidence_ref_ids)`
+accepts up to 128 unique evidence IDs in the order of an already granted
+read. It returns one position per ID, each with an exact pin and selected
+text or `None`. Offer construction and durable authorization remain with the
+consumer. Missing eligible proof data, limits, or a whole-body extent can
+make the batch incomplete. A hidden or withdrawn source yields no text.
+Storage integrity errors refuse the call.
+
+The PostgreSQL adapter first checks membership, visibility, original
+publication proof and withdrawal in a single read-only snapshot. It selects
+proper spans of at most 32 KiB and returns at most 256 KiB, with each source's
+summed selected widths strictly below its body size. The range statement
+hashes each selected source revision once and returns only the selected byte
+substrings and digests. The application verifies length, UTF-8 and each
+committed slice digest. A changed byte outside a selected span fails exact
+acquisition. The lexical nominator shares range selection and does its
+existing slice-only check. These are batch transfer bounds. PostgreSQL
+still processes the selected sources' stored bytes to check their digests.
+
+The owned PostgreSQL fixture returned the same three ordered spans from two
+source revisions, with 61 passage bytes transferred versus 524,369 body
+bytes in the existing batch reader. It took four SQL statements including
+transaction setup, versus two for the body reader. First measured samples
+were 4.93 and 5.88 ms respectively. The tests cover exact reopening,
+duplicate input, refusal of a complete body, absent and hidden entries,
+withdrawal, the aggregate byte cap, and corruption outside a selected span.
+
+On Buddy's retained Q04/Q09 assertion citations at Graph
+`rev:5293c1b237a0064bd16fffd080bfa6b1` and epoch 194, fixed ordered groups
+matched both the retained citation identities and the prior batch reader's
+bytes. Deduplication and partitioning into groups of up to 128 were applied
+to both readers. These are component observations on the read-only evaluator.
+
+| Case | Exact spans | Groups | Prior / bounded bytes transferred | Prior / bounded component ms |
+| --- | ---: | ---: | ---: | ---: |
+| Q04 | 255 | 2 | 551,845 / 184,988 | 51.52 / 52.98 |
+| Q09 | 52 | 1 | 169,106 / 45,316 | 15.78 / 16.66 |
+
+The observations establish less text transfer and exact support parity for
+these retained selections. A lower ordinary dispatch-to-ready latency
+remains unproven. Buddy owns the next serial slice at its shared assertion
+reader. Compare the actual ordinary grant groups, exact writer evidence and
+saved citation reopening before activating it. Apply per-turn cumulative
+recap byte limits at the Buddy owner.

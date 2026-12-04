@@ -37,8 +37,8 @@ from dungeonmind.contracts.vnext.knowledge import (
     PublishKnowledgeRevisionCommand,
 )
 from dungeonmind.contracts.vnext.native_source import (
-    MAX_NATIVE_SPAN_SEARCH_BYTES,
-    MAX_NATIVE_SPAN_SEARCH_CANDIDATES,
+    MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES,
+    MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS,
     MAX_NATIVE_TEXT_PASSAGE_BYTES,
     GovernedNativeSourceEvidenceExtensionReceiptV1,
     NativeSourceAdmissionReceiptV1,
@@ -1516,7 +1516,7 @@ class _PostgresNativeTextSourceView:
             result, = self._read_span_bytes(conn, [(key, record)])
             return result
 
-    def read_native_span_candidates(
+    def read_native_evidence_spans(
         self,
         keys: tuple[tuple[str, str, str], ...],
         *,
@@ -1524,10 +1524,11 @@ class _PostgresNativeTextSourceView:
             [tuple[str, str, str], SourceArtifactV3, SourceRevisionV2, NativeUtf8SpanProofV1],
             bool,
         ],
+        verify_body_digest: bool,
     ) -> tuple[tuple[StoredNativeTextSpan, ...], bool]:
-        """Read only bounded, eligible spans for lexical nomination."""
-        if len(keys) > MAX_NATIVE_SPAN_SEARCH_CANDIDATES:
-            raise ValueError("native span search exceeds its candidate limit")
+        """Select bounded byte ranges in one source snapshot."""
+        if len(keys) > MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS:
+            raise ValueError("native passage batch exceeds its span limit")
         with self._database.transaction() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             records = self._read_native_span_records(
@@ -1545,41 +1546,59 @@ class _PostgresNativeTextSourceView:
                     continue
                 proof = record.proof
                 if proof.source_revision_id != key[1] or proof.end_byte > record.body_size:
-                    raise PersistenceIntegrityError("native search span differs from its source")
+                    raise PersistenceIntegrityError("native span differs from its source")
                 length = proof.end_byte - proof.start_byte
                 pair = (key[0], key[1])
                 per_source = source_bytes.get(pair, 0) + length
                 if (
                     length > MAX_NATIVE_TEXT_PASSAGE_BYTES
                     or per_source >= record.body_size
-                    or total + length > MAX_NATIVE_SPAN_SEARCH_BYTES
+                    or total + length > MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES
                 ):
                     complete = False
                     continue
                 source_bytes[pair] = per_source
                 total += length
                 selected.append((key, record))
-            return self._read_span_bytes(conn, selected), complete
+            return self._read_span_bytes(
+                conn, selected, verify_body_digest=verify_body_digest,
+            ), complete
 
     def _read_span_bytes(
         self,
         conn: Connection[Any],
         selected: Sequence[tuple[tuple[str, str, str], _NativeSpanRecord]],
+        *,
+        verify_body_digest: bool = False,
     ) -> tuple[StoredNativeTextSpan, ...]:
         if not selected:
             return ()
+        stored_body_digest = sql.SQL(
+            "encode(sha256(a.body_bytes), 'hex')" if verify_body_digest else "NULL",
+        )
         rows = conn.execute(
-            """
+            sql.SQL("""
+            WITH requested AS MATERIALIZED (
+                SELECT * FROM unnest(%s::text[], %s::text[], %s::int[], %s::int[]) WITH ORDINALITY
+                    AS pins(artifact_id, revision_id, start_byte, width, position)
+            ), selected_sources AS MATERIALIZED (
+                SELECT a.source_artifact_id, a.source_revision_id, a.body_bytes,
+                       {} AS stored_body_sha256
+                FROM dungeonmind.knowledge_native_source_admissions AS a
+                JOIN (SELECT DISTINCT artifact_id, revision_id FROM requested) AS allowed
+                  ON a.source_artifact_id = allowed.artifact_id
+                 AND a.source_revision_id = allowed.revision_id
+                WHERE a.space_id = %s AND a.source_authority_epoch <= %s
+            )
             SELECT requested.position, substring(body_bytes FROM requested.start_byte + 1
-                                                 FOR requested.width) AS span_bytes
-            FROM unnest(%s::text[], %s::text[], %s::int[], %s::int[]) WITH ORDINALITY
-               AS requested(artifact_id, revision_id, start_byte, width, position)
-            JOIN dungeonmind.knowledge_native_source_admissions AS a
-              ON a.source_artifact_id = requested.artifact_id
-             AND a.source_revision_id = requested.revision_id
-            WHERE a.space_id = %s AND a.source_authority_epoch <= %s
+                                                 FOR requested.width) AS span_bytes,
+                   selected_sources.stored_body_sha256
+            FROM requested
+            JOIN selected_sources
+              ON selected_sources.source_artifact_id = requested.artifact_id
+             AND selected_sources.source_revision_id = requested.revision_id
             ORDER BY requested.position
-            """,
+            """).format(stored_body_digest),
             (
                 [key[0] for key, _ in selected], [key[1] for key, _ in selected],
                 [record.proof.start_byte for _, record in selected],
@@ -1589,6 +1608,11 @@ class _PostgresNativeTextSourceView:
         ).fetchall()
         if [row["position"] for row in rows] != list(range(1, len(selected) + 1)):
             raise PersistenceIntegrityError("verified native source span group changed")
+        if verify_body_digest and any(
+            row["stored_body_sha256"] != record.revision.content_sha256
+            for (_, record), row in zip(selected, rows, strict=True)
+        ):
+            raise PersistenceIntegrityError("native source body digest drift")
         return tuple(
             StoredNativeTextSpan(
                 record.revision.content_sha256, bytes(row["span_bytes"]),
