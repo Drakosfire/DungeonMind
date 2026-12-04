@@ -17,6 +17,7 @@ from dungeonmind.application.vnext.initialization import initialize_empty_knowle
 from dungeonmind.application.vnext.native_source_access import (
     NativeTextSourceMembership,
     list_admitted_native_text_sources,
+    open_admitted_native_evidence_spans,
     open_admitted_native_span,
     open_admitted_native_text,
     open_admitted_native_text_batch,
@@ -33,6 +34,7 @@ from dungeonmind.contracts.vnext.native_source import (
     MAX_NATIVE_SPAN_SEARCH_BYTES,
     MAX_NATIVE_SPAN_SEARCH_CANDIDATES,
     MAX_NATIVE_SPAN_SEARCH_MATCHES,
+    MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS,
     MAX_NATIVE_TEXT_PASSAGE_BYTES,
     NativeTextEvidenceSpanRequestV1,
     NativeTextSpanPin,
@@ -169,7 +171,9 @@ def test_postgres_reopens_only_exact_authorized_span(pg, monkeypatch, padding, r
     assert reopened.source_authority_epoch == context.source_view.epoch
     assert sum("NULL AS body_bytes" in sql for sql in statements) == 1
     assert sum("substring(body_bytes" in sql for sql in statements) == 1
-    assert not any("a.body_bytes,\n" in sql for sql in statements)
+    assert not any(
+        "a.body_bytes,\n" in sql for sql in statements if "substring(body_bytes" not in sql
+    )
     started = perf_counter_ns()
     assert open_admitted_native_span(context, pin) == reopened
     repeat_ms = (perf_counter_ns() - started) / 1_000_000
@@ -206,6 +210,128 @@ def test_postgres_reopens_only_exact_authorized_span(pg, monkeypatch, padding, r
             with pytest.raises(NativeTextSourceAccessIntegrityError):
                 open_admitted_native_span(context, pin)
         assert not any("substring(body_bytes" in sql for sql in statements)
+
+
+def test_open_ordered_native_evidence_spans_batches_only_authorized_ranges(
+    pg, monkeypatch, record_property,
+):
+    from psycopg import Connection
+
+    repository = _repository(pg)
+    label = "test.visibility:gm"
+    domain, profile, genesis = _init(repository, visibility_labels=[label])
+    receipt = genesis
+    bodies = []
+    refs = []
+    sources = (("Éphanna opened the gate.\n", "Jev heard it."), ("The party turned east.",))
+    for index, fragments in enumerate(sources):
+        raw_fragments = tuple(text.encode() for text in fragments)
+        raw_body = b"Earlier.\r\n" + b"".join(raw_fragments) + b"x" * 262_144
+        bodies.append(raw_body)
+        request = _request(
+            space_id=genesis.space_id, parent_revision_id=receipt.published_revision_id,
+            body=raw_body.decode(),
+            visibility=LabelsAnyVisibility(kind="labels_any", labels=[label]),
+        )
+        spans = list(request.spans)
+        start = len(b"Earlier.\r\n")
+        for sequence, fragment in enumerate(raw_fragments):
+            end = start + len(fragment)
+            spans.append(NativeTextEvidenceSpanRequestV1(
+                client_ref=f"selected-{sequence}", evidence_role="support",
+                start_byte=start, end_byte=end, expected_slice_sha256=sha256(fragment).hexdigest(),
+            ))
+            start = end
+        receipt = publish_native_text_source_evidence(
+            repository=repository, domain_contract=domain, semantic_profile=profile,
+            request=request.model_copy(update={
+                "spans": spans, "admission_id": f"admission:batch-{index}",
+            }),
+        )
+        refs.append(tuple(binding.evidence_ref_id for binding in receipt.bindings))
+
+    context_args = dict(
+        repository=repository, space_id=genesis.space_id,
+        revision_id=receipt.published_revision_id, domain_contract=domain,
+    )
+    context = open_native_text_source_access_context(**context_args, audience_labels=[label])
+    hidden = open_native_text_source_access_context(**context_args)
+    full, first, second = refs[0]
+    _, other = refs[1]
+    ordered = (other, "ev:unavailable", second, full, first)
+    compare_ids = (other, second, first)
+    execute = Connection.execute
+    statements = []
+
+    def record(connection, query, *args, **kwargs):
+        statements.append(query if isinstance(query, str) else query.as_string(connection))
+        return execute(connection, query, *args, **kwargs)
+
+    with monkeypatch.context() as capture:
+        capture.setattr(Connection, "execute", record)
+        with pytest.raises(ValueError, match="repeats"):
+            open_admitted_native_evidence_spans(context, (first, first))
+        with pytest.raises(ValueError, match="span limit"):
+            open_admitted_native_evidence_spans(context, [
+                f"ev:{i}" for i in range(MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS + 1)
+            ])
+        assert not statements
+        denied = open_admitted_native_evidence_spans(hidden, ordered)
+        assert denied.passages == (None,) * len(ordered)
+        assert not any(
+            "substring(body_bytes" in sql or "sha256(a.body_bytes)" in sql for sql in statements
+        )
+        result = open_admitted_native_evidence_spans(context, ordered)
+        statements.clear()
+        started = perf_counter_ns()
+        matched = open_admitted_native_evidence_spans(context, compare_ids)
+        batch_ms = (perf_counter_ns() - started) / 1_000_000
+        batch_statements = len(statements)
+        assert sum("substring(body_bytes" in sql for sql in statements) == 1
+        assert sum("sha256(a.body_bytes)" in sql for sql in statements) == 1
+        assert all("SELECT DISTINCT artifact_id, revision_id" in sql
+                   for sql in statements if "sha256(a.body_bytes)" in sql)
+        statements.clear()
+        started = perf_counter_ns()
+        legacy = open_admitted_native_text_batch(context, compare_ids)
+        legacy_ms = (perf_counter_ns() - started) / 1_000_000
+        legacy_statements = len(statements)
+    assert not result.complete
+    picked = tuple(p for p in result.passages if p is not None)
+    assert matched.complete and matched.passages == picked
+    assert tuple(p.pin.evidence_ref_id for p in picked) == compare_ids
+    assert result.passages[1] is result.passages[3] is None
+    for passage, opened in zip(picked, legacy, strict=True):
+        assert opened.status == "available"
+        selected = opened.body_text.encode()[opened.span_start_byte:opened.span_end_byte]
+        assert passage.text == selected.decode()
+        assert passage.pin.slice_sha256 == opened.span_sha256
+        assert open_admitted_native_span(context, passage.pin) == passage
+    record_property("batch_selected_bytes", sum(len(p.text.encode()) for p in picked))
+    record_property("legacy_source_bytes", sum(map(len, bodies)))
+    record_property("batch_sql_statements", batch_statements)
+    record_property("legacy_sql_statements", legacy_statements)
+    record_property("batch_first_ms", batch_ms)
+    record_property("legacy_batched_first_ms", legacy_ms)
+
+    with pg.database.transaction() as connection:
+        connection.execute(
+            """
+            UPDATE dungeonmind.knowledge_native_source_admissions
+            SET body_bytes=set_byte(body_bytes, 0, 90)
+            WHERE space_id=%s AND source_revision_id=%s
+            """,
+            (genesis.space_id, receipt.source_revision_id),
+        )
+    with pytest.raises(NativeTextSourceAccessIntegrityError):
+        open_admitted_native_evidence_spans(context, compare_ids)
+    repository.withdraw_native_source(
+        space_id=genesis.space_id, source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    fresh = refresh_native_text_source_access_context(repository=repository, context=context)
+    reopened = open_admitted_native_evidence_spans(fresh, compare_ids)
+    assert reopened.passages == (None, picked[1], picked[2])
 
 
 def test_native_span_search_nominates_source_only_witnesses_without_opening_bodies(
@@ -365,6 +491,11 @@ def test_native_span_search_bounds_bytes_and_result_count(pg, width):
     capped = search_admitted_native_spans(context, prefix + requested[1:], ("witness",))
     assert not capped.complete and capped.scanned_spans == 1
     assert capped.matches[0].pin.evidence_ref_id == requested[0]
+    batch = open_admitted_native_evidence_spans(context, requested)
+    assert batch.complete == (scanned == count)
+    returned = tuple(p.pin.evidence_ref_id for p in batch.passages if p is not None)
+    assert returned == requested[:scanned]
+    assert batch.passages[scanned:] == (None,) * (count - scanned)
 
 
 def test_postgres_commits_exact_source_and_replays_after_descendant(pg, monkeypatch):
