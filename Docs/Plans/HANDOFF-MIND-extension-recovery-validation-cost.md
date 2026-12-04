@@ -77,3 +77,42 @@ V11 acceptance remain open. Full goal stays active; no baseline rerun/deployment
 
 This settlement changes documentation only; runtime/test/dependency inputs match
 accepted PR236. Task MIND resources remain retained for the active full goal.
+
+## PostgreSQL extension publication reads historical links
+
+A retained recap geometry publication added four exact ranges to an existing
+source. The first admission was 543 parent links behind the current Graph.
+The revisions through the root accounted for 1.67 GB of stored Graph payload,
+and the operation took several minutes. The stored size is separate from
+measured wire traffic, locked wait and ordinary Buddy turn latency.
+[Production receipt](https://github.com/Drakosfire/DungeonMindBuddy/pull/5881#issuecomment-7406855954)
+
+Evidence-only PostgreSQL extension publication needs the original admission's
+ancestry, the current source authority, and the full Graph it extends. It
+reads the immutable revision header for each ancestry link. The content
+address binds each link to its World, parent, operation IDs, schema,
+descriptor references and stored Graph digest. Duplicated columns must agree
+with the header. Missing links, forged parent chains and malformed headers
+still refuse publication. This keeps the existing epoch and expected-parent
+locks and changes no receipt or storage format.
+
+The publication reads and verifies the full current Graph and the full source
+and extension parent. Ancestor Graph bytes and a coordinated change to an
+unused historical timestamp can only be checked by a full record read. Keep
+that read in privileged outcome recovery, which reconstructs the committed
+intent and verifies every immutable ancestor. A damaged historical payload
+can therefore fail recovery even if its ancestry-only link is still valid in
+publication. The in-memory adapter, preview and governed composition use their
+existing full reads. No cache of authority or verified history is introduced.
+
+One disposable PostgreSQL fixture used the same target and expected parent on
+each arm with 31 historical links besides the publication parent. Three
+alternating pairs reached the end of the publication body and rolled back
+before commit. Every computed receipt matched. Historical Graph reads fell
+from 31 to zero while historical link SELECTs remained 31. The saved historical
+Graph values contained 313,937 bytes of JSON text and the revision envelopes
+contained 28,169 bytes, excluding other selected columns. The median elapsed
+time in this local fixture moved from 17.287 ms to 14.786 ms. This measurement
+does not estimate the production savings. The production follow-up is to time
+one guarded retained-source expansion with the landed pin and reopen its
+exact ranges before running the ordinary capped recap qualification.
