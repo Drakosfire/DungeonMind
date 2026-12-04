@@ -1529,7 +1529,10 @@ class _PostgresNativeTextSourceView:
         transfer_waves: int = 1,
     ) -> tuple[tuple[StoredNativeTextSpan, ...], bool]:
         """Select bounded byte ranges in one source snapshot."""
-        if type(transfer_waves) is not int or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES:
+        if (
+            type(transfer_waves) is not int
+            or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES
+        ):
             raise ValueError("invalid native passage transfer wave count")
         if len(keys) > MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS * transfer_waves:
             raise ValueError("native passage batch exceeds its span limit")
