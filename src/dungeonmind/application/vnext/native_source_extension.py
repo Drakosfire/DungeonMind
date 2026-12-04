@@ -179,8 +179,7 @@ def extension_plan(
             )
     if head.head_revision_id != request.expected_parent_revision_id:
         _require_original_ancestor(
-            repository, request.space_id, root.published_revision_id, head.head_revision_id,
-            read_ancestor_header=read_ancestor_header,
+            repository, request.space_id, root.published_revision_id, head.head_revision_id
         )
     plan = _reconstruct_extension_plan(
         repository=repository,
@@ -192,7 +191,8 @@ def extension_plan(
         body=body,
         registered_intervals=registered_intervals,
         prior=prior,
-        read_ancestor_header=read_ancestor_header,
+        # A retry is verifying a recorded outcome, so keep its full-history read.
+        read_ancestor_header=read_ancestor_header if prior is None else None,
     )
     if prior is not None:
         verify_extension_receipt(repository, prior, plan)

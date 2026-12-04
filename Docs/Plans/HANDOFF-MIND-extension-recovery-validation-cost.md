@@ -87,7 +87,7 @@ and the operation took several minutes. The stored size is separate from
 measured wire traffic, locked wait and ordinary Buddy turn latency.
 [Production receipt](https://github.com/Drakosfire/DungeonMindBuddy/pull/5881#issuecomment-7406855954)
 
-Evidence-only PostgreSQL extension publication needs the original admission's
+Fresh evidence-only PostgreSQL extension publication needs the original admission's
 ancestry, the current source authority, and the full Graph it extends. It
 reads the immutable revision header for each ancestry link. The content
 address binds each link to its World, parent, operation IDs, schema,
@@ -98,11 +98,12 @@ locks and changes no receipt or storage format.
 
 The publication reads and verifies the full current Graph and the full source
 and extension parent. Ancestor Graph bytes and a coordinated change to an
-unused historical timestamp can only be checked by a full record read. Keep
-that read in privileged outcome recovery, which reconstructs the committed
-intent and verifies every immutable ancestor. A damaged historical payload
-can therefore fail recovery even if its ancestry-only link is still valid in
-publication. The in-memory adapter, preview and governed composition use their
+unused historical timestamp can only be checked by a full record read. Exact
+retry retains its full ancestry reads. Privileged outcome recovery also
+retains the full reads and explicitly verifies every immutable ancestor
+while reconstructing the committed intent. A damaged historical payload can
+therefore fail retry and recovery even if its ancestry link is still valid
+for a fresh publication. The in-memory adapter, preview and governed composition use their
 existing full reads. No cache of authority or verified history is introduced.
 
 One disposable PostgreSQL fixture used the same target and expected parent on
@@ -112,7 +113,7 @@ before commit. Every computed receipt matched. Historical Graph reads fell
 from 31 to zero while historical link SELECTs remained 31. The saved historical
 Graph values contained 313,937 bytes of JSON text and the revision envelopes
 contained 28,169 bytes, excluding other selected columns. The median elapsed
-time in this local fixture moved from 17.287 ms to 14.786 ms. This measurement
-does not estimate the production savings. The production follow-up is to time
-one guarded retained-source expansion with the landed pin and reopen its
-exact ranges before running the ordinary capped recap qualification.
+time in this local fixture moved from 17.287 ms to 14.786 ms. Measure the
+production effect by timing one guarded retained-source expansion with the
+landed pin and reopening its exact ranges before the ordinary capped recap
+qualification.

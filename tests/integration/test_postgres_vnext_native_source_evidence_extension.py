@@ -101,7 +101,7 @@ def test_postgres_extension_reads_historical_links_without_graph_bodies(pg, monk
             repository=repo, request=request, domain_contract=domain, semantic_profile=profile
         )
 
-    assert recover() == receipt
+    assert publish(repo, domain, profile, request) == recover() == receipt
     with pg.database.transaction() as conn:
         conn.execute(
             "UPDATE dungeonmind.knowledge_revisions SET graph_payload = '{}'::jsonb "
@@ -110,6 +110,13 @@ def test_postgres_extension_reads_historical_links_without_graph_bodies(pg, monk
         )
     with pytest.raises(PersistenceIntegrityError, match="record_fingerprint drift"):
         recover()
+    with pytest.raises(PersistenceIntegrityError, match="record_fingerprint drift"):
+        publish(repo, domain, profile, request)
+
+    next_request = extension(repo, root, operation="extension:next", start=21, end=24)
+    next_receipt = publish(repo, domain, profile, next_request)
+    next_evidence = access(repo, domain, root, next_receipt.bindings[0].evidence_ref_id)
+    assert next_evidence.span_sha256 == next_request.spans[0].expected_slice_sha256
 
 
 @pytest.mark.parametrize(
