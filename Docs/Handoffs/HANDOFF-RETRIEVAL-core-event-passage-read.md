@@ -234,39 +234,64 @@ Unicode words and ranks hits by the number of distinct requested terms found.
 The caller's evidence order breaks ties. Each hit contains matched terms and
 an exact pin for `open_admitted_native_span`.
 
-The default read considers at most 128 evidence IDs, scans up to 256 KiB of
-qualified passage bytes, and returns up to 32 pins. Choose `transfer_waves`
-from one to four when the caller needs a wider bounded candidate set. Each
-wave has the same 128-ID and 256 KiB limits. Choose `max_matches` from one
-through the candidate limit to keep more matches for caller-side nomination.
-The result carries only terms and pins. Each span is at most 32 KiB.
-PostgreSQL resolves proofs once and fetches the selected byte ranges in
-ordered waves under one read-only snapshot. A complete body is ineligible,
-and the summed selected widths across all waves
-for one source revision must stay below its body size. The lexical scan
-checks the committed slice digest and UTF-8, and returns no source text.
-Exact reopening independently checks the stored body digest. A changed
-byte elsewhere in the body can leave a nomination intact while reopening
-fails. Buddy drops the pin and keeps the ordinary offers.
+The default read considers at most 128 evidence IDs with a combined logical
+passage width up to 256 KiB and returns up to 32 pins. Choose
+`transfer_waves` from one to four to qualify a wider candidate set under
+the same limits per wave. Choose `max_matches` from one through the
+candidate limit to keep more matches for caller-side nomination. Each span
+is at most 32 KiB. A complete body is ineligible. The summed selected
+widths across waves for one revision must stay below its body size.
+
+PostgreSQL resolves current proofs and scope in one read-only snapshot and
+matches published literal terms for the qualified ranges. Admission,
+extension and new-interval publication prepare those terms from exact
+source bytes in the same transaction as the span proof. The derived
+record binds the original artifact, revision, body digest, proof, and body
+length. The term policy includes the Unicode version. Nomination reads
+source bounds and proof metadata with no source slice extraction,
+decoding, or hashing. The result reports the logical span widths of the
+available term records as `scanned_bytes`. Exact reopening independently
+checks the body digest and slice bytes. A corrupted source can still be
+nominated through valid published terms. Buddy can use a passage only
+after the selected exact read verifies it.
 
 `complete` describes this requested evidence set. A work or result cap,
-an unavailable proof, or an ineligible range leaves the result incomplete.
-Treat omitted evidence as unexplored and keep the ordinary offers. An
-empty complete result means the authorized ranges searched contained no
-literal match. It says nothing about unpublished text. Integrity failures
-fail the entire search. The logical limits cover candidates and passage
-bytes sent to Core. PostgreSQL storage access, proof metadata queries, and
-physical bytes processed inside the database can exceed those byte counts.
+missing proof or term record, or an ineligible range leaves it incomplete.
+An empty complete result means the qualified published ranges contain no
+literal match. Integrity failures in proof or term metadata refuse the
+search. Omitted evidence stays unexplored.
 
-In a disposable PostgreSQL fixture, two source-only literal matches reopened
-exactly. Search examined 61 passage bytes from a 262,223-byte source in four
-SQL statements including transaction setup. The first measured and repeated
-searches took 4.78 ms and 4.21 ms after fixture setup. These timings cover
-only the Core search on that fixture.
+One fixed disposable PostgreSQL comparison held the candidate scope,
+limits and literal terms constant. It returned the same 432 ordered
+matches across 48 synthetic sources. The preceding slice-read mechanism
+examined 422,796 passage bytes. Prepared terms extracted zero passage
+bytes during nomination. First call time was **27.653 → 22.836 ms** and
+the median of three repeats was **29.612 → 22.370 ms**. Both mechanisms
+ran in the same process with the shared qualification path. These are
+Core component timings. Publication overhead, ordinary writer-ready
+latency and production behavior were outside the comparison.
 
-Buddy owns candidate selection, per-turn budgets, and adoption in the
-ordinary Build, Plan, and Play paths. Verify source-only witnesses, exact
-citation reopening, and zero whole-recap reads before shipping the consumer.
+### Prepare retained passages before consumer cutover
+
+Apply Core migration `0025_native_span_terms` to the target authority.
+Existing authoritative rows and their citation readers retain their
+identities. Use `PostgresNativeSourceEvidenceRepository.prepare_native_span_terms`
+off the request path to prepare retained passage pins. Each call takes
+one space and up to 128 unique exact pins for one active artifact, source
+revision and body digest. The operation verifies the source and each
+proper slice, then writes or refreshes only the derived terms. Repeating
+the same request preserves the existing rows. The operation leaves the
+Graph head, authority epoch and publication receipts untouched. A
+source withdrawal or change requires refreshed authority and exact pins.
+
+Buddy owns candidate ordering, per-turn admission, the Core dependency
+rollout and ordinary Build, Plan and Play proof. Before switching the
+serving reader, prepare the eligible retained pins under the serving
+term policy and verify Q04 and Q09 from actual ordinary offered ranges
+through exact reopen. Compare the same candidate IDs and sizing limits,
+then check anchored skips, useful second hop, and the union of acquired
+recap bytes across all source and Graph reads. Keep full-cohort release
+acceptance with Buddy.
 
 ## Read selected Graph support as an ordered passage batch
 

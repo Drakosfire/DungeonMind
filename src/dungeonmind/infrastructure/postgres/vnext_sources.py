@@ -20,6 +20,7 @@ from dungeonmind.application.vnext.native_source_admission import (
 from dungeonmind.application.vnext.ports import (
     NativeTextSourceSnapshot,
     NativeTextSourceView,
+    StoredNativeSpanTerms,
     StoredNativeTextSource,
     StoredNativeTextSpan,
 )
@@ -83,6 +84,11 @@ from .vnext_knowledge import (
     _read_receipt,
     _read_revision,
     _read_revision_header,
+)
+from .vnext_span_terms import (
+    match_native_span_terms,
+    span_term_binding,
+    store_native_span_terms,
 )
 
 
@@ -852,6 +858,12 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
                         jsonb(proof.model_dump(mode="json")),
                     ),
                 )
+            store_native_span_terms(
+                conn, space_id=request.space_id, admission_id=request.admission_id,
+                artifact_id=parts.artifact.source_artifact_id,
+                content_sha256=parts.revision.content_sha256,
+                body=parts.body_bytes, proofs=parts.span_proofs,
+            )
             if self._after_native_receipt_insert is not None:
                 self._after_native_receipt_insert()
 
@@ -1003,6 +1015,13 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
                     canonical_sha256(receipt.model_dump(mode="json")),
                 ),
             )
+            if plan.verified_body is not None:
+                store_native_span_terms(
+                    conn, space_id=request.space_id, admission_id=request.original_admission_id,
+                    artifact_id=request.source_artifact_id,
+                    content_sha256=request.expected_body_sha256,
+                    body=plan.verified_body, proofs=plan.proofs,
+                )
             if self._after_native_source_insert:
                 self._after_native_source_insert()
             if self._after_native_receipt_insert:
@@ -1112,6 +1131,14 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
                 ).format(sql.Identifier(SCHEMA))
             ).fetchone()["epoch"]
             receipt = make_extension_receipt(plan, epoch, publication)
+            if root_record is None or root_record["body"] is None:
+                raise PersistenceIntegrityError("verified native source root is missing")
+            store_native_span_terms(
+                conn, space_id=request.space_id, admission_id=request.original_admission_id,
+                artifact_id=request.source_artifact_id,
+                content_sha256=request.expected_body_sha256,
+                body=root_record["body"], proofs=plan.proofs,
+            )
             conn.execute(
                 sql.SQL(
                     "INSERT INTO {}.knowledge_native_source_extensions("
@@ -1194,6 +1221,50 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
             )
             return epoch
 
+    def prepare_native_span_terms(
+        self, *, space_id: str, pins: Sequence[NativeTextSpanPin],
+    ) -> int:
+        """Prepare verified retained spans for one exact source revision off the read path."""
+        pins = tuple(pins)
+        if not 0 < len(pins) <= MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS:
+            raise ValueError("term preparation requires one bounded batch of span pins")
+        source = {(p.source_artifact_id, p.source_revision_id, p.content_sha256) for p in pins}
+        if len(source) != 1 or len({pin.span_id for pin in pins}) != len(pins):
+            raise ValueError("term preparation requires unique pins for one exact source")
+        (artifact_id, revision_id, digest), = source
+        keys = tuple((artifact_id, revision_id, pin.span_id) for pin in pins)
+        with self._database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            epoch = conn.execute(
+                "SELECT epoch FROM dungeonmind.knowledge_native_source_authority "
+                "WHERE singleton_id = 1",
+            ).fetchone()
+            if epoch is None:
+                raise PersistenceIntegrityError("native source authority epoch row missing")
+            view = _PostgresNativeTextSourceView(self._database, space_id, epoch["epoch"])
+            records = view._read_native_span_records(keys, include_body=True, connection=conn)
+            first = records[0]
+            if first is None or first.body is None:
+                raise PersistenceIntegrityError("term preparation source is unavailable")
+            proofs = []
+            for record, pin in zip(records, pins, strict=True):
+                if (
+                    record is None or record.artifact.status != "active"
+                    or record.artifact.current_revision_id != revision_id
+                    or not pin.matches(record.proof, record.revision.content_sha256)
+                    or pin.end_byte > first.body_size
+                    or pin.end_byte - pin.start_byte >= first.body_size
+                    or hashlib.sha256(first.body[pin.start_byte:pin.end_byte]).hexdigest()
+                    != pin.slice_sha256
+                ):
+                    raise PersistenceIntegrityError("term preparation differs from the exact pin")
+                proofs.append(record.proof)
+            store_native_span_terms(
+                conn, space_id=space_id, admission_id=first.admission_id,
+                artifact_id=artifact_id, content_sha256=digest, body=first.body, proofs=proofs,
+            )
+        return len(proofs)
+
     def open_native_source_view(self, space_id: str) -> NativeTextSourceView:
         return self._open_native_source_view(space_id)
 
@@ -1231,6 +1302,7 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
 
 @dataclass(frozen=True, slots=True)
 class _NativeSpanRecord:
+    admission_id: str
     artifact: SourceArtifactV3
     revision: SourceRevisionV2
     proof: NativeUtf8SpanProofV1
@@ -1491,7 +1563,7 @@ class _PostgresNativeTextSourceView:
                 for span_id in requested[pair] & proofs.keys():
                     proof, epoch = proofs[span_id]
                     resolved[(*pair, span_id)] = _NativeSpanRecord(
-                        artifact, record["revision"], proof, epoch, record["body"],
+                        admission_id, artifact, record["revision"], proof, epoch, record["body"],
                         row["body_size"],
                     )
         return tuple(resolved.get(key) for key in keys)
@@ -1529,10 +1601,62 @@ class _PostgresNativeTextSourceView:
             [tuple[str, str, str], SourceArtifactV3, SourceRevisionV2, NativeUtf8SpanProofV1],
             bool,
         ],
-        verify_body_digest: bool,
         transfer_waves: int = 1,
     ) -> tuple[tuple[StoredNativeTextSpan, ...], bool]:
-        """Select bounded byte ranges in one source snapshot."""
+        """Select and verify bounded byte ranges in one source snapshot."""
+        with self._database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            waves, complete = self._native_passage_waves(conn, keys, allow, transfer_waves)
+            return tuple(
+                span for wave in waves for span in self._read_span_bytes(
+                    conn, wave, verify_body_digest=True,
+                )
+            ), complete
+
+    def read_native_evidence_terms(
+        self,
+        keys: tuple[tuple[str, str, str], ...],
+        *,
+        allow: Callable[
+            [tuple[str, str, str], SourceArtifactV3, SourceRevisionV2, NativeUtf8SpanProofV1],
+            bool,
+        ],
+        terms: tuple[str, ...],
+        transfer_waves: int = 1,
+    ) -> tuple[tuple[StoredNativeSpanTerms, ...], bool]:
+        """Nominate from published terms in the same authorized passage scope."""
+        with self._database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            waves, complete = self._native_passage_waves(conn, keys, allow, transfer_waves)
+            selected = [item for wave in waves for item in wave]
+            matched_terms = match_native_span_terms(
+                conn, space_id=self._space_id, terms=terms, candidates=[
+                    (record.proof.span_id, span_term_binding(
+                        key[0], record.revision.content_sha256, record.proof, record.body_size,
+                    ))
+                    for key, record in selected
+                ],
+            )
+        rows = tuple(
+            StoredNativeSpanTerms(
+                record.revision.content_sha256, record.proof, record.epoch,
+                record.body_size, matches,
+            )
+            for (_, record), matches in zip(selected, matched_terms, strict=True)
+            if matches is not None
+        )
+        return rows, complete and len(rows) == len(selected)
+
+    def _native_passage_waves(
+        self,
+        conn: Connection[Any],
+        keys: tuple[tuple[str, str, str], ...],
+        allow: Callable[
+            [tuple[str, str, str], SourceArtifactV3, SourceRevisionV2, NativeUtf8SpanProofV1],
+            bool,
+        ],
+        transfer_waves: int,
+    ) -> tuple[list[list[tuple[tuple[str, str, str], _NativeSpanRecord]]], bool]:
         if (
             type(transfer_waves) is not int
             or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES
@@ -1540,53 +1664,47 @@ class _PostgresNativeTextSourceView:
             raise ValueError("invalid native passage transfer wave count")
         if len(keys) > MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS * transfer_waves:
             raise ValueError("native passage batch exceeds its span limit")
-        with self._database.transaction() as conn:
-            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            records = self._read_native_span_records(
-                keys, include_body=False, connection=conn, hash_stored_body=False,
-            )
-            waves = []
-            selected = []
-            source_bytes: dict[tuple[str, str], int] = {}
-            total = 0
-            complete = True
-            for key, record in zip(keys, records, strict=True):
-                if record is None:
+        records = self._read_native_span_records(
+            keys, include_body=False, connection=conn, hash_stored_body=False,
+        )
+        waves = []
+        selected = []
+        source_bytes: dict[tuple[str, str], int] = {}
+        total = 0
+        complete = True
+        for key, record in zip(keys, records, strict=True):
+            if record is None:
+                complete = False
+                continue
+            if not allow(key, record.artifact, record.revision, record.proof):
+                continue
+            proof = record.proof
+            if proof.source_revision_id != key[1] or proof.end_byte > record.body_size:
+                raise PersistenceIntegrityError("native span differs from its source")
+            length = proof.end_byte - proof.start_byte
+            pair = (key[0], key[1])
+            per_source = source_bytes.get(pair, 0) + length
+            if (
+                length > MAX_NATIVE_TEXT_PASSAGE_BYTES
+                or per_source >= record.body_size
+            ):
+                complete = False
+                continue
+            if (
+                len(selected) == MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS
+                or total + length > MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES
+            ):
+                if len(waves) + 1 == transfer_waves:
                     complete = False
                     continue
-                if not allow(key, record.artifact, record.revision, record.proof):
-                    continue
-                proof = record.proof
-                if proof.source_revision_id != key[1] or proof.end_byte > record.body_size:
-                    raise PersistenceIntegrityError("native span differs from its source")
-                length = proof.end_byte - proof.start_byte
-                pair = (key[0], key[1])
-                per_source = source_bytes.get(pair, 0) + length
-                if (
-                    length > MAX_NATIVE_TEXT_PASSAGE_BYTES
-                    or per_source >= record.body_size
-                ):
-                    complete = False
-                    continue
-                if (
-                    len(selected) == MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS
-                    or total + length > MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES
-                ):
-                    if len(waves) + 1 == transfer_waves:
-                        complete = False
-                        continue
-                    waves.append(selected)
-                    selected = []
-                    total = 0
-                source_bytes[pair] = per_source
-                total += length
-                selected.append((key, record))
-            waves.append(selected)
-            return tuple(
-                span for wave in waves for span in self._read_span_bytes(
-                    conn, wave, verify_body_digest=verify_body_digest,
-                )
-            ), complete
+                waves.append(selected)
+                selected = []
+                total = 0
+            source_bytes[pair] = per_source
+            total += length
+            selected.append((key, record))
+        waves.append(selected)
+        return waves, complete
 
     def _read_span_bytes(
         self,

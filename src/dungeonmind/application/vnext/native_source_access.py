@@ -45,6 +45,7 @@ from .model import ParsedKnowledgeRevision
 from .ports import (
     NativeSourceEvidenceRepository,
     NativeTextSourceView,
+    StoredNativeSpanTerms,
     StoredNativeTextSource,
     StoredNativeTextSpan,
 )
@@ -580,24 +581,24 @@ def search_admitted_native_spans(
         raise ValueError("native span search requires 1 to 16 literal terms")
     if any(len(term) > 64 or not re.fullmatch(r"\w+", term) for term in terms):
         raise ValueError("native span search requires word tokens up to 64 characters")
-    requested_terms = {term.casefold() for term in terms}
-    passages, complete = _read_native_evidence_spans(
-        context, evidence_ref_ids[:candidate_limit], verify_body_digest=False,
+    requested_terms = tuple(sorted({term.casefold() for term in terms}))
+    load = getattr(context.source_view, "read_native_evidence_terms", None)
+    scanned: tuple[tuple[NativeTextSpanPin, StoredNativeSpanTerms], ...]
+    scanned, complete = _read_native_evidence_rows(
+        context, evidence_ref_ids[:candidate_limit],
+        load=None if load is None else partial(load, terms=requested_terms),
         transfer_waves=transfer_waves,
     )
-    matches = []
-    for passage in passages:
-        found = requested_terms.intersection(
-            word.casefold() for word in re.findall(r"\w+", passage.text)
-        )
-        if found:
-            matches.append(NativeTextSpanMatch(passage.pin, tuple(sorted(found))))
+    matches = [
+        NativeTextSpanMatch(pin, tuple(sorted(row.matched_terms)))
+        for pin, row in scanned if row.matched_terms
+    ]
     matches.sort(key=lambda match: -len(match.matched_terms))
     return NativeTextSpanSearch(
         context.revision_id, context.source_view.epoch,
         tuple(matches[:max_matches]),
         complete and len(evidence_ref_ids) <= candidate_limit and len(matches) <= max_matches,
-        len(passages), sum(p.pin.end_byte - p.pin.start_byte for p in passages),
+        len(scanned), sum(pin.end_byte - pin.start_byte for pin, _ in scanned),
     )
 
 
@@ -623,22 +624,34 @@ def open_admitted_native_evidence_spans(
         raise ValueError("native passage batch requires nonempty evidence IDs")
     if len(set(evidence_ref_ids)) != len(evidence_ref_ids):
         raise ValueError("native passage batch repeats an evidence ID")
-    passages, complete = _read_native_evidence_spans(
-        context, evidence_ref_ids, verify_body_digest=True, transfer_waves=transfer_waves,
+    scanned: tuple[tuple[NativeTextSpanPin, StoredNativeTextSpan], ...]
+    scanned, complete = _read_native_evidence_rows(
+        context, evidence_ref_ids,
+        load=getattr(context.source_view, "read_native_evidence_spans", None),
+        transfer_waves=transfer_waves,
     )
-    by_id = {passage.pin.evidence_ref_id: passage for passage in passages}
+    by_id = {
+        pin.evidence_ref_id: NativeTextPassage(
+            pin, _verified_native_span_text(context, source), source.authority_epoch,
+            source.body_size,
+        )
+        for pin, source in scanned
+    }
     return NativeTextPassageBatch(
         tuple(by_id.get(identity) for identity in evidence_ref_ids), complete,
     )
 
 
-def _read_native_evidence_spans(
+_StoredSpan = TypeVar("_StoredSpan", StoredNativeTextSpan, StoredNativeSpanTerms)
+
+
+def _read_native_evidence_rows(
     context: NativeTextSourceAccessContext,
     evidence_ref_ids: Sequence[str],
     *,
-    verify_body_digest: bool,
-    transfer_waves: int = 1,
-) -> tuple[tuple[NativeTextPassage, ...], bool]:
+    load: Callable[..., tuple[tuple[_StoredSpan, ...], bool]] | None,
+    transfer_waves: int,
+) -> tuple[tuple[tuple[NativeTextSpanPin, _StoredSpan], ...], bool]:
     evidence_by_key = {}
     evidence_by_id = {}
     for identity in evidence_ref_ids:
@@ -667,18 +680,15 @@ def _read_native_evidence_spans(
             raise NativeTextSourceAccessIntegrityError("published span evidence mismatch")
         return _metadata_allowed(context, evidence, artifact, revision)
 
-    load = getattr(context.source_view, "read_native_evidence_spans", None)
     if load is None:
         raise PersistenceUnavailableError("bounded passage batch unavailable for this source")
     try:
-        scanned: tuple[StoredNativeTextSpan, ...]
-        scanned, complete = load(
-            tuple(evidence_by_key), allow=allow, verify_body_digest=verify_body_digest,
-            transfer_waves=transfer_waves,
-        )
+        scanned, complete = load(tuple(evidence_by_key), allow=allow, transfer_waves=transfer_waves)
     except PersistenceIntegrityError as exc:
         raise NativeTextSourceAccessIntegrityError("native passage batch integrity failed") from exc
-    scanned_bytes = sum(len(source.span_bytes) for source in scanned)
+    scanned_bytes = sum(
+        source.span_proof.end_byte - source.span_proof.start_byte for source in scanned
+    )
     if (
         len(scanned) > len(evidence_by_key)
         or scanned_bytes > MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES * transfer_waves
@@ -695,8 +705,16 @@ def _read_native_evidence_spans(
             proof.source_revision_id, proof.span_id,
         ):
             raise NativeTextSourceAccessIntegrityError("passage batch left its evidence scope")
+        width = proof.end_byte - proof.start_byte
+        if (
+            not 0 <= source.authority_epoch <= context.source_view.epoch
+            or proof.end_byte > source.body_size
+            or not 0 < width < source.body_size
+            or width > MAX_NATIVE_TEXT_PASSAGE_BYTES
+        ):
+            raise NativeTextSourceAccessIntegrityError("passage batch exceeded its span limit")
         seen.add(proof.evidence_ref_id)
-        passages.append(NativeTextPassage(
+        passages.append((
             NativeTextSpanPin(
                 evidence_ref_id=proof.evidence_ref_id, span_id=proof.span_id,
                 source_artifact_id=evidence.source_artifact_id,
@@ -705,9 +723,7 @@ def _read_native_evidence_spans(
                 start_byte=proof.start_byte, end_byte=proof.end_byte,
                 slice_sha256=proof.slice_sha256,
             ),
-            _verified_native_span_text(context, source),
-            source.authority_epoch,
-            source.body_size,
+            source,
         ))
     return tuple(passages), complete
 

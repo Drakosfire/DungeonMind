@@ -408,7 +408,8 @@ def test_native_span_search_nominates_source_only_witnesses_without_opening_bodi
     assert dotted.matches[0].matched_terms == ("İ".casefold(),)
     assert found.scanned_spans == 2
     assert found.scanned_bytes == len((stronger + weaker).encode())
-    assert sum("substring(body_bytes" in sql for sql in statements) == 1
+    assert not any("substring(body_bytes" in sql for sql in statements)
+    assert sum("knowledge_native_span_terms" in sql for sql in statements) == 1
     assert sum("NULL AS body_bytes" in sql for sql in statements) == 1
     assert not any("sha256(a.body_bytes)" in sql for sql in statements)
     started = perf_counter_ns()
@@ -423,6 +424,23 @@ def test_native_span_search_nominates_source_only_witnesses_without_opening_bodi
         assert reopened is not None and reopened.text == text
     miss = search_admitted_native_spans(context, expected, ("unmatched",))
     assert miss.complete and miss.matches == () and miss.scanned_bytes == found.scanned_bytes
+
+    # Prepare an existing proof without changing Graph or source-authority state.
+    exact_pin = found.matches[0].pin
+    with pg.database.transaction() as connection:
+        connection.execute(
+            "DELETE FROM dungeonmind.knowledge_native_span_terms WHERE span_id = %s",
+            (exact_pin.span_id,),
+        )
+    incomplete = search_admitted_native_spans(context, expected, terms)
+    assert not incomplete.complete and incomplete.matches == (found.matches[1],)
+    for _ in range(2):
+        assert repository.prepare_native_span_terms(
+            space_id=genesis.space_id, pins=(exact_pin,),
+        ) == 1
+    assert repository.get_head(genesis.space_id).head_revision_id == receipt.published_revision_id
+    assert repository.open_native_source_view(genesis.space_id).epoch == context.source_view.epoch
+    assert search_admitted_native_spans(context, requested, terms) == found
 
     def corrupt_byte(position):
         with pg.database.transaction() as connection:
@@ -441,12 +459,32 @@ def test_native_span_search_nominates_source_only_witnesses_without_opening_bodi
     with pytest.raises(NativeTextSourceAccessIntegrityError) as full_digest:
         open_admitted_native_span(context, found.matches[0].pin)
     assert full_digest.value.reason == "source record integrity failed"
+    with pytest.raises(PersistenceIntegrityError):
+        repository.prepare_native_span_terms(space_id=genesis.space_id, pins=(exact_pin,))
 
-    # Search fails closed when the selected slice itself changes.
+    # Nomination still uses the published term proof after source byte corruption.
+    # A fresh exact read must refuse either corrupted source.
     corrupt_byte(first)
+    assert search_admitted_native_spans(context, requested, terms) == found
+    with pytest.raises(NativeTextSourceAccessIntegrityError):
+        open_admitted_native_evidence_spans(context, expected)
+
+    # Term proof drift refuses nomination, and missing terms are partial.
+    with pg.database.transaction() as connection:
+        connection.execute(
+            "UPDATE dungeonmind.knowledge_native_span_terms SET terms = ARRAY['tampered'] "
+            "WHERE span_id = %s", (strong.span_id,),
+        )
     with pytest.raises(NativeTextSourceAccessIntegrityError) as corrupt:
         search_admitted_native_spans(context, expected, terms)
-    assert corrupt.value.reason == "bounded source span differs from committed bytes"
+    assert corrupt.value.reason == "native passage batch integrity failed"
+    with pg.database.transaction() as connection:
+        connection.execute(
+            "DELETE FROM dungeonmind.knowledge_native_span_terms WHERE span_id = %s",
+            (strong.span_id,),
+        )
+    partial = search_admitted_native_spans(context, expected, terms)
+    assert not partial.complete and partial.matches == (found.matches[1],)
 
     repository.withdraw_native_source(
         space_id=genesis.space_id, source_artifact_id=receipt.source_artifact_id,
@@ -587,7 +625,8 @@ def test_ordered_native_span_waves_share_proof_and_whole_source_limit(pg, monkey
     assert all(match.matched_terms == ("witness",) for match in nominations.matches)
     assert all(not hasattr(match, "text") for match in nominations.matches)
     assert sum("span_index_matches" in sql for sql in statements) == 1
-    assert sum("substring(body_bytes" in sql for sql in statements) == 2
+    assert sum("knowledge_native_span_terms" in sql for sql in statements) == 1
+    assert not any("substring(body_bytes" in sql for sql in statements)
     assert not any("sha256(a.body_bytes)" in sql for sql in statements)
 
 
