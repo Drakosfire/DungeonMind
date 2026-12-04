@@ -58,6 +58,105 @@ def test_postgres_extension_readers_replay_and_repository_reopen(pg):
     assert access(reopened, domain, root, receipt.bindings[0].evidence_ref_id).status == "available"
 
 
+def test_postgres_extension_reads_historical_links_without_graph_bodies(pg, monkeypatch):
+    from dungeonmind.application.vnext.native_source_extension import (
+        recover_native_source_evidence_extension,
+    )
+
+    repo = repository(pg)
+    domain, profile, _, root = setup_source(repo)
+    middle = publish(repo, domain, profile, extension(repo, root))
+    parent = publish(
+        repo, domain, profile,
+        extension(repo, root, operation="extension:parent", start=9, end=12),
+    )
+    request = extension(repo, root, operation="extension:target", start=16, end=20)
+    middle_id = middle.publication_receipt.published_revision_id
+    parent_id = parent.publication_receipt.published_revision_id
+    execute = Connection.execute
+    revision_reads = []
+
+    def count(connection, query, params=None, **kwargs):
+        statement = query if isinstance(query, str) else query.as_string(connection)
+        if (
+            "knowledge_revisions" in statement
+            and statement.lstrip().startswith("SELECT")
+            and params in ((root.space_id, middle_id), (root.space_id, parent_id))
+        ):
+            columns = statement.split("FROM", 1)[0].replace(",", " ").split()
+            revision_reads.append((params[1], "graph_payload" in columns))
+        return execute(connection, query, params, **kwargs)
+
+    with monkeypatch.context() as trace:
+        trace.setattr(Connection, "execute", count)
+        receipt = publish(repo, domain, profile, request)
+    assert [full for rev, full in revision_reads if rev == middle_id] == [False]
+    assert (parent_id, True) in revision_reads
+    evidence = access(repo, domain, root, receipt.bindings[0].evidence_ref_id)
+    assert evidence.status == "available"
+    assert evidence.span_sha256 == request.spans[0].expected_slice_sha256
+
+    def recover():
+        return recover_native_source_evidence_extension(
+            repository=repo, request=request, domain_contract=domain, semantic_profile=profile
+        )
+
+    assert publish(repo, domain, profile, request) == recover() == receipt
+    with pg.database.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_revisions SET graph_payload = '{}'::jsonb "
+            "WHERE space_id=%s AND revision_id=%s",
+            (root.space_id, middle_id),
+        )
+    with pytest.raises(PersistenceIntegrityError, match="record_fingerprint drift"):
+        recover()
+    with pytest.raises(PersistenceIntegrityError, match="record_fingerprint drift"):
+        publish(repo, domain, profile, request)
+
+    next_request = extension(repo, root, operation="extension:next", start=21, end=24)
+    next_receipt = publish(repo, domain, profile, next_request)
+    next_evidence = access(repo, domain, root, next_receipt.bindings[0].evidence_ref_id)
+    assert next_evidence.span_sha256 == next_request.spans[0].expected_slice_sha256
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("parent_column", "publication parent Graph header drift"),
+        ("parent_envelope", "publication parent Graph header drift"),
+        ("malformed_header", "failed to reconstruct KnowledgeRevision"),
+    ],
+)
+def test_postgres_extension_refuses_historical_link_drift(pg, change, message):
+    repo = repository(pg)
+    domain, profile, _, root = setup_source(repo)
+    middle = publish(repo, domain, profile, extension(repo, root))
+    publish(
+        repo, domain, profile,
+        extension(repo, root, operation="extension:parent", start=9, end=12),
+    )
+    request = extension(repo, root, operation="extension:target", start=16, end=20)
+    assignment = {
+        "parent_column": sql.SQL("parent_revision_id = revision_id"),
+        "parent_envelope": sql.SQL(
+            "parent_revision_id = revision_id, "
+            "revision_payload = jsonb_set(revision_payload, '{parent_revision_id}', "
+            "to_jsonb(revision_id))"
+        ),
+        "malformed_header": sql.SQL("revision_payload = '{}'::jsonb"),
+    }[change]
+    with pg.database.transaction() as conn:
+        conn.execute(
+            sql.SQL("UPDATE dungeonmind.knowledge_revisions SET {} "
+                    "WHERE space_id=%s AND revision_id=%s").format(assignment),
+            (root.space_id, middle.publication_receipt.published_revision_id),
+        )
+    before = snapshot(pg)
+    with pytest.raises(PersistenceIntegrityError, match=message):
+        publish(repo, domain, profile, request)
+    assert snapshot(pg) == before
+
+
 def test_postgres_batch_reads_only_matching_extension_and_preserves_epoch(pg, monkeypatch):
     from dungeonmind.infrastructure.postgres import vnext_sources
 

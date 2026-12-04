@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,7 +14,10 @@ from dungeonmind.contracts.vnext.domain import (
     SemanticProfileDescriptorV2,
     SemanticProfileDescriptorV3,
 )
-from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
+from dungeonmind.contracts.vnext.knowledge import (
+    KnowledgeRevision,
+    PublishKnowledgeRevisionCommand,
+)
 from dungeonmind.contracts.vnext.native_source import (
     GovernedNativeSourceEvidenceExtensionReceiptV1,
     GovernedNativeSourceEvidenceExtensionV1,
@@ -83,6 +86,7 @@ def _require_original_ancestor(
     revision_id: str,
     *,
     verify_envelopes: bool = False,
+    read_ancestor_header: Callable[[str, str], KnowledgeRevision | None] | None = None,
 ) -> None:
     seen = set()
     current = revision_id
@@ -90,19 +94,24 @@ def _require_original_ancestor(
         if current in seen:
             _fail("extension_source_lineage_cycle")
         seen.add(current)
-        stored = repository.get_revision(space_id, current)
+        stored = None
+        if read_ancestor_header is None or verify_envelopes:
+            stored = repository.get_revision(space_id, current)
+            revision = stored.revision if stored is not None else None
+        else:
+            revision = read_ancestor_header(space_id, current)
         if (
-            stored is None
-            or stored.revision.space_id != space_id
-            or stored.revision.graph_schema not in {
+            revision is None
+            or revision.space_id != space_id
+            or revision.graph_schema not in {
                 NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA,
             }
-            or stored.revision.revision_id != current
+            or revision.revision_id != current
         ):
             _fail("extension_source_lineage_missing")
-        if verify_envelopes:
+        if stored is not None and verify_envelopes:
             verify_stored_revision(stored)
-        current = stored.revision.parent_revision_id
+        current = revision.parent_revision_id
         if current is None:
             _fail("extension_original_admission_not_ancestor")
 
@@ -115,6 +124,7 @@ def extension_plan(
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
     audience_labels: Sequence[str],
     registered_intervals: set[tuple[int, int]],
+    read_ancestor_header: Callable[[str, str], KnowledgeRevision | None] | None = None,
 ) -> ExtensionPlan | NativeSourceEvidenceExtensionReceiptV1:
     """Called while the owning repository holds its epoch and publication lock."""
     head = repository.get_head(request.space_id)
@@ -181,6 +191,8 @@ def extension_plan(
         body=body,
         registered_intervals=registered_intervals,
         prior=prior,
+        # A retry is verifying a recorded outcome, so keep its full-history read.
+        read_ancestor_header=read_ancestor_header if prior is None else None,
     )
     if prior is not None:
         verify_extension_receipt(repository, prior, plan)
@@ -200,6 +212,7 @@ def _reconstruct_extension_plan(
     registered_intervals: set[tuple[int, int]],
     prior: NativeSourceEvidenceExtensionReceiptV1 | None,
     verify_envelopes: bool = False,
+    read_ancestor_header: Callable[[str, str], KnowledgeRevision | None] | None = None,
 ) -> ExtensionPlan:
     """Reconstruct immutable intent; only publication revalidates source bytes."""
     parent = repository.get_revision(request.space_id, request.expected_parent_revision_id)
@@ -220,6 +233,7 @@ def _reconstruct_extension_plan(
         root.published_revision_id,
         request.expected_parent_revision_id,
         verify_envelopes=verify_envelopes,
+        read_ancestor_header=read_ancestor_header,
     )
     domain_ref, profile_ref = _descriptor_refs(domain_contract, semantic_profile)
     if (

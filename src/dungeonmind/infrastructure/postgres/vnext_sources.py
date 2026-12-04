@@ -82,6 +82,7 @@ from .vnext_knowledge import (
     _read_publication_receipts,
     _read_receipt,
     _read_revision,
+    _read_revision_header,
 )
 
 
@@ -1070,6 +1071,9 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
                 semantic_profile=semantic_profile,
                 audience_labels=audience_labels,
                 registered_intervals=intervals,
+                read_ancestor_header=lambda space, revision: _read_revision_header(
+                    conn, space, revision
+                ),
             )
             if isinstance(plan, NativeSourceEvidenceExtensionReceiptV1):
                 return plan
