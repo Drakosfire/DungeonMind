@@ -310,8 +310,8 @@ summed selected widths strictly below its body size. The range statement
 hashes each selected source revision once and returns only the selected byte
 substrings and digests. The application verifies length, UTF-8 and each
 committed slice digest. A changed byte outside a selected span fails exact
-acquisition. The lexical nominator shares range selection and does its
-existing slice-only check. These are batch transfer bounds. PostgreSQL
+acquisition. The lexical nominator reads publication-derived terms and
+shares metadata admission. These are batch transfer bounds. PostgreSQL
 still processes the selected sources' stored bytes to check their digests.
 
 An already-granted selection can opt in to up to four `transfer_waves`.
@@ -327,6 +327,25 @@ Each opened passage also carries `source_body_size`, the byte length from
 the same verified source view. A consumer can bind a published partial
 passage and enforce a source-wide byte limit without reopening the body.
 Exact single reopens and the ordered batch report the same length.
+
+### Reserve bytes across ordinary read batches
+
+The optional `reserve_transfer` keyword receives the admitted artifact,
+revision, exact span proof and verified full body size. PostgreSQL calls
+it in caller order after authority and wave admission, and before the
+selected byte query. Returning false leaves that position empty and makes
+the batch incomplete. Remaining allowed positions keep their order. A
+reservation stands if reading the selected bytes later fails, so retries
+cannot regain capacity for a possibly attempted read. The callback is
+host-owned and runs inside the read transaction. Keep it in memory and
+avoid I/O.
+
+Buddy owns the lifetime and policy of the shared attempt counter across
+Graph and corpus reads. Core enforces that decision before transfer in
+the same snapshot, with no extra metadata fetch. Term-only nominations
+and historical citation reopening retain their existing paths. The
+boundary adds no schema or rollout dependency beyond the consumer pin.
+
 
 The owned PostgreSQL fixture returned the same three ordered spans from two
 source revisions, with 61 passage bytes transferred versus 524,369 body

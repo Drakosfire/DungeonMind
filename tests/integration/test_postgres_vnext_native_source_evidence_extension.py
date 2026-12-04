@@ -11,6 +11,7 @@ from dungeonmind.application.vnext.errors import (
     NativeTextSourceAdmissionIntegrityError,
 )
 from dungeonmind.application.vnext.native_source_access import (
+    open_admitted_native_evidence_spans,
     open_admitted_native_span,
     open_native_text_source_access_context,
     search_admitted_native_spans,
@@ -71,6 +72,74 @@ def test_postgres_extension_readers_replay_and_repository_reopen(pg):
     assert result.complete and len(result.matches) == 1
     passage = open_admitted_native_span(context, result.matches[0].pin)
     assert passage is not None and passage.text == "quiet "
+
+
+def test_postgres_passage_reservation_refuses_before_byte_transfer(pg, monkeypatch):
+    repo = repository(pg)
+    domain, profile, _, root = setup_source(repo)
+    first = publish(repo, domain, profile, extension(repo, root))
+    second = publish(
+        repo, domain, profile, extension(repo, root, operation="extension:second", start=9, end=12),
+    )
+    refs = (first.bindings[0].evidence_ref_id, second.bindings[0].evidence_ref_id)
+    context = open_native_text_source_access_context(
+        repository=repo, space_id=root.space_id,
+        revision_id=second.publication_receipt.published_revision_id, domain_contract=domain,
+    )
+    view_type = type(context.source_view)
+    read_bytes = view_type._read_span_bytes
+    transferred = []
+
+    def observe(self, conn, selected, **kwargs):
+        transferred.extend(record.proof.evidence_ref_id for _, record in selected)
+        return read_bytes(self, conn, selected, **kwargs)
+
+    monkeypatch.setattr(view_type, "_read_span_bytes", observe)
+    reserved = []
+
+    def reserve(artifact, revision, proof, body_size):
+        assert (artifact.source_artifact_id, revision.source_revision_id) == (
+            root.source_artifact_id, root.source_revision_id,
+        )
+        assert body_size > proof.end_byte
+        reserved.append(proof.evidence_ref_id)
+        return len(reserved) == 1
+
+    allowed = open_admitted_native_evidence_spans(context, refs[:1], reserve_transfer=reserve)
+    partial = open_admitted_native_evidence_spans(context, refs[1:], reserve_transfer=reserve)
+    assert allowed.complete and allowed.passages[0].text == "quiet "
+    assert not partial.complete and partial.passages == (None,)
+    assert reserved == list(refs) and transferred == list(refs[:1])
+
+    # A distinct result slot remains visible after the refusal. A historical
+    # reopen uses its exact citation proof independently of this read budget.
+    reserved.clear()
+    partial = open_admitted_native_evidence_spans(context, refs, reserve_transfer=reserve)
+    assert partial.passages == (allowed.passages[0], None)
+    assert not partial.complete and transferred == [refs[0], refs[0]]
+    whole = open_admitted_native_evidence_spans(context, refs)
+    assert whole.complete and whole.passages[1] is not None
+    assert reserved == list(refs)
+
+    reserved.clear()
+    partial = open_admitted_native_evidence_spans(
+        context, refs, reserve_transfer=lambda *args: not reserve(*args),
+    )
+    assert not partial.complete and partial.passages == (None, whole.passages[1])
+    assert transferred[-3:] == [refs[0], refs[1], refs[1]] and reserved == list(refs)
+
+    def fail_transfer(*_args, **_kwargs):
+        raise RuntimeError("injected byte transfer failure")
+
+    reserved.clear()
+    with monkeypatch.context() as fail:
+        fail.setattr(view_type, "_read_span_bytes", fail_transfer)
+        with pytest.raises(RuntimeError, match="injected byte transfer failure"):
+            open_admitted_native_evidence_spans(context, refs[:1], reserve_transfer=reserve)
+    retry = open_admitted_native_evidence_spans(context, refs[:1], reserve_transfer=reserve)
+    assert not retry.complete and retry.passages == (None,)
+    assert reserved == [refs[0], refs[0]]
+    assert transferred[-3:] == [refs[0], refs[1], refs[1]]
 
 
 def test_postgres_extension_reads_historical_links_without_graph_bodies(pg, monkeypatch):
