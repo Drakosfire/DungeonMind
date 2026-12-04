@@ -40,6 +40,7 @@ from dungeonmind.contracts.vnext.native_source import (
     MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES,
     MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS,
     MAX_NATIVE_TEXT_PASSAGE_BYTES,
+    MAX_NATIVE_TEXT_PASSAGE_WAVES,
     GovernedNativeSourceEvidenceExtensionReceiptV1,
     NativeSourceAdmissionReceiptV1,
     NativeSourceEvidenceExtensionReceiptV1,
@@ -1525,15 +1526,19 @@ class _PostgresNativeTextSourceView:
             bool,
         ],
         verify_body_digest: bool,
+        transfer_waves: int = 1,
     ) -> tuple[tuple[StoredNativeTextSpan, ...], bool]:
         """Select bounded byte ranges in one source snapshot."""
-        if len(keys) > MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS:
+        if type(transfer_waves) is not int or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES:
+            raise ValueError("invalid native passage transfer wave count")
+        if len(keys) > MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS * transfer_waves:
             raise ValueError("native passage batch exceeds its span limit")
         with self._database.transaction() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             records = self._read_native_span_records(
                 keys, include_body=False, connection=conn, hash_stored_body=False,
             )
+            waves = []
             selected = []
             source_bytes: dict[tuple[str, str], int] = {}
             total = 0
@@ -1553,15 +1558,27 @@ class _PostgresNativeTextSourceView:
                 if (
                     length > MAX_NATIVE_TEXT_PASSAGE_BYTES
                     or per_source >= record.body_size
-                    or total + length > MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES
                 ):
                     complete = False
                     continue
+                if (
+                    len(selected) == MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS
+                    or total + length > MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES
+                ):
+                    if len(waves) + 1 == transfer_waves:
+                        complete = False
+                        continue
+                    waves.append(selected)
+                    selected = []
+                    total = 0
                 source_bytes[pair] = per_source
                 total += length
                 selected.append((key, record))
-            return self._read_span_bytes(
-                conn, selected, verify_body_digest=verify_body_digest,
+            waves.append(selected)
+            return tuple(
+                span for wave in waves for span in self._read_span_bytes(
+                    conn, wave, verify_body_digest=verify_body_digest,
+                )
             ), complete
 
     def _read_span_bytes(

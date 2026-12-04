@@ -21,6 +21,7 @@ from dungeonmind.contracts.vnext.native_source import (
     MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES,
     MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS,
     MAX_NATIVE_TEXT_PASSAGE_BYTES,
+    MAX_NATIVE_TEXT_PASSAGE_WAVES,
     NativeTextSourceAccessV1,
     NativeTextSourceOriginV1,
     NativeTextSpanPin,
@@ -589,15 +590,19 @@ def search_admitted_native_spans(
 def open_admitted_native_evidence_spans(
     context: NativeTextSourceAccessContext,
     evidence_ref_ids: Sequence[str],
+    *,
+    transfer_waves: int = 1,
 ) -> NativeTextPassageBatch:
     """Open proper published spans by unique evidence IDs in caller order.
 
     Unavailable entries contain no text. A storage integrity error refuses
     the call. A scope or transfer limit can leave the result incomplete.
     """
+    if type(transfer_waves) is not int or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES:
+        raise ValueError("invalid native passage transfer wave count")
     if (
         isinstance(evidence_ref_ids, str)
-        or len(evidence_ref_ids) > MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS
+        or len(evidence_ref_ids) > MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS * transfer_waves
     ):
         raise ValueError("native passage batch exceeds its span limit")
     if any(not isinstance(identity, str) or not identity.strip() for identity in evidence_ref_ids):
@@ -605,7 +610,7 @@ def open_admitted_native_evidence_spans(
     if len(set(evidence_ref_ids)) != len(evidence_ref_ids):
         raise ValueError("native passage batch repeats an evidence ID")
     passages, complete = _read_native_evidence_spans(
-        context, evidence_ref_ids, verify_body_digest=True,
+        context, evidence_ref_ids, verify_body_digest=True, transfer_waves=transfer_waves,
     )
     by_id = {passage.pin.evidence_ref_id: passage for passage in passages}
     return NativeTextPassageBatch(
@@ -618,6 +623,7 @@ def _read_native_evidence_spans(
     evidence_ref_ids: Sequence[str],
     *,
     verify_body_digest: bool,
+    transfer_waves: int = 1,
 ) -> tuple[tuple[NativeTextPassage, ...], bool]:
     evidence_by_key = {}
     evidence_by_id = {}
@@ -654,12 +660,14 @@ def _read_native_evidence_spans(
         scanned: tuple[StoredNativeTextSpan, ...]
         scanned, complete = load(
             tuple(evidence_by_key), allow=allow, verify_body_digest=verify_body_digest,
+            transfer_waves=transfer_waves,
         )
     except PersistenceIntegrityError as exc:
         raise NativeTextSourceAccessIntegrityError("native passage batch integrity failed") from exc
     scanned_bytes = sum(len(source.span_bytes) for source in scanned)
     if (
-        len(scanned) > len(evidence_by_key) or scanned_bytes > MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES
+        len(scanned) > len(evidence_by_key)
+        or scanned_bytes > MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES * transfer_waves
     ):
         raise NativeTextSourceAccessIntegrityError("native passage batch exceeded its scan limit")
     passages = []

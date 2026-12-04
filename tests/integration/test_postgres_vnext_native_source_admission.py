@@ -498,6 +498,65 @@ def test_native_span_search_bounds_bytes_and_result_count(pg, width):
     assert batch.passages[scanned:] == (None,) * (count - scanned)
 
 
+def test_ordered_native_span_waves_share_proof_and_whole_source_limit(pg, monkeypatch):
+    from psycopg import Connection
+
+    repository = _repository(pg)
+    domain, profile, genesis = _init(repository)
+    receipt = genesis
+    width = MAX_NATIVE_TEXT_PASSAGE_BYTES
+    fragment = "w" * width
+    slice_digest = sha256(fragment.encode()).hexdigest()
+    refs = []
+    for index, (count, tail) in enumerate(((9, ""), (1, "unselected tail"))):
+        request = _request(
+            space_id=genesis.space_id, parent_revision_id=receipt.published_revision_id,
+            body=fragment * count + tail,
+        )
+        receipt = publish_native_text_source_evidence(
+            repository=repository, domain_contract=domain, semantic_profile=profile,
+            request=request.model_copy(update={
+                "admission_id": f"admission:transfer-wave-{index}",
+                "spans": [NativeTextEvidenceSpanRequestV1(
+                    client_ref=f"span-{position}", evidence_role="support",
+                    start_byte=width * position, end_byte=width * (position + 1),
+                    expected_slice_sha256=slice_digest,
+                ) for position in range(count)],
+            }),
+        )
+        refs.append(tuple(binding.evidence_ref_id for binding in receipt.bindings))
+
+    context = open_native_text_source_access_context(
+        repository=repository, space_id=genesis.space_id,
+        revision_id=receipt.published_revision_id, domain_contract=domain,
+    )
+    first, later = refs
+    ordered = (*first[:8], *later, first[-1])
+    batch = open_admitted_native_evidence_spans(context, ordered)
+    assert not batch.complete and batch.passages[8:] == (None, None)
+
+    execute = Connection.execute
+    statements = []
+
+    def record(connection, query, *args, **kwargs):
+        statements.append(query if isinstance(query, str) else query.as_string(connection))
+        return execute(connection, query, *args, **kwargs)
+
+    with monkeypatch.context() as capture:
+        capture.setattr(Connection, "execute", record)
+        with pytest.raises(ValueError, match="wave count"):
+            open_admitted_native_evidence_spans(context, ordered, transfer_waves=5)
+        assert not statements
+        expanded = open_admitted_native_evidence_spans(context, ordered, transfer_waves=2)
+
+    assert sum("span_index_matches" in sql for sql in statements) == 1
+    assert sum("substring(body_bytes" in sql for sql in statements) == 2
+    assert not expanded.complete and expanded.passages[-1] is None
+    assert expanded.passages[:8] == batch.passages[:8]
+    assert tuple(p.pin.evidence_ref_id for p in expanded.passages[:-1]) == ordered[:-1]
+    assert open_admitted_native_span(context, expanded.passages[8].pin) == expanded.passages[8]
+
+
 def test_postgres_commits_exact_source_and_replays_after_descendant(pg, monkeypatch):
     from psycopg import Connection
 
