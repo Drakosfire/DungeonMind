@@ -3,17 +3,21 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from hashlib import sha256
+from time import perf_counter_ns
 
 import pytest
 
 from dungeonmind.application.vnext.errors import (
     KnowledgePublicationOutcomeUnknownError,
     KnowledgeStaleParentRevisionError,
+    NativeTextSourceAccessIntegrityError,
 )
 from dungeonmind.application.vnext.initialization import initialize_empty_knowledge_space
 from dungeonmind.application.vnext.native_source_access import (
     NativeTextSourceMembership,
     list_admitted_native_text_sources,
+    open_admitted_native_span,
     open_admitted_native_text,
     open_admitted_native_text_batch,
     open_native_text_source_access_context,
@@ -24,6 +28,11 @@ from dungeonmind.application.vnext.native_source_admission import (
     publish_native_text_source_evidence,
 )
 from dungeonmind.contracts.vnext.common import LabelsAnyVisibility
+from dungeonmind.contracts.vnext.native_source import (
+    MAX_NATIVE_TEXT_PASSAGE_BYTES,
+    NativeTextEvidenceSpanRequestV1,
+    NativeTextSpanPin,
+)
 from dungeonmind.domain.errors import PersistenceIntegrityError, PersistenceUnavailableError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres.selective_native_sources import (
@@ -69,6 +78,130 @@ def _init(repository, *, visibility_labels=None):
         semantic_profile=profile,
     )
     return domain, profile, receipt
+
+
+@pytest.mark.parametrize("padding", [128, 262_144])
+def test_postgres_reopens_only_exact_authorized_span(pg, monkeypatch, padding, record_property):
+    from psycopg import Connection
+
+    repository = _repository(pg)
+    label = "test.visibility:gm"
+    domain, profile, genesis = _init(repository, visibility_labels=[label])
+    selected = "Éphanna opened the gate — twice."
+    prefix = "One session earlier.\r\n"
+    start = len(prefix.encode("utf-8"))
+    raw = selected.encode("utf-8")
+    request = _request(
+        space_id=genesis.space_id,
+        parent_revision_id=genesis.published_revision_id,
+        body=prefix + selected + "\r\n" + "x" * padding,
+        visibility=LabelsAnyVisibility(kind="labels_any", labels=[label]),
+    )
+    end = start + len(raw)
+    slice_digest = sha256(raw).hexdigest()
+    request = request.model_copy(update={
+        "spans": [*request.spans, NativeTextEvidenceSpanRequestV1(
+            client_ref="selected", evidence_role="support",
+            start_byte=start, end_byte=end, expected_slice_sha256=slice_digest,
+        )],
+    })
+    receipt = publish_native_text_source_evidence(
+        repository=repository, request=request, domain_contract=domain, semantic_profile=profile,
+    )
+    context_args = dict(
+        repository=repository, space_id=genesis.space_id,
+        revision_id=receipt.published_revision_id, domain_contract=domain,
+    )
+    context = open_native_text_source_access_context(**context_args, audience_labels=[label])
+    hidden = open_native_text_source_access_context(**context_args)
+    full, passage = receipt.bindings
+    pin = NativeTextSpanPin(
+        evidence_ref_id=passage.evidence_ref_id,
+        source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+        content_sha256=request.expected_body_sha256,
+        span_id=passage.span_id,
+        start_byte=start, end_byte=end, slice_sha256=slice_digest,
+    )
+    statements = []
+    execute = Connection.execute
+
+    def record(connection, query, *args, **kwargs):
+        statements.append(query if isinstance(query, str) else query.as_string(connection))
+        return execute(connection, query, *args, **kwargs)
+
+    with monkeypatch.context() as capture:
+        capture.setattr(Connection, "execute", record)
+        assert open_admitted_native_span(hidden, pin) is None
+        assert not any("substring(body_bytes" in sql for sql in statements)
+        statements.clear()
+        assert open_admitted_native_span(context, pin.model_copy(update={
+            "end_byte": start + MAX_NATIVE_TEXT_PASSAGE_BYTES + 1,
+        })) is None
+        assert not statements
+        for wrong in (
+            {"source_revision_id": "source-revision:foreign"},
+            {"content_sha256": "0" * 64},
+            {"start_byte": start + 1},
+            {"slice_sha256": "0" * 64},
+            {"span_id": "span:foreign"},
+        ):
+            assert open_admitted_native_span(context, pin.model_copy(update=wrong)) is None
+        if padding == 128:
+            full_pin = pin.model_copy(update={
+                "span_id": full.span_id, "evidence_ref_id": full.evidence_ref_id,
+                "start_byte": 0, "end_byte": len(request.body_text.encode("utf-8")),
+                "slice_sha256": request.expected_body_sha256,
+            })
+            assert open_admitted_native_span(context, full_pin) is None
+        assert not any("substring(body_bytes" in sql for sql in statements)
+        statements.clear()
+        started = perf_counter_ns()
+        reopened = open_admitted_native_span(context, pin)
+        first_ms = (perf_counter_ns() - started) / 1_000_000
+
+    assert reopened is not None
+    assert reopened.pin == pin and reopened.text == selected
+    assert reopened.source_authority_epoch == context.source_view.epoch
+    assert sum("NULL AS body_bytes" in sql for sql in statements) == 1
+    assert sum("substring(body_bytes" in sql for sql in statements) == 1
+    assert not any("a.body_bytes,\n" in sql for sql in statements)
+    started = perf_counter_ns()
+    assert open_admitted_native_span(context, pin) == reopened
+    repeat_ms = (perf_counter_ns() - started) / 1_000_000
+    record_property("passage_bytes", len(raw))
+    record_property("body_bytes", len(request.body_text.encode("utf-8")))
+    record_property("passage_sql_statements", len(statements))
+    record_property("passage_first_ms", first_ms)
+    record_property("passage_repeat_ms", repeat_ms)
+
+    if padding == 128:
+        repository.withdraw_native_source(
+            space_id=genesis.space_id, source_artifact_id=receipt.source_artifact_id,
+            source_revision_id=receipt.source_revision_id,
+        )
+        refreshed = refresh_native_text_source_access_context(
+            repository=repository, context=context,
+        )
+        assert open_admitted_native_span(refreshed, pin) is None
+    else:
+        # Change an unselected byte. The range digest still matches, but the
+        # source revision as a whole no longer qualifies for any read.
+        with pg.database.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE dungeonmind.knowledge_native_source_admissions
+                SET body_bytes = set_byte(body_bytes, 0, 90)
+                WHERE space_id = %s AND source_revision_id = %s
+                """,
+                (genesis.space_id, receipt.source_revision_id),
+            )
+        with monkeypatch.context() as capture:
+            capture.setattr(Connection, "execute", record)
+            statements.clear()
+            with pytest.raises(NativeTextSourceAccessIntegrityError):
+                open_admitted_native_span(context, pin)
+        assert not any("substring(body_bytes" in sql for sql in statements)
 
 
 def test_postgres_commits_exact_source_and_replays_after_descendant(pg, monkeypatch):
