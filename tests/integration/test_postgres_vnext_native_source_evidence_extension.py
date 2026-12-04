@@ -121,6 +121,26 @@ def test_postgres_passage_reservation_refuses_before_byte_transfer(pg, monkeypat
     assert whole.complete and whole.passages[1] is not None
     assert reserved == list(refs)
 
+    reserved.clear()
+    partial = open_admitted_native_evidence_spans(
+        context, refs, reserve_transfer=lambda *args: not reserve(*args),
+    )
+    assert not partial.complete and partial.passages == (None, whole.passages[1])
+    assert transferred[-3:] == [refs[0], refs[1], refs[1]] and reserved == list(refs)
+
+    def fail_transfer(*_args, **_kwargs):
+        raise RuntimeError("injected byte transfer failure")
+
+    reserved.clear()
+    with monkeypatch.context() as fail:
+        fail.setattr(view_type, "_read_span_bytes", fail_transfer)
+        with pytest.raises(RuntimeError, match="injected byte transfer failure"):
+            open_admitted_native_evidence_spans(context, refs[:1], reserve_transfer=reserve)
+    retry = open_admitted_native_evidence_spans(context, refs[:1], reserve_transfer=reserve)
+    assert not retry.complete and retry.passages == (None,)
+    assert reserved == [refs[0], refs[0]]
+    assert transferred[-3:] == [refs[0], refs[1], refs[1]]
+
 
 def test_postgres_extension_reads_historical_links_without_graph_bodies(pg, monkeypatch):
     from dungeonmind.application.vnext.native_source_extension import (
