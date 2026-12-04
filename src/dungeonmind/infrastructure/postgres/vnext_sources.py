@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +21,7 @@ from dungeonmind.application.vnext.ports import (
     NativeTextSourceSnapshot,
     NativeTextSourceView,
     StoredNativeTextSource,
+    StoredNativeTextSpan,
 )
 from dungeonmind.application.vnext.provenance import (
     KnowledgeProvenanceSnapshot,
@@ -36,6 +37,7 @@ from dungeonmind.contracts.vnext.knowledge import (
     PublishKnowledgeRevisionCommand,
 )
 from dungeonmind.contracts.vnext.native_source import (
+    MAX_NATIVE_TEXT_PASSAGE_BYTES,
     GovernedNativeSourceEvidenceExtensionReceiptV1,
     NativeSourceAdmissionReceiptV1,
     NativeSourceEvidenceExtensionReceiptV1,
@@ -43,6 +45,7 @@ from dungeonmind.contracts.vnext.native_source import (
     NativeTextSourceAdmissionBindingV1,
     NativeTextSourceAdmissionV1,
     NativeTextSourceOriginV1,
+    NativeTextSpanPin,
     NativeUtf8SpanProofV1,
 )
 from dungeonmind.contracts.vnext.native_source_publication import (
@@ -1390,6 +1393,7 @@ class _PostgresNativeTextSourceView:
 
     def _read_native_span_records(
         self, keys: Sequence[tuple[str, str, str]], *, include_body: bool,
+        connection: Connection[Any] | None = None,
     ) -> tuple[_NativeSpanRecord | None, ...]:
         if not keys:
             return ()
@@ -1398,7 +1402,10 @@ class _PostgresNativeTextSourceView:
             requested.setdefault((artifact_id, revision_id), set()).add(span_id)
 
         resolved = {}
-        with self._database.transaction() as conn:
+        transaction = (
+            self._database.transaction() if connection is None else nullcontext(connection)
+        )
+        with transaction as conn:
             rows = conn.execute(
                 sql.SQL("""
                 SELECT a.space_id, a.admission_id, a.command_sha256, a.source_authority_epoch,
@@ -1475,6 +1482,44 @@ class _PostgresNativeTextSourceView:
                         row["body_size"],
                     )
         return tuple(resolved.get(key) for key in keys)
+
+    def get_native_text_span(
+        self,
+        pin: NativeTextSpanPin,
+        *,
+        allow: Callable[[SourceArtifactV3, SourceRevisionV2], bool],
+    ) -> StoredNativeTextSpan | None:
+        """Keep the verified metadata and the selected bytes in one read snapshot."""
+        length = pin.end_byte - pin.start_byte
+        if not 0 < length <= MAX_NATIVE_TEXT_PASSAGE_BYTES:
+            return None
+        key = (pin.source_artifact_id, pin.source_revision_id, pin.span_id)
+        with self._database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            record, = self._read_native_span_records((key,), include_body=False, connection=conn)
+            if record is None or not allow(record.artifact, record.revision):
+                return None
+            if record.proof.end_byte > record.body_size:
+                raise PersistenceIntegrityError("native source span exceeds verified body bounds")
+            if length >= record.body_size or not pin.matches(
+                record.proof, record.revision.content_sha256,
+            ):
+                return None
+            row = conn.execute(
+                """
+                SELECT substring(body_bytes FROM %s FOR %s) AS span_bytes
+                FROM dungeonmind.knowledge_native_source_admissions
+                WHERE space_id = %s AND source_artifact_id = %s
+                  AND source_revision_id = %s AND source_authority_epoch <= %s
+                """,
+                (pin.start_byte + 1, length, self._space_id, *key[:2], self._epoch),
+            ).fetchone()
+            if row is None:
+                raise PersistenceIntegrityError("verified native source span disappeared")
+            return StoredNativeTextSpan(
+                record.revision.content_sha256, bytes(row["span_bytes"]),
+                record.proof, record.epoch, record.body_size,
+            )
 
     def _read_additional_spans(
         self,

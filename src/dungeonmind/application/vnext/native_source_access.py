@@ -14,8 +14,10 @@ from dungeonmind.contracts.semantic_profile import SemanticProfileRef
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor, DomainContractRef
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
 from dungeonmind.contracts.vnext.native_source import (
+    MAX_NATIVE_TEXT_PASSAGE_BYTES,
     NativeTextSourceAccessV1,
     NativeTextSourceOriginV1,
+    NativeTextSpanPin,
 )
 from dungeonmind.contracts.vnext.source import SourceArtifactV3, SourceRevisionV2
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
@@ -32,7 +34,12 @@ from .errors import KnowledgeReadContextIntegrityError, NativeTextSourceAccessIn
 from .frozen_json import FrozenDict
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
 from .model import ParsedKnowledgeRevision
-from .ports import NativeSourceEvidenceRepository, NativeTextSourceView, StoredNativeTextSource
+from .ports import (
+    NativeSourceEvidenceRepository,
+    NativeTextSourceView,
+    StoredNativeTextSource,
+    StoredNativeTextSpan,
+)
 from .records import (
     ParsedDomainContractRef,
     ParsedEvidenceRef,
@@ -79,6 +86,15 @@ class NativeTextSourceAccessContext(Generic[_MembershipT]):
     audience_labels: frozenset[str]
     declared_visibility_labels: frozenset[str]
     source_annotation_schemas: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class NativeTextPassage:
+    """Exact text for one published span, excluding the rest of the source."""
+
+    pin: NativeTextSpanPin
+    text: str
+    source_authority_epoch: int
 
 
 class NativeParsedRevisionCache:
@@ -453,6 +469,49 @@ def list_admitted_native_text_sources(
 
 def _unavailable() -> NativeTextSourceAccessV1:
     return NativeTextSourceAccessV1(status="unavailable")
+
+
+def open_admitted_native_span(
+    context: NativeTextSourceAccessContext,
+    pin: NativeTextSpanPin,
+) -> NativeTextPassage | None:
+    """Reopen just one selected, authorized span in the pinned source view."""
+    length = pin.end_byte - pin.start_byte
+    if not 0 < length <= MAX_NATIVE_TEXT_PASSAGE_BYTES:
+        return None
+    evidence = context.parsed.get_evidence(pin.evidence_ref_id)
+    if evidence is None or not _eligible_evidence(context, evidence) or (
+        evidence.source_artifact_id, evidence.source_revision_id, evidence.source_span_ref_id
+    ) != (pin.source_artifact_id, pin.source_revision_id, pin.span_id):
+        return None
+
+    load = getattr(context.source_view, "get_native_text_span", None)
+    if load is None:
+        raise PersistenceUnavailableError("bounded native span reads unavailable for this source")
+    try:
+        source: StoredNativeTextSpan | None = load(
+            pin, allow=partial(_metadata_allowed, context, evidence),
+        )
+    except PersistenceIntegrityError as exc:
+        raise NativeTextSourceAccessIntegrityError("source record integrity failed") from exc
+    if source is None:
+        return None
+    if (
+        not pin.matches(source.span_proof, source.content_sha256)
+        or not 0 <= source.authority_epoch <= context.source_view.epoch
+        or pin.end_byte > source.body_size
+        or len(source.span_bytes) != length
+        or len(source.span_bytes) >= source.body_size
+        or hashlib.sha256(source.span_bytes).hexdigest() != pin.slice_sha256
+    ):
+        raise NativeTextSourceAccessIntegrityError(
+            "bounded source span differs from committed bytes"
+        )
+    try:
+        text = source.span_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise NativeTextSourceAccessIntegrityError("span is not valid UTF-8") from exc
+    return NativeTextPassage(pin, text, source.authority_epoch)
 
 
 def open_admitted_native_text(

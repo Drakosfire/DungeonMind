@@ -81,10 +81,12 @@ from .model import (
     compute_semantic_digest,
 )
 from .native_source_access import (
+    NativeTextPassage,
     NativeTextSourceAccessContext,
     NativeTextSourceCatalog,
     NativeTextSourceMetadata,
     list_admitted_native_text_sources,
+    open_admitted_native_span,
     open_admitted_native_text,
     open_admitted_native_text_batch,
     open_native_text_source_access_context,
@@ -210,6 +212,7 @@ __all__ = [
     "KnowledgeReadContextIntegrityError",
     "KnowledgeSpaceProvisioningConflictError",
     "KnowledgeStaleParentRevisionError",
+    "NativeTextPassage",
     "NativeTextSourceAccessContext",
     "NativeTextSourceAccessIntegrityError",
     "NativeTextSourceAdmissionIntegrityError",
@@ -273,6 +276,7 @@ __all__ = [
     "initialize_empty_knowledge_space",
     "list_admitted_native_text_sources",
     "materialize_governed_revision",
+    "open_admitted_native_span",
     "open_admitted_native_text",
     "open_admitted_native_text_batch",
     "open_native_text_source_access_context",
