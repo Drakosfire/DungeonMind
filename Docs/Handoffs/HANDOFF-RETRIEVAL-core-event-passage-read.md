@@ -285,6 +285,15 @@ acquisition. The lexical nominator shares range selection and does its
 existing slice-only check. These are batch transfer bounds. PostgreSQL
 still processes the selected sources' stored bytes to check their digests.
 
+An already-granted selection can opt in to up to four `transfer_waves`.
+Each wave reads up to 128 spans and 256 KiB. The request admits up to 128
+unique IDs per requested wave and checks their published proofs in one
+snapshot. It fills waves from those checked widths in caller order. The
+per-source total is shared across waves and stays strictly below the body
+size. The aggregate caps are 512 input IDs and 1 MiB of returned spans.
+Anything omitted when a cap is reached is unexplored. Keep the verified
+positions in their original order. The lexical reader uses one wave.
+
 The owned PostgreSQL fixture returned the same three ordered spans from two
 source revisions, with 61 passage bytes transferred versus 524,369 body
 bytes in the existing batch reader. It took four SQL statements including
