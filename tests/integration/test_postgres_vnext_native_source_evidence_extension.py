@@ -8,6 +8,7 @@ from psycopg import Connection, sql
 from dungeonmind.application.vnext.errors import (
     KnowledgePublicationOutcomeUnknownError,
     KnowledgeStaleParentRevisionError,
+    NativeTextSourceAccessIntegrityError,
     NativeTextSourceAdmissionIntegrityError,
 )
 from dungeonmind.application.vnext.native_source_access import (
@@ -140,6 +141,104 @@ def test_postgres_passage_reservation_refuses_before_byte_transfer(pg, monkeypat
     assert not retry.complete and retry.passages == (None,)
     assert reserved == [refs[0], refs[0]]
     assert transferred[-3:] == [refs[0], refs[1], refs[1]]
+
+
+def test_postgres_reuses_contained_bytes_under_current_exact_passage_checks(pg, monkeypatch):
+    from dungeonmind.infrastructure.postgres import vnext_sources
+
+    repo = repository(pg)
+    domain, profile, _, root = setup_source(repo, private=True)
+    audience = ("role:gm",)
+    wide = publish(
+        repo, domain, profile, extension(repo, root, operation="extension:wide", start=2, end=12),
+        audience=audience,
+    )
+    first = publish(repo, domain, profile, extension(repo, root), audience=audience)
+    second = publish(
+        repo, domain, profile, extension(repo, root, operation="extension:second", start=9, end=12),
+        audience=audience,
+    )
+    refs = (first.bindings[0].evidence_ref_id, second.bindings[0].evidence_ref_id)
+    arguments = dict(
+        repository=repo, space_id=root.space_id,
+        revision_id=second.publication_receipt.published_revision_id, domain_contract=domain,
+    )
+    context = open_native_text_source_access_context(**arguments, audience_labels=audience)
+    reference = open_admitted_native_evidence_spans(context, refs)
+    original, = open_admitted_native_evidence_spans(
+        context, (wide.bindings[0].evidence_ref_id,),
+    ).passages
+    assert reference.complete and original is not None
+
+    widths = []
+    execute = Connection.execute
+
+    def observe(connection, query, *args, **kwargs):
+        statement = query if isinstance(query, str) else query.as_string(connection)
+        if "AS pins(artifact_id, revision_id, start_byte, width, position)" in statement:
+            widths.append(args[0][3])
+        return execute(connection, query, *args, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", observe)
+    reuse_checks, reservations = [], []
+
+    def reuse(artifact, revision, proof, body_size):
+        assert artifact.source_artifact_id == original.pin.source_artifact_id
+        assert revision.source_revision_id == original.pin.source_revision_id
+        assert revision.content_sha256 == original.pin.content_sha256
+        assert body_size == original.source_body_size
+        reuse_checks.append(proof.evidence_ref_id)
+        if proof.evidence_ref_id == refs[0]:
+            return original.text.encode("utf-8")[
+                proof.start_byte - original.pin.start_byte:proof.end_byte - original.pin.start_byte
+            ]
+        return None
+
+    def reserve(_artifact, _revision, proof, _body_size):
+        reservations.append(proof.evidence_ref_id)
+        return True
+
+    result = open_admitted_native_evidence_spans(
+        context, refs, reserve_transfer=reserve, reuse_transfer=reuse,
+    )
+    assert result == reference
+    assert widths == [[0, 3]]
+    assert reuse_checks == list(refs)
+    assert reservations == [refs[1]]
+
+    with monkeypatch.context() as limited:
+        limited.setattr(vnext_sources, "MAX_NATIVE_TEXT_PASSAGE_BATCH_BYTES", 8)
+        one = open_admitted_native_evidence_spans(
+            context, refs, reserve_transfer=reserve, reuse_transfer=reuse,
+        )
+    assert one.passages == (reference.passages[0], None) and not one.complete
+    assert widths[-1] == [0] and reservations == [refs[1]]
+
+    denied = open_native_text_source_access_context(**arguments, audience_labels=frozenset())
+    reuse_checks.clear()
+    refused = open_admitted_native_evidence_spans(denied, refs, reuse_transfer=reuse)
+    assert refused.passages == (None, None)
+    assert not reuse_checks
+
+    with pytest.raises(NativeTextSourceAccessIntegrityError) as forged:
+        open_admitted_native_evidence_spans(
+            context, refs[:1], reuse_transfer=lambda *args: b"X" * 6,
+        )
+    assert forged.value.reason == "bounded source span differs from committed bytes"
+
+    # Mutate only a byte outside the reused span. Source integrity still runs
+    # even when every result slot has zero bytes to transfer.
+    with pg.database.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_native_source_admissions "
+            "SET body_bytes = set_byte(body_bytes, 0, mod(get_byte(body_bytes, 0) + 1, 256)) "
+            "WHERE space_id = %s AND admission_id = %s",
+            (root.space_id, root.admission_id),
+        )
+    with pytest.raises(NativeTextSourceAccessIntegrityError) as drift:
+        open_admitted_native_evidence_spans(context, refs[:1], reuse_transfer=reuse)
+    assert drift.value.reason == "native passage batch integrity failed"
+    assert widths[-1] == [0]
 
 
 def test_postgres_extension_reads_historical_links_without_graph_bodies(pg, monkeypatch):

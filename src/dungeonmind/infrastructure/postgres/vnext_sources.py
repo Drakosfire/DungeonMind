@@ -19,6 +19,7 @@ from dungeonmind.application.vnext.native_source_admission import (
 )
 from dungeonmind.application.vnext.ports import (
     NativeSpanTransferReservation,
+    NativeSpanTransferReuse,
     NativeTextSourceSnapshot,
     NativeTextSourceView,
     StoredNativeSpanTerms,
@@ -1604,16 +1605,37 @@ class _PostgresNativeTextSourceView:
         ],
         transfer_waves: int = 1,
         reserve_transfer: NativeSpanTransferReservation | None = None,
+        reuse_transfer: NativeSpanTransferReuse | None = None,
     ) -> tuple[tuple[StoredNativeTextSpan, ...], bool]:
         """Select and verify bounded byte ranges in one source snapshot."""
+        reused: dict[str, bytes] = {}
+
+        def reuse_or_reserve(
+            artifact: SourceArtifactV3,
+            revision: SourceRevisionV2,
+            proof: NativeUtf8SpanProofV1,
+            body_size: int,
+        ) -> bool:
+            retained = reuse_transfer(artifact, revision, proof, body_size)
+            if retained is None:
+                return reserve_transfer is None or reserve_transfer(
+                    artifact, revision, proof, body_size,
+                )
+            if type(retained) is not bytes or len(retained) != proof.end_byte - proof.start_byte:
+                raise PersistenceIntegrityError("reused native source span has an invalid extent")
+            reused[proof.evidence_ref_id] = retained
+            return True
+
+        reserve = reuse_or_reserve if reuse_transfer is not None else reserve_transfer
         with self._database.transaction() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             waves, complete = self._native_passage_waves(
-                conn, keys, allow, transfer_waves, reserve_transfer=reserve_transfer,
+                conn, keys, allow, transfer_waves, reserve_transfer=reserve,
             )
+            reuse_options = {"reused": reused} if reused else {}
             return tuple(
                 span for wave in waves for span in self._read_span_bytes(
-                    conn, wave, verify_body_digest=True,
+                    conn, wave, verify_body_digest=True, **reuse_options,
                 )
             ), complete
 
@@ -1724,9 +1746,13 @@ class _PostgresNativeTextSourceView:
         selected: Sequence[tuple[tuple[str, str, str], _NativeSpanRecord]],
         *,
         verify_body_digest: bool = False,
+        reused: Mapping[str, bytes] | None = None,
     ) -> tuple[StoredNativeTextSpan, ...]:
         if not selected:
             return ()
+        reused_bytes = reused if reused is not None else {}
+        # Keep every source in the integrity query. A reused slot needs its
+        # current stored-body digest, but PostgreSQL sends no source bytes.
         stored_body_digest = sql.SQL(
             "encode(sha256(a.body_bytes), 'hex')" if verify_body_digest else "NULL",
         )
@@ -1756,7 +1782,11 @@ class _PostgresNativeTextSourceView:
             (
                 [key[0] for key, _ in selected], [key[1] for key, _ in selected],
                 [record.proof.start_byte for _, record in selected],
-                [record.proof.end_byte - record.proof.start_byte for _, record in selected],
+                [
+                    0 if record.proof.evidence_ref_id in reused_bytes
+                    else record.proof.end_byte - record.proof.start_byte
+                    for _, record in selected
+                ],
                 self._space_id, self._epoch,
             ),
         ).fetchall()
@@ -1769,7 +1799,8 @@ class _PostgresNativeTextSourceView:
             raise PersistenceIntegrityError("native source body digest drift")
         return tuple(
             StoredNativeTextSpan(
-                record.revision.content_sha256, bytes(row["span_bytes"]),
+                record.revision.content_sha256,
+                reused_bytes.get(record.proof.evidence_ref_id, bytes(row["span_bytes"])),
                 record.proof, record.epoch, record.body_size,
             )
             for (_, record), row in zip(selected, rows, strict=True)
