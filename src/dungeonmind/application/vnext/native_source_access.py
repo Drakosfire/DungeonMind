@@ -45,6 +45,7 @@ from .model import ParsedKnowledgeRevision
 from .ports import (
     NativeSourceEvidenceRepository,
     NativeSpanTransferReservation,
+    NativeSpanTransferReuse,
     NativeTextSourceView,
     StoredNativeSpanTerms,
     StoredNativeTextSource,
@@ -609,6 +610,7 @@ def open_admitted_native_evidence_spans(
     *,
     transfer_waves: int = 1,
     reserve_transfer: NativeSpanTransferReservation | None = None,
+    reuse_transfer: NativeSpanTransferReuse | None = None,
 ) -> NativeTextPassageBatch:
     """Open proper published spans by unique evidence IDs in caller order.
 
@@ -619,6 +621,11 @@ def open_admitted_native_evidence_spans(
     charge attempted transfers, including bytes made unavailable by a later
     failure. A refusal leaves its ordered slot empty and makes the batch
     incomplete. Term nomination and historical citation reopen do not reserve.
+
+    An optional reuse hook supplies bytes for an already authorized span, or
+    returns None to request the ordinary transfer. Reused bytes still count
+    against the same source and wave result limits and pass the same current
+    stored-body and slice integrity checks. Only fresh transfers reserve bytes.
     """
     if type(transfer_waves) is not int or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES:
         raise ValueError("invalid native passage transfer wave count")
@@ -634,6 +641,8 @@ def open_admitted_native_evidence_spans(
     load = getattr(context.source_view, "read_native_evidence_spans", None)
     if load is not None and reserve_transfer is not None:
         load = partial(load, reserve_transfer=reserve_transfer)
+    if load is not None and reuse_transfer is not None:
+        load = partial(load, reuse_transfer=reuse_transfer)
     scanned: tuple[tuple[NativeTextSpanPin, StoredNativeTextSpan], ...]
     scanned, complete = _read_native_evidence_rows(
         context, evidence_ref_ids, load=load, transfer_waves=transfer_waves,

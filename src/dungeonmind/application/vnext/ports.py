@@ -169,6 +169,9 @@ class NativeTextSourceSnapshot:
 NativeSpanTransferReservation = Callable[
     [SourceArtifactV3, SourceRevisionV2, NativeUtf8SpanProofV1, int], bool
 ]
+NativeSpanTransferReuse = Callable[
+    [SourceArtifactV3, SourceRevisionV2, NativeUtf8SpanProofV1, int], bytes | None
+]
 
 
 class NativeTextSourceView(KnowledgeSourceReader, Protocol):
