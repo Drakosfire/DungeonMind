@@ -128,6 +128,7 @@ class EntityListWithSupportResult:
     """Authorized bulk graph membership and its reachable provenance."""
 
     listing: EntityListResult
+    assertions: tuple[ParsedAssertion, ...]
     aliases: tuple[ParsedIdentityAlias, ...]
     evidence: tuple[ParsedEvidenceRef, ...]
     source_artifacts: tuple[EntityReadSourceArtifact, ...]
@@ -743,13 +744,12 @@ class EntityReadService:
     ) -> EntityListWithSupportResult:
         """Assemble authorized support without fetching another provenance snapshot."""
         listing, provenance, independent_evidence = self._list_entities(context)
+        assertions = _admitted_assertions(
+            context, listing.admitted_assertion_ids, independent_evidence,
+        )
         aliases, alias_provenance = self._listing_aliases(context, listing)
         evidence_ids = [
-            evidence_id
-            for assertion_id in listing.admitted_assertion_ids
-            for evidence_id in independent_evidence.get(
-                assertion_id, context.parsed.assertion_evidence.get(assertion_id, ())
-            )
+            ref for assertion in assertions for ref in assertion.metadata.evidence_ref_ids
         ]
         evidence_ids.extend(
             evidence_id for alias in aliases for evidence_id in alias.evidence_ref_ids
@@ -761,7 +761,9 @@ class EntityReadService:
                 (provenance, alias_provenance) if alias_provenance is not None else provenance
             ),
         )
-        return EntityListWithSupportResult(listing, aliases, evidence, artifacts, revisions)
+        return EntityListWithSupportResult(
+            listing, assertions, aliases, evidence, artifacts, revisions,
+        )
 
     @staticmethod
     def _listing_aliases(

@@ -627,6 +627,9 @@ def test_independent_evidence_withdraws_only_the_failed_group_and_last_support()
     assert catalogue.admitted_assertion_ids == ("asrt:independent", "asrt:manual")
     assert assertions[0].metadata.evidence_ref_ids == ("ev:b",)
     assert assertions[0].metadata.domain_metadata == ()
+    bulk = EntityReadService().list_entities_with_support(visible)
+    assert bulk.assertions == assertions
+    assert [record.evidence_ref_id for record in bulk.evidence] == ["ev:b"]
     proof = EvidenceReadService()
     assert not proof.get_evidence(visible, "ev:a").available
     assert proof.get_evidence(visible, "ev:b").available
