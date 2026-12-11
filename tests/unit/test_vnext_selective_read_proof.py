@@ -171,6 +171,32 @@ def test_source_support_groups_exact_pins_and_pages_in_stable_order():
     }
 
 
+def test_source_postings_require_a_surviving_group_containing_their_own_span():
+    evidence = {
+        key: SimpleNamespace(
+            evidence_role="support", can_open_source=True, can_highlight_span=True,
+            source_artifact_id=f"artifact:{key}", source_revision_id=f"revision:{key}",
+            source_span_ref_id=f"span:{key}",
+        )
+        for key in ("a", "b", "shared")
+    }
+    parsed = SimpleNamespace(
+        evidence_by_id=evidence, evidence_supporters={key: ("assertion",) for key in evidence},
+    )
+    selector = {
+        "evidence_ref_ids": ["a", "b", "shared"],
+        "evidence_groups": [["a", "shared"], ["b", "shared"]],
+    }
+    directory = _source_support_buckets(parsed, {"assertion": selector})[SOURCE_SUPPORT_DIRECTORY]
+    assert directory[source_support_key("artifact:a", "revision:a")][0][1] == {
+        "evidence_ref_ids": ["a", "shared"], "evidence_groups": [["a", "shared"]],
+    }
+    assert directory[source_support_key("artifact:b", "revision:b")][0][1] == {
+        "evidence_ref_ids": ["b", "shared"], "evidence_groups": [["b", "shared"]],
+    }
+    assert directory[source_support_key("artifact:shared", "revision:shared")][0][1] == selector
+
+
 def test_legacy_projection_keeps_existing_postings_readable(sample):
     revision, edge, _ = sample
     payload = {

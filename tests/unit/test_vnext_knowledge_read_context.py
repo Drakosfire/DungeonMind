@@ -13,18 +13,26 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from dungeonmind.application.vnext.admission import (
     AlwaysAdmitPolicy,
+    CandidateExclusion,
     ClaimModeFilterPolicy,
     DomainAdmissionPolicyRegistry,
     ExcludeByAssertionIdPolicy,
 )
-from dungeonmind.application.vnext.builder import build_parsed_knowledge_revision
+from dungeonmind.application.vnext.builder import (
+    _parse_assertion_metadata,
+    build_parsed_knowledge_revision,
+)
+from dungeonmind.application.vnext.entity_reads import EntityReadService
 from dungeonmind.application.vnext.errors import (
     CandidateAdmissionIntegrityError,
     KnowledgeReadContextIntegrityError,
+    RevisionStructuralIntegrityError,
 )
+from dungeonmind.application.vnext.evidence_reads import EvidenceReadService
 from dungeonmind.application.vnext.provenance import (
     CoherentInMemoryView,
     InMemoryKnowledgeSourceReader,
@@ -46,6 +54,7 @@ from dungeonmind.contracts.vnext.common import (
     TimelessTemporalScope,
 )
 from dungeonmind.contracts.vnext.domain import (
+    INDEPENDENT_EVIDENCE_GROUPS,
     Assertion,
     AssertionMetadata,
     DomainContractDescriptor,
@@ -473,6 +482,33 @@ def _default_metadata(**overrides: Any) -> AssertionMetadata:
     return AssertionMetadata(**base)
 
 
+def test_explicit_independent_evidence_groups_parse_as_alternatives():
+    metadata = _default_metadata(
+        evidence_ref_ids=["ev:a", "ev:b", "ev:common"],
+        domain_metadata=[DomainMetadataEntry(
+            schema=INDEPENDENT_EVIDENCE_GROUPS,
+            payload=[["ev:common", "ev:b"], ["ev:a", "ev:common"]],
+        )],
+    )
+    parsed = _parse_assertion_metadata(metadata, assertion_id="asrt:alternatives")
+    assert parsed.evidence_groups == (("ev:a", "ev:common"), ("ev:b", "ev:common"))
+    assert parsed.evidence_ref_ids == ("ev:a", "ev:b", "ev:common")
+    legacy = _default_metadata(evidence_ref_ids=list(parsed.evidence_ref_ids))
+    assert _parse_assertion_metadata(legacy, assertion_id="asrt:legacy").evidence_groups is None
+
+
+@pytest.mark.parametrize("groups", [[], [[]], [["ev:a"]], [["ev:a", "ev:b", "ev:extra"]],
+                                     [["ev:a", "ev:b"], ["ev:b", "ev:a"]]])
+def test_independent_evidence_cannot_ignore_or_invent_assertion_evidence(groups):
+    with pytest.raises(ValidationError, match="Independent evidence"):
+        _default_metadata(
+            evidence_ref_ids=["ev:a", "ev:b"],
+            domain_metadata=[DomainMetadataEntry(
+                schema=INDEPENDENT_EVIDENCE_GROUPS, payload=groups,
+            )],
+        )
+
+
 def _assertion_with_metadata(assertion_id: str, metadata: AssertionMetadata) -> Assertion:
     return Assertion(
         assertion_id=assertion_id,
@@ -487,8 +523,12 @@ def _mini_context_for_assertions(
     assertions: list[Assertion],
     request: ProjectionRequest,
     semantic_profile: SemanticProfileDescriptorV2 | None = None,
+    *,
+    domain_contract: DomainContractDescriptor | None = None,
+    evidence: tuple[EvidenceRefV3, ...] = (),
+    reader: InMemoryKnowledgeSourceReader | None = None,
 ) -> KnowledgeReadContext:
-    domain_contract = _org_domain_contract()
+    domain_contract = domain_contract or _org_domain_contract()
     semantic_profile = semantic_profile or _org_semantic_profile()
     revision = KnowledgeRevision(
         space_id="space:org-memory",
@@ -500,7 +540,7 @@ def _mini_context_for_assertions(
         domain_contract_ref=DomainContractRef(
             domain_id=domain_contract.domain_id,
             domain_revision=domain_contract.domain_revision,
-            descriptor_sha256=ORG_CONTRACT_DIGEST,
+            descriptor_sha256=canonical_sha256(domain_contract.model_dump(mode="json")),
         ),
         semantic_profile_ref=SemanticProfileRef(
             profile_id=semantic_profile.profile_id,
@@ -513,9 +553,9 @@ def _mini_context_for_assertions(
         revision=revision,
         entities=entities,
         assertions=assertions,
-        evidence=[],
+        evidence=evidence,
     )
-    reader = InMemoryKnowledgeSourceReader()
+    reader = reader or InMemoryKnowledgeSourceReader()
     return KnowledgeReadContext(
         parsed=parsed,
         request=request,
@@ -524,6 +564,114 @@ def _mini_context_for_assertions(
         domain_policy=AlwaysAdmitPolicy(policy_id=domain_contract.admission_policy_id),
         source_reader=reader,
     )
+
+
+@pytest.mark.parametrize("role", ["context", "contradiction"])
+def test_independent_evidence_groups_require_an_actual_support_reference(role):
+    evidence = (
+        EvidenceRefV3(
+            evidence_ref_id="ev:a", source_artifact_id="doc:one",
+            evidence_role="support", can_open_source=False, can_highlight_span=False,
+        ),
+        EvidenceRefV3(
+            evidence_ref_id="ev:b", source_artifact_id="doc:two",
+            evidence_role=role, can_open_source=False, can_highlight_span=False,
+        ),
+    )
+    metadata = _default_metadata(
+        evidence_ref_ids=["ev:a", "ev:b"],
+        domain_metadata=[DomainMetadataEntry(
+            schema=INDEPENDENT_EVIDENCE_GROUPS, payload=[["ev:a"], ["ev:b"]],
+        )],
+    )
+    with pytest.raises(RevisionStructuralIntegrityError, match="group without support evidence"):
+        _mini_context_for_assertions(
+            [_assertion_with_metadata("asrt:independent", metadata)],
+            ProjectionRequest(
+                space_id="space:org-memory", scope_selector=ScopeSelector(include_unscoped=True),
+            ),
+            evidence=evidence,
+        )
+
+
+def test_independent_evidence_withdraws_only_the_failed_group_and_last_support():
+    artifacts = {
+        key: SourceArtifactV3(
+            source_artifact_id=key, source_classification="organization:document",
+            authority="primary", visibility=PublicVisibility(), status="active",
+        )
+        for key in ("doc:one", "doc:two")
+    }
+    reader = InMemoryKnowledgeSourceReader(artifacts=artifacts)
+    refs = tuple(
+        EvidenceRefV3(
+            evidence_ref_id=identity, source_artifact_id=artifact,
+            evidence_role="support", can_open_source=False, can_highlight_span=False,
+        )
+        for identity, artifact in [("ev:a", "doc:one"), ("ev:b", "doc:two")]
+    )
+    group_metadata = DomainMetadataEntry(
+        schema=INDEPENDENT_EVIDENCE_GROUPS, payload=[["ev:a"], ["ev:b"]],
+    )
+    domain = _org_domain_contract().model_copy(
+        update={"domain_metadata_schemas": [INDEPENDENT_EVIDENCE_GROUPS]},
+    )
+    independent = _default_metadata(
+        evidence_ref_ids=["ev:a", "ev:b"], domain_metadata=[group_metadata],
+    )
+    joint = _default_metadata(evidence_ref_ids=["ev:a", "ev:b"])
+    context = _mini_context_for_assertions(
+        [
+            _assertion_with_metadata("asrt:independent", independent),
+            _assertion_with_metadata("asrt:joint", joint),
+            _assertion_with_metadata("asrt:manual", _default_metadata()),
+        ],
+        ProjectionRequest(
+            space_id="space:org-memory", scope_selector=ScopeSelector(include_unscoped=True),
+            standing_selector=[KnowledgeStanding.ESTABLISHED],
+        ),
+        domain_contract=domain, evidence=refs, reader=reader,
+    )
+    candidates = ["asrt:independent", "asrt:joint", "asrt:manual"]
+    both = context.admit_candidates(candidates)
+    assert both.admitted_assertion_ids == tuple(candidates)
+    assert both.independent_evidence == (("asrt:independent", ("ev:a", "ev:b")),)
+
+    reader._artifacts["doc:one"] = artifacts["doc:one"].model_copy(update={
+        "visibility": LabelsAllVisibility(labels=["organization:leadership"]),
+    })
+    restricted = _refresh_org_context(context, reader).admit_candidates(candidates)
+    assert restricted.admitted_assertion_ids == ("asrt:independent", "asrt:manual")
+    assert restricted.independent_evidence == (("asrt:independent", ("ev:b",)),)
+    assert restricted.excluded == (CandidateExclusion("asrt:joint", "source_visibility"),)
+    assert restricted.result_digest != both.result_digest
+
+    visible = _refresh_org_context(context, reader)
+    claims = EntityReadService().get_complete_entity(visible, "priya")
+    assert [record.evidence_ref_id for record in claims.evidence] == ["ev:b"]
+    assert len(claims.assertions) == 2
+    assert claims.assertions[0].metadata.evidence_ref_ids == ("ev:b",)
+    assert claims.assertions[0].metadata.domain_metadata == ()
+    catalogue, assertions = EntityReadService().list_entities_with_assertions(visible)
+    assert catalogue.admitted_assertion_ids == ("asrt:independent", "asrt:manual")
+    assert assertions[0].metadata.evidence_ref_ids == ("ev:b",)
+    assert assertions[0].metadata.domain_metadata == ()
+    bulk = EntityReadService().list_entities_with_support(visible)
+    assert bulk.assertions == assertions
+    assert [record.evidence_ref_id for record in bulk.evidence] == ["ev:b"]
+    proof = EvidenceReadService()
+    assert not proof.get_evidence(visible, "ev:a").available
+    assert proof.get_evidence(visible, "ev:b").available
+    single = proof.get_assertion_evidence(visible, "asrt:independent")
+    batch = proof.get_assertions_evidence(visible, ("asrt:independent", "asrt:joint"))
+    assert [item.evidence_ref_id for item in single.evidence] == ["ev:b"]
+    assert [item.evidence_ref_id for item in batch[0].evidence] == ["ev:b"]
+    assert not batch[1].available
+
+    reader._artifacts["doc:two"] = artifacts["doc:two"].model_copy(update={"status": "retracted"})
+    last = _refresh_org_context(context, reader).admit_candidates(candidates)
+    assert last.admitted_assertion_ids == ("asrt:manual",)
+    assert last.independent_evidence == ()
 
 
 def test_12_assertion_undeclared_scope_axis_excluded() -> None:

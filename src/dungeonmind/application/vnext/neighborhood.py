@@ -8,12 +8,13 @@ from typing import Literal
 
 from dungeonmind.domain.canonical import canonical_sha256
 
+from .admission import project_assertion_evidence
 from .entity_reads import (
     EntityReadCompleteness,
     EntityReadSourceArtifact,
     EntityReadSourceRevision,
     _dedupe_sorted,
-    _support_for_admitted,
+    _support_for_evidence_ids,
 )
 from .errors import NeighborhoodReadIntegrityError
 from .model import ParsedKnowledgeRevision
@@ -287,13 +288,16 @@ class NeighborhoodReadService:
                 requested_artifact_ids.update(provenance.requested_artifact_ids)
                 requested_revision_ids.update(provenance.requested_revision_ids)
                 provenance_snapshot_calls += admission.work.provenance_snapshot_calls
+                independent_evidence = dict(admission.independent_evidence)
                 for assertion_id in admission.admitted_assertion_ids:
                     assertion = parsed.get_assertion(assertion_id)
                     if assertion is None:
                         raise NeighborhoodReadIntegrityError(
                             f"admitted assertion missing from parsed revision: {assertion_id}"
                         )
-                    returned_assertions[assertion_id] = assertion
+                    returned_assertions[assertion_id] = project_assertion_evidence(
+                        assertion, independent_evidence,
+                    )
                     subject_id, target_id = _assertion_endpoints(assertion)
                     for endpoint_id in (subject_id, target_id):
                         if endpoint_id in entity_depth_map:
@@ -355,9 +359,11 @@ class NeighborhoodReadService:
         entity_ids = tuple(sorted(entities))
         entities_tuple = tuple(entities[entity_id] for entity_id in entity_ids)
         entity_depths = tuple((entity_id, entity_depth_map[entity_id]) for entity_id in entity_ids)
-        evidence, artifacts, revisions = _support_for_admitted(
+        evidence, artifacts, revisions = _support_for_evidence_ids(
             context=context,
-            admitted_ids=admitted_ids,
+            evidence_ids=[
+                ref for item in assertions_tuple for ref in item.metadata.evidence_ref_ids
+            ],
             provenance=snapshots,
             integrity_error=NeighborhoodReadIntegrityError,
         )

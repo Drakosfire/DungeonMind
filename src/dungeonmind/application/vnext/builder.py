@@ -29,6 +29,7 @@ from dungeonmind.contracts.vnext.domain import (
     EntityRefValue,
     LiteralValue,
     TermRefValue,
+    independent_evidence_groups,
 )
 from dungeonmind.contracts.vnext.knowledge import (
     IdentityAlias,
@@ -246,6 +247,13 @@ def _decode_records(
                 )
 
         parsed_metadata = _parse_assertion_metadata(meta, assertion_id=aid)
+        if parsed_metadata.evidence_groups is not None and any(
+            not any(evidence_dict[ref].evidence_role == "support" for ref in group)
+            for group in parsed_metadata.evidence_groups
+        ):
+            raise RevisionStructuralIntegrityError(
+                f"Assertion {aid!r} has an independent group without support evidence"
+            )
 
         assertions_dict[aid] = ParsedAssertion(
             assertion_id=aid,
@@ -649,6 +657,13 @@ def _parse_assertion_metadata(
         )
     )
 
+    try:
+        evidence_groups = independent_evidence_groups(meta.domain_metadata, meta.evidence_ref_ids)
+    except ValueError as exc:
+        raise RevisionStructuralIntegrityError(
+            f"Assertion {assertion_id!r} has invalid independent evidence groups"
+        ) from exc
+
     parsed_metadata = ParsedAssertionMetadata(
         scope=parsed_scope,
         visibility=parsed_vis,
@@ -660,6 +675,7 @@ def _parse_assertion_metadata(
             meta.explicit_release_allowed if isinstance(meta, AssertionMetadataV2) else None
         ),
         evidence_ref_ids=tuple(sorted(str(eid) for eid in meta.evidence_ref_ids)),
+        evidence_groups=evidence_groups,
         temporal_scope=parsed_temporal,
         domain_metadata=dm_entries,
     )

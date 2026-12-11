@@ -134,7 +134,10 @@ def build_selective_read_projection(
 
     if event_terms is not None:
         selectors = {
-            key: _partition_selector(assertion) for key, assertion in records["assertions"].items()
+            key: _partition_selector(
+                assertion, parsed.assertions_by_id[key].metadata.evidence_groups,
+            )
+            for key, assertion in records["assertions"].items()
         }
         placement = {
             key: value for key, value in selectors.items()
@@ -232,6 +235,15 @@ def _source_support_buckets(
             selector = selectors.get(assertion_id)
             if selector is None:
                 continue
+            if "evidence_groups" in selector:
+                # A posting can rely only on a complete group containing its own span.
+                groups = [group for group in selector["evidence_groups"] if evidence_id in group]
+                if not groups:
+                    continue
+                selector = {
+                    **selector, "evidence_groups": groups,
+                    "evidence_ref_ids": sorted({ref for group in groups for ref in group}),
+                }
             group = canonical_sha256(selector)
             partitions[group] = selector
             postings.setdefault(key, {}).setdefault(group, []).append([assertion_id, evidence_id])
@@ -248,11 +260,13 @@ def _source_support_buckets(
     return {SOURCE_SUPPORT_DIRECTORY: directory, SOURCE_SUPPORT_PAGE: pages}
 
 
-def _partition_selector(assertion: Mapping[str, Any]) -> dict[str, Any]:
+def _partition_selector(
+    assertion: Mapping[str, Any], evidence_groups: tuple[tuple[str, ...], ...] | None,
+) -> dict[str, Any]:
     metadata = assertion["metadata"]
     value = assertion["value"]
     temporal = metadata["temporal_scope"]
-    return {
+    selector = {
         **{
             name: metadata.get(name)
             for name in ("scope", "visibility", "standing", "lifecycle", "evidence_ref_ids")
@@ -264,6 +278,9 @@ def _partition_selector(assertion: Mapping[str, Any]) -> dict[str, Any]:
         "metadata_schemas": sorted({item["schema"] for item in metadata["domain_metadata"]}),
         "temporal_schema": temporal.get("schema") if temporal["kind"] == "domain_ref" else None,
     }
+    if evidence_groups is not None:
+        selector["evidence_groups"] = [list(group) for group in evidence_groups]
+    return selector
 
 
 def event_partition_matches(

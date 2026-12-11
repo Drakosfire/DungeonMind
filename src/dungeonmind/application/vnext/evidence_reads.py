@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -10,7 +10,7 @@ from functools import lru_cache
 
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 
-from .admission import AlwaysAdmitPolicy, collect_evidence_dependencies
+from .admission import AlwaysAdmitPolicy, collect_evidence_dependencies, project_assertion_evidence
 from .entity_reads import (
     EntityReadCompleteness,
     EntityReadSourceArtifact,
@@ -376,7 +376,7 @@ def _assemble_assertion_support(
 ) -> AssertionEvidenceResult:
     requested = assertion.assertion_id
     parsed = context.parsed
-    evidence_ids = parsed.assertion_evidence.get(requested, ())
+    evidence_ids = assertion.metadata.evidence_ref_ids
     evidence_records: list[ParsedEvidenceRef] = []
     for evidence_id in evidence_ids:
         record = parsed.get_evidence(evidence_id)
@@ -456,7 +456,8 @@ class EvidenceReadService:
         if type(context.domain_policy) is AlwaysAdmitPolicy:
             admission, snapshot = context.evaluate_candidates(found)
             return self._assemble_builtin_batch(
-                context, requested, frozenset(admission.admitted_assertion_ids), snapshot
+                context, requested, frozenset(admission.admitted_assertion_ids), snapshot,
+                dict(admission.independent_evidence),
             )
 
         _, artifacts, revisions = collect_evidence_dependencies(context.parsed, found)
@@ -479,6 +480,7 @@ class EvidenceReadService:
         requested: tuple[str, ...],
         admitted: frozenset[str],
         snapshot: KnowledgeProvenanceSnapshot,
+        independent_evidence: Mapping[str, tuple[str, ...]],
     ) -> tuple[AssertionEvidenceResult, ...]:
         # All source records used in the result are selected by this claim's
         # own evidence. A custom policy must still see its individual snapshot.
@@ -504,7 +506,8 @@ class EvidenceReadService:
             if assertion is None or key not in admitted:
                 result = self._unavailable_assertion(identity=identity, requested=key, trace=trace)
             else:
-                result = _assemble_assertion_support(context, identity, assertion, snapshot, trace)
+                projected = project_assertion_evidence(assertion, independent_evidence)
+                result = _assemble_assertion_support(context, identity, projected, snapshot, trace)
             results.append(result)
         return tuple(results)
 
@@ -536,7 +539,8 @@ class EvidenceReadService:
         if requested not in admission.admitted_assertion_ids:
             return self._unavailable_assertion(identity=identity, requested=requested, trace=trace)
 
-        return _assemble_assertion_support(context, identity, assertion, snapshot, trace)
+        projected = project_assertion_evidence(assertion, dict(admission.independent_evidence))
+        return _assemble_assertion_support(context, identity, projected, snapshot, trace)
 
     def get_evidence(
         self,
@@ -589,10 +593,13 @@ class EvidenceReadService:
             evidence_ids_consulted=0,
             provenance_snapshot_calls=admission.work.provenance_snapshot_calls,
         )
+        independent_evidence = dict(admission.independent_evidence)
         admitted_id_set = set(admission.admitted_assertion_ids)
         admitted_ids = tuple(
             sorted(
-                assertion_id for assertion_id in supporter_ids if assertion_id in admitted_id_set
+                assertion_id for assertion_id in supporter_ids
+                if assertion_id in admitted_id_set
+                and requested in independent_evidence.get(assertion_id, (requested,))
             )
         )
         if not admitted_ids:
@@ -605,7 +612,7 @@ class EvidenceReadService:
                 raise EvidenceReadIntegrityError(
                     f"admitted supporter missing from parsed revision: {assertion_id}"
                 )
-            supporters.append(assertion)
+            supporters.append(project_assertion_evidence(assertion, independent_evidence))
         artifacts, revisions, authorizations = _source_support_for_evidence(
             evidence=(record,), snapshot=snapshot
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -158,6 +158,38 @@ class TermRefValue(DungeonMindModel):
     term: QualifiedTerm
 
 
+INDEPENDENT_EVIDENCE_GROUPS = "dungeonmind.support:independent_evidence_v1"
+
+
+def independent_evidence_groups(
+    metadata: Sequence[DomainMetadataEntry], evidence_ref_ids: Sequence[str],
+) -> tuple[tuple[str, ...], ...] | None:
+    """Decode explicit alternatives. Each alternative requires all of its references."""
+    declarations = [
+        entry.payload for entry in metadata if entry.schema_term == INDEPENDENT_EVIDENCE_GROUPS
+    ]
+    if not declarations:
+        return None
+    if len(declarations) != 1 or not isinstance(declarations[0], list) or not declarations[0]:
+        raise ValueError("Independent evidence requires one nonempty declaration")
+    groups: set[tuple[str, ...]] = set()
+    covered: set[str] = set()
+    for group in declarations[0]:
+        if (
+            not isinstance(group, list) or not group
+            or any(not isinstance(ref, str) or not ref.strip() for ref in group)
+        ):
+            raise ValueError("Independent evidence groups must contain evidence IDs")
+        refs = tuple(sorted(set(group)))
+        if len(refs) != len(group) or refs in groups:
+            raise ValueError("Independent evidence groups cannot repeat IDs or alternatives")
+        groups.add(refs)
+        covered.update(refs)
+    if covered != set(evidence_ref_ids):
+        raise ValueError("Independent evidence groups must cover the exact assertion evidence")
+    return tuple(sorted(groups))
+
+
 class AssertionMetadata(DungeonMindModel):
     scope: list[ScopeBinding] = Field(default_factory=list)
     visibility: VisibilityRequirement = Field(discriminator="kind")
@@ -172,6 +204,11 @@ class AssertionMetadata(DungeonMindModel):
     @classmethod
     def _evidence(cls, value: list[str]) -> list[str]:
         return _unique(value, "evidence_ref_ids")
+
+    @model_validator(mode="after")
+    def _support_groups(self) -> AssertionMetadata:
+        independent_evidence_groups(self.domain_metadata, self.evidence_ref_ids)
+        return self
 
 
 class Assertion(DungeonMindModel):
@@ -200,6 +237,11 @@ class AssertionMetadataV2(DungeonMindModel):
     @classmethod
     def _evidence(cls, value: list[str]) -> list[str]:
         return _unique(value, "evidence_ref_ids")
+
+    @model_validator(mode="after")
+    def _support_groups(self) -> AssertionMetadataV2:
+        independent_evidence_groups(self.domain_metadata, self.evidence_ref_ids)
+        return self
 
 
 class AssertionV2(DungeonMindModel):

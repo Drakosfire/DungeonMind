@@ -23,10 +23,10 @@ from .admission import (
     CandidateFacts,
     DomainAdmissionPolicy,
     assertion_visibility_passes,
+    assess_assertion_evidence,
     collect_evidence_dependencies,
     compute_result_digest,
     domain_declaration_passes,
-    evidence_chain_passes,
     scope_passes,
     semantic_profile_passes,
     standing_passes,
@@ -245,6 +245,7 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
         )
 
         admitted: list[str] = []
+        independent_evidence: dict[str, tuple[str, ...]] = {}
         excluded: list[CandidateExclusion] = []
         policy_evaluations = 0
         uses_custom_policy = type(self.domain_policy) is not AlwaysAdmitPolicy
@@ -279,8 +280,9 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
                     assertion,
                     semantic_profile=semantic_profile,
                 )
+            usable_evidence = None
             if reason is None:
-                reason = evidence_chain_passes(
+                reason, usable_evidence = assess_assertion_evidence(
                     assertion,
                     parsed=self.parsed,
                     provenance=provenance,
@@ -303,6 +305,8 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
 
             if reason is None:
                 admitted.append(assertion_id)
+                if usable_evidence is not None:
+                    independent_evidence[assertion_id] = usable_evidence
             else:
                 excluded.append(CandidateExclusion(assertion_id=assertion_id, reason=reason))
 
@@ -317,9 +321,11 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
             revision_ids_requested=len(revision_ids),
             provenance_snapshot_calls=snapshot_calls,
         )
+        evidence_sorted = tuple(sorted(independent_evidence.items()))
         digest = compute_result_digest(
             admitted_assertion_ids=admitted_sorted,
             excluded=excluded_sorted,
+            independent_evidence=evidence_sorted,
         )
         return (
             CandidateAdmissionResult(
@@ -327,6 +333,7 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
                 excluded=excluded_sorted,
                 work=work,
                 result_digest=digest,
+                independent_evidence=evidence_sorted,
             ),
             provenance,
         )

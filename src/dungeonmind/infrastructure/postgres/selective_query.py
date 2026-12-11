@@ -31,6 +31,7 @@ from dungeonmind.application.vnext.admission import (
     AlwaysAdmitPolicy,
     DomainAdmissionPolicy,
     evidence_refs_pass,
+    has_support_evidence,
     predicate_value_kind_allowed,
     visibility_visible,
 )
@@ -603,7 +604,7 @@ class SelectiveQueryRead:
         self, directories: Sequence[Sequence[Any]], terms: EventPassageTerms, *,
         include_labels: bool = False,
     ) -> list[list[tuple[str, int]]]:
-        candidates: list[list[tuple[str, int, tuple[str, ...]]]] = []
+        candidates: list[list[tuple[str, int, Sequence[Sequence[str]], bool]]] = []
         dependency_ids: set[str] = set()
         for entries in directories:
             groups = []
@@ -614,11 +615,14 @@ class SelectiveQueryRead:
                     selector, terms, include_labels=include_labels,
                 ) and self._source_partition_visible(selector):
                     evidence = tuple(selector["evidence_ref_ids"])
-                    groups.append((group, count, evidence))
+                    alternatives = selector.get("evidence_groups")
+                    groups.append((
+                        group, count, alternatives or (evidence,), alternatives is not None,
+                    ))
                     dependency_ids.update(evidence)
             candidates.append(groups)
         if not dependency_ids:
-            return [[(group, count) for group, count, _ in groups] for groups in candidates]
+            return [[(group, count) for group, count, _, _ in groups] for groups in candidates]
 
         evidence_rows = cast(
             tuple[ParsedEvidenceRef, ...], self._decoded("evidence", dependency_ids),
@@ -639,11 +643,15 @@ class SelectiveQueryRead:
         memo: dict[str, str | None] = {}
         return [
             [
-                (group, count) for group, count, evidence in groups
-                if evidence_refs_pass(
-                    evidence, parsed=parsed, provenance=provenance, audience=audience,
-                    declared_labels=declared, domain_contract=self._domain, memo=memo,
-                ) is None
+                (group, count) for group, count, evidence, independent in groups
+                if any(
+                    (not independent or has_support_evidence(parsed, refs))
+                    and evidence_refs_pass(
+                        refs, parsed=parsed, provenance=provenance, audience=audience,
+                        declared_labels=declared, domain_contract=self._domain, memo=memo,
+                    ) is None
+                    for refs in evidence
+                )
             ]
             for groups in candidates
         ]
