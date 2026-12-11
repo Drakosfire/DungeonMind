@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from dungeonmind.contracts.vnext.common import KnowledgeStanding
 from dungeonmind.contracts.vnext.domain import (
+    INDEPENDENT_EVIDENCE_GROUPS,
     DomainContractDescriptor,
     SemanticProfileDescriptorV2,
     SemanticProfileDescriptorV3,
@@ -52,6 +53,25 @@ class CandidateAdmissionResult:
     excluded: tuple[CandidateExclusion, ...]
     work: AdmissionWorkCounts
     result_digest: str
+    independent_evidence: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+
+def project_assertion_evidence(
+    assertion: ParsedAssertion, independent_evidence: Mapping[str, tuple[str, ...]],
+) -> ParsedAssertion:
+    """Remove unadmitted refs and the private grouping declaration from read output."""
+    refs = independent_evidence.get(assertion.assertion_id)
+    if refs is None:
+        return assertion
+    return replace(assertion, metadata=replace(
+        assertion.metadata,
+        evidence_ref_ids=refs,
+        evidence_groups=None,
+        domain_metadata=tuple(
+            entry for entry in assertion.metadata.domain_metadata
+            if entry.schema_term != INDEPENDENT_EVIDENCE_GROUPS
+        ),
+    ))
 
 
 class CandidateFacts(Protocol):
@@ -145,15 +165,17 @@ def compute_result_digest(
     *,
     admitted_assertion_ids: Sequence[str],
     excluded: Sequence[CandidateExclusion],
+    independent_evidence: tuple[tuple[str, tuple[str, ...]], ...] = (),
 ) -> str:
-    return canonical_sha256(
-        {
-            "admitted_assertion_ids": list(admitted_assertion_ids),
-            "excluded": [
-                {"assertion_id": item.assertion_id, "reason": item.reason} for item in excluded
-            ],
-        }
-    )
+    payload: dict[str, object] = {
+        "admitted_assertion_ids": list(admitted_assertion_ids),
+        "excluded": [
+            {"assertion_id": item.assertion_id, "reason": item.reason} for item in excluded
+        ],
+    }
+    if independent_evidence:
+        payload["independent_evidence"] = independent_evidence
+    return canonical_sha256(payload)
 
 
 def visibility_visible(
@@ -349,7 +371,7 @@ def validate_request_vocabulary(
             )
 
 
-def evidence_chain_passes(
+def assess_assertion_evidence(
     assertion: ParsedAssertion,
     *,
     parsed: CandidateFacts,
@@ -358,16 +380,42 @@ def evidence_chain_passes(
     declared_labels: frozenset[str],
     domain_contract: DomainContractDescriptor,
     memo: dict[str, str | None],
-) -> str | None:
-    return evidence_refs_pass(
-        assertion.metadata.evidence_ref_ids,
-        parsed=parsed,
-        provenance=provenance,
-        audience=audience,
-        declared_labels=declared_labels,
-        domain_contract=domain_contract,
-        memo=memo,
-    )
+) -> tuple[str | None, tuple[str, ...] | None]:
+    """Return an exclusion or the evidence admitted from complete independent groups."""
+    alternatives = assertion.metadata.evidence_groups
+    if alternatives is None:
+        return (
+            evidence_refs_pass(
+                assertion.metadata.evidence_ref_ids,
+                parsed=parsed,
+                provenance=provenance,
+                audience=audience,
+                declared_labels=declared_labels,
+                domain_contract=domain_contract,
+                memo=memo,
+            ),
+            None,
+        )
+
+    surviving: set[str] = set()
+    first_exclusion = None
+    for group in alternatives:
+        reason = evidence_refs_pass(
+            group,
+            parsed=parsed,
+            provenance=provenance,
+            audience=audience,
+            declared_labels=declared_labels,
+            domain_contract=domain_contract,
+            memo=memo,
+        )
+        if reason is None:
+            surviving.update(group)
+        elif first_exclusion is None:
+            first_exclusion = reason
+    if surviving:
+        return None, tuple(sorted(surviving))
+    return first_exclusion or "source_missing", None
 
 
 def evidence_refs_pass(

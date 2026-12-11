@@ -33,3 +33,23 @@ capability alone does not switch Buddy's classic readers/writers, migrate retain
 references, publish a World or restore the full corpus. Those require explicit,
 separately verified product adoption. Retained old revision IDs must never be
 reinterpreted as native IDs merely because their text formats match.
+
+### Independent evidence groups
+
+A domain can declare the assertion metadata schema
+`dungeonmind.support:independent_evidence_v1`. Its payload is a nonempty JSON
+array of nonempty arrays of evidence IDs. The union must equal the assertion's
+evidence IDs. Each inner array describes jointly required evidence. The
+assertion is admitted only when at least one complete group passes the exact
+source and audience gates. Assertions without this metadata continue to
+require the complete evidence chain.
+
+Reads return the union of evidence in the admitted groups. They omit the
+grouping declaration and refs from groups that failed the gate. A source
+posting qualifies only when a complete admitted group includes its exact
+evidence reference. An independent manual assertion with no required source
+evidence continues to follow ordinary assertion admission.
+
+Publication must explicitly declare independent support. Readers never infer
+it from the number of attached sources. This contract does not schedule
+document reconciliation or grant any audience access to historical evidence.

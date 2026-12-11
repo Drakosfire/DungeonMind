@@ -151,6 +151,7 @@ class ParsedAssertionMetadata:
     domain_metadata: tuple[ParsedDomainMetadataEntry, ...]
     lifecycle: Literal["active", "retracted"] | None = None
     explicit_release_allowed: bool | None = None
+    evidence_groups: tuple[tuple[str, ...], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)

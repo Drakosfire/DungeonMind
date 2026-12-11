@@ -15,6 +15,7 @@ from typing import Literal
 
 from dungeonmind.domain.canonical import canonical_sha256
 
+from .admission import project_assertion_evidence
 from .errors import SearchReadIntegrityError
 from .read_context import KnowledgeReadContext
 from .records import (
@@ -299,6 +300,7 @@ class SearchReadService:
         unique_revision_ids_requested = 0
         provenance_snapshot_calls = 0
         admitted_ids: tuple[str, ...] = ()
+        independent_evidence: dict[str, tuple[str, ...]] = {}
 
         if ordered_witnesses:
             admission, _provenance = context.evaluate_candidates(ordered_witnesses)
@@ -308,6 +310,7 @@ class SearchReadService:
             unique_revision_ids_requested = admission.work.revision_ids_requested
             provenance_snapshot_calls = admission.work.provenance_snapshot_calls
             admitted_ids = admission.admitted_assertion_ids
+            independent_evidence = dict(admission.independent_evidence)
 
         grouped: dict[str, list[ParsedAssertion]] = {}
         for assertion_id in admitted_ids:
@@ -322,7 +325,9 @@ class SearchReadService:
                     f"admitted match witness {assertion_id!r} references missing "
                     f"entity {subject_id!r}"
                 )
-            grouped.setdefault(subject_id, []).append(assertion)
+            grouped.setdefault(subject_id, []).append(
+                project_assertion_evidence(assertion, independent_evidence)
+            )
 
         ranked: list[SearchHit] = []
         entity_ids = set(grouped)

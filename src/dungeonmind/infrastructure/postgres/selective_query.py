@@ -603,7 +603,7 @@ class SelectiveQueryRead:
         self, directories: Sequence[Sequence[Any]], terms: EventPassageTerms, *,
         include_labels: bool = False,
     ) -> list[list[tuple[str, int]]]:
-        candidates: list[list[tuple[str, int, tuple[str, ...]]]] = []
+        candidates: list[list[tuple[str, int, Sequence[Sequence[str]]]]] = []
         dependency_ids: set[str] = set()
         for entries in directories:
             groups = []
@@ -614,7 +614,7 @@ class SelectiveQueryRead:
                     selector, terms, include_labels=include_labels,
                 ) and self._source_partition_visible(selector):
                     evidence = tuple(selector["evidence_ref_ids"])
-                    groups.append((group, count, evidence))
+                    groups.append((group, count, selector.get("evidence_groups", (evidence,))))
                     dependency_ids.update(evidence)
             candidates.append(groups)
         if not dependency_ids:
@@ -640,10 +640,13 @@ class SelectiveQueryRead:
         return [
             [
                 (group, count) for group, count, evidence in groups
-                if evidence_refs_pass(
-                    evidence, parsed=parsed, provenance=provenance, audience=audience,
-                    declared_labels=declared, domain_contract=self._domain, memo=memo,
-                ) is None
+                if any(
+                    evidence_refs_pass(
+                        refs, parsed=parsed, provenance=provenance, audience=audience,
+                        declared_labels=declared, domain_contract=self._domain, memo=memo,
+                    ) is None
+                    for refs in evidence
+                )
             ]
             for groups in candidates
         ]

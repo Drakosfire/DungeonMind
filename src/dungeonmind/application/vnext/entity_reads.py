@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Literal
 
@@ -14,6 +14,7 @@ from .admission import (
     collect_evidence_dependencies,
     collect_evidence_ref_dependencies,
     evidence_refs_pass,
+    project_assertion_evidence,
     visibility_visible,
 )
 from .errors import EntityReadIntegrityError
@@ -340,33 +341,6 @@ def _support_for_evidence_ids(
     return tuple(evidence), tuple(artifacts), tuple(revisions)
 
 
-def _support_for_admitted(
-    *,
-    context: KnowledgeReadContext,
-    admitted_ids: tuple[str, ...],
-    provenance: KnowledgeProvenanceSnapshot
-    | Sequence[KnowledgeProvenanceSnapshot]
-    | None,
-    integrity_error: type[Exception] = EntityReadIntegrityError,
-) -> tuple[
-    tuple[ParsedEvidenceRef, ...],
-    tuple[EntityReadSourceArtifact, ...],
-    tuple[EntityReadSourceRevision, ...],
-]:
-    """Compatibility helper for existing neighborhood assembly."""
-    evidence_ids = [
-        evidence_id
-        for assertion_id in admitted_ids
-        for evidence_id in context.parsed.assertion_evidence.get(assertion_id, ())
-    ]
-    return _support_for_evidence_ids(
-        context=context,
-        evidence_ids=evidence_ids,
-        provenance=provenance,
-        integrity_error=integrity_error,
-    )
-
-
 def _authorize_aliases(
     *,
     context: KnowledgeReadContext,
@@ -468,6 +442,7 @@ def _opposite_endpoint_id(assertion: ParsedAssertion, selected_entity_id: str) -
 
 def _admitted_assertions(
     context: KnowledgeReadContext, assertion_ids: Sequence[str],
+    independent_evidence: Mapping[str, tuple[str, ...]],
 ) -> tuple[ParsedAssertion, ...]:
     assertions = []
     for assertion_id in assertion_ids:
@@ -476,7 +451,7 @@ def _admitted_assertions(
             raise EntityReadIntegrityError(
                 f"admitted assertion missing from parsed revision: {assertion_id}"
             )
-        assertions.append(assertion)
+        assertions.append(project_assertion_evidence(assertion, independent_evidence))
     return tuple(assertions)
 
 
@@ -555,7 +530,9 @@ def _assemble(
             candidate_ids, project_provenance=project_provenance
         )
     admitted_ids = admission.admitted_assertion_ids
-    assertions_tuple = _admitted_assertions(context, admitted_ids)
+    assertions_tuple = _admitted_assertions(
+        context, admitted_ids, dict(admission.independent_evidence),
+    )
 
     related: list[ParsedEntity] = []
     endpoint_lookups = 0
@@ -601,8 +578,8 @@ def _assemble(
 
     support_evidence_ids = [
         evidence_id
-        for assertion_id in admitted_ids
-        for evidence_id in parsed.assertion_evidence.get(assertion_id, ())
+        for assertion in assertions_tuple
+        for evidence_id in assertion.metadata.evidence_ref_ids
     ]
     support_evidence_ids.extend(
         evidence_id for alias in aliases for evidence_id in alias.evidence_ref_ids
@@ -696,12 +673,12 @@ class EntityReadService:
 
     def list_entities(self, context: KnowledgeReadContext) -> EntityListResult:
         """Enumerate admitted presence once, without search, ranking or a result cap."""
-        listing, _ = self._list_entities(context)
+        listing, _, _ = self._list_entities(context)
         return listing
 
     def _list_entities(
         self, context: KnowledgeReadContext
-    ) -> tuple[EntityListResult, KnowledgeProvenanceSnapshot]:
+    ) -> tuple[EntityListResult, KnowledgeProvenanceSnapshot, dict[str, tuple[str, ...]]]:
         parsed = context.parsed
         admission, provenance = context.evaluate_candidates(tuple(parsed.assertions_by_id))
         identifiers: set[str] = set()
@@ -742,7 +719,7 @@ class EntityReadService:
             admitted_assertion_ids=admission.admitted_assertion_ids,
             completeness=completeness,
             result_digest=digest,
-        ), provenance
+        ), provenance, dict(admission.independent_evidence)
 
     def list_entities_with_aliases(
         self, context: KnowledgeReadContext
@@ -756,12 +733,14 @@ class EntityReadService:
         self, context: KnowledgeReadContext
     ) -> EntityListWithSupportResult:
         """Assemble authorized support without fetching another provenance snapshot."""
-        listing, provenance = self._list_entities(context)
+        listing, provenance, independent_evidence = self._list_entities(context)
         aliases, alias_provenance = self._listing_aliases(context, listing)
         evidence_ids = [
             evidence_id
             for assertion_id in listing.admitted_assertion_ids
-            for evidence_id in context.parsed.assertion_evidence.get(assertion_id, ())
+            for evidence_id in independent_evidence.get(
+                assertion_id, context.parsed.assertion_evidence.get(assertion_id, ())
+            )
         ]
         evidence_ids.extend(
             evidence_id for alias in aliases for evidence_id in alias.evidence_ref_ids
@@ -839,6 +818,7 @@ class EntityReadService:
         }
 
         admitted_ids: set[str] | None = None
+        shared_evidence: dict[str, tuple[str, ...]] = {}
         project = None
         if candidates_by_entity:
             if type(context.domain_policy) is AlwaysAdmitPolicy:
@@ -846,6 +826,7 @@ class EntityReadService:
                 # other gates inspect only the claim and its own dependencies.
                 admission = context.admit_candidates(tuple(all_candidates))
                 admitted_ids = set(admission.admitted_assertion_ids)
+                shared_evidence = dict(admission.independent_evidence)
             else:
                 project = _project_batched_assertion_provenance(context, all_candidates)
 
@@ -853,6 +834,7 @@ class EntityReadService:
         results = []
         for entity_id in entity_ids:
             candidates = candidates_by_entity.get(entity_id)
+            independent_evidence = shared_evidence
             if candidates is None:
                 visible = ()
             elif admitted_ids is not None:
@@ -860,10 +842,11 @@ class EntityReadService:
             else:
                 admission, _ = context._evaluate_candidates(candidates, project_provenance=project)
                 visible = admission.admitted_assertion_ids
+                independent_evidence = dict(admission.independent_evidence)
             results.append(EntityClaimsResult(
                 identity=_identity(context, entity_id),
                 found=candidates is not None,
-                assertions=_admitted_assertions(context, visible),
+                assertions=_admitted_assertions(context, visible, independent_evidence),
                 completeness=completeness,
             ))
         return tuple(results)
