@@ -332,6 +332,23 @@ def test_postgres_graph_overview_preserves_verified_source_authority(pg, monkeyp
         domain_contract=domain,
     )
     full = open_native_text_source_access_context(**args)
+    head_args = {**args, "revision_id": None}
+    connect = pg.database.connect
+    connections = []
+
+    def count_connection():
+        connections.append(True)
+        return connect()
+
+    with monkeypatch.context() as guard:
+        guard.setattr(pg.database, "connect", count_connection)
+        head_revision, _ = repo.get_head_revision_for_native_read(receipt.space_id)
+    assert len(connections) == 1
+    assert head_revision.revision.revision_id == receipt.published_revision_id
+    historical = open_native_graph_overview_context(
+        **{**args, "revision_id": genesis.published_revision_id}
+    )
+    assert historical.revision_id == genesis.published_revision_id
     cache = NativeGraphOverviewCache()
 
     def forbidden(*_args, **_kwargs):
@@ -339,7 +356,8 @@ def test_postgres_graph_overview_preserves_verified_source_authority(pg, monkeyp
 
     with monkeypatch.context() as guard:
         guard.setattr(builder, "_frozen_dense_index", forbidden)
-        first = open_native_graph_overview_context(**args, parsed_cache=cache)
+        first = open_native_graph_overview_context(**head_args, parsed_cache=cache)
+    assert first.revision_id == receipt.published_revision_id
     assert first.parsed.identity == full.parsed.identity
     assert first.parsed.entities_by_id == full.parsed.entities_by_id
     assert first.parsed.assertions_by_id == full.parsed.assertions_by_id
@@ -351,7 +369,7 @@ def test_postgres_graph_overview_preserves_verified_source_authority(pg, monkeyp
         space_id=receipt.space_id, source_artifact_id=receipt.source_artifact_id,
         source_revision_id=receipt.source_revision_id,
     )
-    second = open_native_graph_overview_context(**args, parsed_cache=cache)
+    second = open_native_graph_overview_context(**head_args, parsed_cache=cache)
     assert second.parsed is first.parsed
     assert second.source_view.epoch > first.source_view.epoch
     assert open_admitted_native_text(second, evidence).status == "unavailable"
@@ -363,7 +381,7 @@ def test_postgres_graph_overview_preserves_verified_source_authority(pg, monkeyp
             ("0" * 64, receipt.space_id, receipt.published_revision_id),
         )
     with pytest.raises(PersistenceIntegrityError, match="fingerprint"):
-        open_native_graph_overview_context(**args, parsed_cache=cache)
+        open_native_graph_overview_context(**head_args, parsed_cache=cache)
 
 
 @pytest.mark.parametrize("field", ["format", "parsed_format"])
