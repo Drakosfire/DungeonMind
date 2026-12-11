@@ -132,6 +132,27 @@ class InMemoryNativeSourceEvidenceRepository(InMemoryKnowledgeRevisionRepository
             receipt = self._native_receipts.get((space_id, admission_id))
             return None if receipt is None else receipt.model_copy(deep=True)
 
+    def list_native_origin_admissions(
+        self, *, space_id: str, namespace: str, object_id: str, through_epoch: int,
+        after_epoch: int = 0, limit: int = 100,
+    ) -> tuple[NativeSourceAdmissionReceiptV1, ...]:
+        if (
+            not namespace.strip() or not object_id.strip()
+            or min(after_epoch, through_epoch) < 0 or not 1 <= limit <= 100
+        ):
+            raise ValueError("Invalid native origin admission page")
+        with self._lock:
+            matches = (
+                receipt
+                for (receipt_space, _), receipt in self._native_receipts.items()
+                if receipt_space == space_id
+                and after_epoch < receipt.source_authority_epoch <= through_epoch
+                and receipt.origin is not None
+                and (receipt.origin.namespace, receipt.origin.object_id) == (namespace, object_id)
+            )
+            ordered = sorted(matches, key=lambda receipt: receipt.source_authority_epoch)
+            return tuple(receipt.model_copy(deep=True) for receipt in ordered[:limit])
+
     def publish_native_text_source_evidence(
         self,
         *,
