@@ -1380,7 +1380,7 @@ class _NativeSpanRecord:
 
 
 class _PostgresNativeTextSourceView:
-    __slots__ = ("_database", "_epoch", "_space_id", "_projection")
+    __slots__ = ("_database", "_epoch", "_projection", "_space_id")
 
     def __init__(
         self, database: ReadTransactions, space_id: str, epoch: int,
@@ -1391,7 +1391,11 @@ class _PostgresNativeTextSourceView:
         self._epoch = epoch
         self._projection = projection
 
-    def _project_artifacts(self, records, withdrawn):
+    def _project_artifacts(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        withdrawn: Sequence[tuple[str, str]] | set[tuple[str, str]],
+    ) -> dict[tuple[str, str], SourceArtifactV3]:
         """Apply the host's current policy to verified rows, preserving withdrawals."""
         entries = [
             (record["artifact"], record["revision"], record["origin"]) for record in records
@@ -1418,7 +1422,9 @@ class _PostgresNativeTextSourceView:
             if original.model_copy(update={
                 "visibility": artifact.visibility, "status": artifact.status,
             }) != artifact:
-                raise PersistenceIntegrityError("native source read projection changed record identity")
+                raise PersistenceIntegrityError(
+                    "native source read projection changed record identity",
+                )
             pair = (original.source_artifact_id, revision.source_revision_id)
             if pair in withdrawn or original.status == "retracted":
                 artifact = artifact.model_copy(update={"status": "retracted"})
@@ -1430,7 +1436,9 @@ class _PostgresNativeTextSourceView:
         return self._epoch
 
     def _with_transactions(self, transactions: ReadTransactions) -> _PostgresNativeTextSourceView:
-        return _PostgresNativeTextSourceView(transactions, self._space_id, self._epoch, self._projection)
+        return _PostgresNativeTextSourceView(
+            transactions, self._space_id, self._epoch, self._projection,
+        )
 
     @contextmanager
     def read_scope(self) -> Iterator[_PostgresNativeTextSourceView]:
