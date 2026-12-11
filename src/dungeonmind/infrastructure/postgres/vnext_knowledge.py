@@ -106,28 +106,43 @@ class PostgresKnowledgeRevisionRepository:
     ) -> tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None]:
         """Expose verified decoded rows to one read without adding them to the proof cache."""
         with self._database.transaction() as conn:
-            if self._verification_cache is not None:
-                payload: dict[str, Any] | None = None
+            return self._read_revision_for_native_read(conn, space_id, revision_id)
 
-                def keep_rows(rows: dict[str, Any]) -> None:
-                    nonlocal payload
-                    payload = rows
+    def get_head_revision_for_native_read(
+        self, space_id: str,
+    ) -> tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None]:
+        """Pin the head and verify its exact revision on one owned connection."""
+        with self._database.transaction() as conn:
+            head = _read_head(conn, space_id)
+            if head is None:
+                return None, None
+            return self._read_revision_for_native_read(conn, space_id, head.head_revision_id)
 
-                result = _read_verified_revision(
-                    conn, space_id, revision_id, self._verification_cache,
-                    keep_rows=keep_rows,
-                )
-                if result is None:
-                    return None, None
-                if result is not False:
-                    if payload is None:
-                        # A proof hit matched the complete current primary row.
-                        # Decode its sealed bytes only when the parsed cache misses.
-                        verified_json = result._payload_json
-                        return result, lambda: json.loads(verified_json)
-                    verified_rows = payload
-                    return result, lambda: verified_rows
-            return _read_revision(conn, space_id, revision_id), None
+    def _read_revision_for_native_read(
+        self, conn: Connection[Any], space_id: str, revision_id: str,
+    ) -> tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None]:
+        if self._verification_cache is not None:
+            payload: dict[str, Any] | None = None
+
+            def keep_rows(rows: dict[str, Any]) -> None:
+                nonlocal payload
+                payload = rows
+
+            result = _read_verified_revision(
+                conn, space_id, revision_id, self._verification_cache,
+                keep_rows=keep_rows,
+            )
+            if result is None:
+                return None, None
+            if result is not False:
+                if payload is None:
+                    # A proof hit matched the complete current primary row.
+                    # Decode its sealed bytes only when the parsed cache misses.
+                    verified_json = result._payload_json
+                    return result, lambda: json.loads(verified_json)
+                verified_rows = payload
+                return result, lambda: verified_rows
+        return _read_revision(conn, space_id, revision_id), None
 
     def get_native_read_artifact(self, stored: StoredKnowledgeRevision) -> bytes | None:
         """Return only current-version bound rows after full source verification.

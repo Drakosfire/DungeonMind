@@ -309,7 +309,7 @@ def open_native_graph_overview_context(
     *,
     repository: NativeSourceEvidenceRepository,
     space_id: str,
-    revision_id: str,
+    revision_id: str | None,
     domain_contract: (
         DomainContractDescriptor
         | Callable[[DomainContractRef, SemanticProfileRef], DomainContractDescriptor]
@@ -318,7 +318,11 @@ def open_native_graph_overview_context(
     parsed_cache: NativeGraphOverviewCache | None = None,
 ) -> NativeTextSourceAccessContext[ParsedGraphOverview]:
     """Open verified overview facts and a fresh source-authority epoch."""
-    stored, load_rows = _read_native_revision(repository, space_id, revision_id, True)
+    if revision_id is None:
+        stored, load_rows = _read_native_head_revision(repository, space_id)
+        revision_id = stored.revision.revision_id
+    else:
+        stored, load_rows = _read_native_revision(repository, space_id, revision_id, True)
     domain_snapshot = _verified_source_domain(stored.revision, domain_contract)
 
     def load() -> ParsedGraphOverview:
@@ -337,6 +341,30 @@ def open_native_graph_overview_context(
     return _open_source_context(
         repository, space_id, revision_id, parsed, domain_snapshot, audience_labels,
     )
+
+
+def _read_native_head_revision(
+    repository: NativeSourceEvidenceRepository,
+    space_id: str,
+) -> tuple[StoredKnowledgeRevision, Callable[[], dict[str, Any]] | None]:
+    if not space_id.strip():
+        raise KnowledgeReadContextIntegrityError("native source context identity is blank")
+    read_head = getattr(repository, "get_head_revision_for_native_read", None)
+    if not callable(read_head):
+        head = repository.get_head(space_id)
+        if head is None:
+            raise KnowledgeReadContextIntegrityError("native source context head is missing")
+        return _read_native_revision(repository, space_id, head.head_revision_id, True)
+    read_verified = cast(
+        Callable[[str], tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None]],
+        read_head,
+    )
+    stored, load_rows = read_verified(space_id)
+    if stored is None:
+        raise KnowledgeReadContextIntegrityError("native source context head revision is missing")
+    if stored.revision.space_id != space_id:
+        raise KnowledgeReadContextIntegrityError("native source context revision identity mismatch")
+    return stored, load_rows
 
 
 def _read_native_revision(
