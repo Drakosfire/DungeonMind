@@ -1547,3 +1547,63 @@ def test_active_source_membership_rejects_incomplete_or_corrupt_projection(pg, c
         open_selective_native_text_source_access_context(
             repository, **pin, domain_contract=resolve_domain,
         )
+
+
+def test_current_source_policy_applies_to_pinned_metadata_and_citations(pg):
+    from dungeonmind.contracts.vnext.native_source import NativeTextSourceOriginV1
+
+    writer = _repository(pg)
+    domain, profile, genesis = _init(writer)
+    origin = NativeTextSourceOriginV1(
+        namespace="test.producer", object_id="object:policy", revision_id="r:1",
+    )
+    request = _request(
+        space_id=genesis.space_id, parent_revision_id=genesis.published_revision_id,
+    ).model_copy(update={"origin": origin})
+    receipt = publish_native_text_source_evidence(
+        repository=writer, request=request, domain_contract=domain, semantic_profile=profile,
+    )
+    revoked = False
+
+    def policy(space, entries):
+        assert space == genesis.space_id
+        assert all(item_origin == origin for _, _, item_origin in entries)
+        return [
+            artifact.model_copy(update={"status": "retracted"}) if revoked else artifact
+            for artifact, _, _ in entries
+        ]
+
+    reader = PostgresNativeSourceEvidenceRepository(pg.database, source_read_projection=policy)
+    context = open_native_text_source_access_context(
+        repository=reader, space_id=genesis.space_id,
+        revision_id=receipt.published_revision_id, domain_contract=domain,
+    )
+    artifact_id, revision_id = receipt.source_artifact_id, receipt.source_revision_id
+    span_id = receipt.bindings[0].span_id
+
+    def check(view, expected):
+        metadata = view.get_native_metadata_snapshot(
+            artifact_ids=[artifact_id], revision_ids=[revision_id],
+        )
+        assert metadata.provenance.get_artifact(artifact_id).status == expected
+        assert metadata.get_origin(artifact_id, revision_id) == origin
+        row, = view.get_native_span_metadata(((artifact_id, revision_id, span_id),))
+        assert row.artifact.status == expected
+        exact = view.get_native_text_source(
+            source_artifact_id=artifact_id, source_revision_id=revision_id, span_id=span_id,
+        )
+        assert exact.source_artifact.status == expected
+
+    check(context.source_view, "active")
+    assert list_admitted_native_text_sources(context=context).sources
+    revoked = True
+    with context.source_view.read_scope() as view:
+        check(view.open_coherent_view(), "retracted")
+    assert not list_admitted_native_text_sources(context=context).sources
+    check(writer.open_native_source_view(genesis.space_id), "active")
+    revoked = False
+    check(context.source_view, "active")
+    writer.withdraw_native_source(
+        space_id=genesis.space_id, source_artifact_id=artifact_id, source_revision_id=revision_id,
+    )
+    check(reader.open_native_source_view(genesis.space_id), "retracted")

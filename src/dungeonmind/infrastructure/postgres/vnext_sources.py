@@ -557,6 +557,12 @@ def _read_native_receipt(
     return None if record is None else record["receipt"]
 
 
+NativeSourceReadProjection = Callable[
+    [str, Sequence[tuple[SourceArtifactV3, SourceRevisionV2, NativeTextSourceOriginV1 | None]]],
+    Sequence[SourceArtifactV3],
+]
+
+
 class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository):
     """Atomic source bytes, proof, native child, receipts and head/event adapter."""
 
@@ -567,6 +573,7 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
         verification_cache: VerifiedKnowledgeRevisionCache | None = None,
         after_revision_insert: Callable[[], None] | None = None,
         after_receipt_insert: Callable[[], None] | None = None,
+        source_read_projection: NativeSourceReadProjection | None = None,
         after_native_source_insert: Callable[[], None] | None = None,
         after_native_receipt_insert: Callable[[], None] | None = None,
         after_publication_commit: Callable[[], None] | None = None,
@@ -577,6 +584,7 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
             after_revision_insert=after_revision_insert,
             after_receipt_insert=after_receipt_insert,
         )
+        self._source_read_projection = source_read_projection
         self._after_native_source_insert = after_native_source_insert
         self._after_native_receipt_insert = after_native_receipt_insert
         self._after_native_publication_commit = after_publication_commit
@@ -1355,7 +1363,9 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
             ).fetchone()
             if row is None:
                 raise PersistenceIntegrityError("native source authority epoch row missing")
-            return _PostgresNativeTextSourceView(transactions, space_id, row["epoch"])
+            return _PostgresNativeTextSourceView(
+                transactions, space_id, row["epoch"], self._source_read_projection,
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1370,19 +1380,44 @@ class _NativeSpanRecord:
 
 
 class _PostgresNativeTextSourceView:
-    __slots__ = ("_database", "_epoch", "_space_id")
+    __slots__ = ("_database", "_epoch", "_space_id", "_projection")
 
-    def __init__(self, database: ReadTransactions, space_id: str, epoch: int) -> None:
+    def __init__(
+        self, database: ReadTransactions, space_id: str, epoch: int,
+        projection: NativeSourceReadProjection | None = None,
+    ) -> None:
         self._database = database
         self._space_id = space_id
         self._epoch = epoch
+        self._projection = projection
+
+    def _project_artifacts(self, records, withdrawn):
+        """Apply the host's current policy to verified rows, preserving withdrawals."""
+        entries = [
+            (record["artifact"], record["revision"], record["origin"]) for record in records
+        ]
+        projected = (
+            self._projection(self._space_id, entries)
+            if self._projection is not None else (artifact for artifact, _, _ in entries)
+        )
+        artifacts = {}
+        for (original, revision, _), artifact in zip(entries, projected, strict=True):
+            if original.model_copy(update={
+                "visibility": artifact.visibility, "status": artifact.status,
+            }) != artifact:
+                raise PersistenceIntegrityError("native source read projection changed record identity")
+            pair = (original.source_artifact_id, revision.source_revision_id)
+            if pair in withdrawn or original.status == "retracted":
+                artifact = artifact.model_copy(update={"status": "retracted"})
+            artifacts[pair] = artifact
+        return artifacts
 
     @property
     def epoch(self) -> int:
         return self._epoch
 
     def _with_transactions(self, transactions: ReadTransactions) -> _PostgresNativeTextSourceView:
-        return _PostgresNativeTextSourceView(transactions, self._space_id, self._epoch)
+        return _PostgresNativeTextSourceView(transactions, self._space_id, self._epoch, self._projection)
 
     @contextmanager
     def read_scope(self) -> Iterator[_PostgresNativeTextSourceView]:
@@ -1390,7 +1425,7 @@ class _PostgresNativeTextSourceView:
             yield self._with_transactions(transactions)
 
     def open_coherent_view(self) -> _PostgresNativeTextSourceView:
-        return _PostgresNativeTextSourceView(self._database, self._space_id, self._epoch)
+        return self._with_transactions(self._database)
 
     def get_provenance_snapshot(
         self, *, artifact_ids: Sequence[str], revision_ids: Sequence[str]
@@ -1429,8 +1464,11 @@ class _PostgresNativeTextSourceView:
                         list(requested_revisions),
                     ),
                 ).fetchall()
-                for record in _verified_native_metadata(conn, self._space_id, rows):
-                    artifact, revision = record["artifact"], record["revision"]
+                records = tuple(_verified_native_metadata(conn, self._space_id, rows))
+                projected = self._project_artifacts(records, ())
+                for record in records:
+                    revision = record["revision"]
+                    artifact = projected[(revision.source_artifact_id, revision.source_revision_id)]
                     if artifact.source_artifact_id in requested_artifacts:
                         artifacts[artifact.source_artifact_id] = artifact
                     if revision.source_revision_id in requested_revisions:
@@ -1568,16 +1606,16 @@ class _PostgresNativeTextSourceView:
             withdrawn = _withdrawn_sources(
                 conn, self._space_id, sorted({artifact for artifact, _ in requested}), self._epoch
             )
-            for row in rows:
+            records = [
+                _verify_native_record(
+                    row, None, self._space_id, row["admission_id"], include_body=include_body,
+                )
+                for row in rows
+            ]
+            projected = self._project_artifacts(records, withdrawn)
+            for row, record in zip(rows, records, strict=True):
                 pair = (row["source_artifact_id"], row["source_revision_id"])
                 admission_id = row["admission_id"]
-                record = _verify_native_record(
-                    row,
-                    None,
-                    self._space_id,
-                    admission_id,
-                    include_body=include_body,
-                )
                 if (
                     not include_body
                     and hash_stored_body
@@ -1594,9 +1632,7 @@ class _PostgresNativeTextSourceView:
                         )
                     )
 
-                artifact = record["artifact"]
-                if pair in withdrawn:
-                    artifact = artifact.model_copy(update={"status": "retracted"})
+                artifact = projected[pair]
                 for span_id in requested[pair] & proofs.keys():
                     proof, epoch = proofs[span_id]
                     resolved[(*pair, span_id)] = _NativeSpanRecord(
@@ -1983,11 +2019,12 @@ class _PostgresNativeTextSourceView:
                 if extra is None:
                     return None
                 span, proof_epoch = extra
-            artifact = record["artifact"]
-            if (source_artifact_id, source_revision_id) in _withdrawn_sources(
-                conn, self._space_id, (source_artifact_id,), self._epoch
-            ):
-                artifact = artifact.model_copy(update={"status": "retracted"})
+            withdrawn = _withdrawn_sources(
+                conn, self._space_id, (source_artifact_id,), self._epoch,
+            )
+            artifact = self._project_artifacts((record,), withdrawn)[
+                (source_artifact_id, source_revision_id)
+            ]
             return StoredNativeTextSource(
                 source_artifact=artifact,
                 source_revision=record["revision"],
