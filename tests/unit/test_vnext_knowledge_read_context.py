@@ -623,6 +623,10 @@ def test_independent_evidence_withdraws_only_the_failed_group_and_last_support()
     assert len(claims.assertions) == 2
     assert claims.assertions[0].metadata.evidence_ref_ids == ("ev:b",)
     assert claims.assertions[0].metadata.domain_metadata == ()
+    catalogue, assertions = EntityReadService().list_entities_with_assertions(visible)
+    assert catalogue.admitted_assertion_ids == ("asrt:independent", "asrt:manual")
+    assert assertions[0].metadata.evidence_ref_ids == ("ev:b",)
+    assert assertions[0].metadata.domain_metadata == ()
     proof = EvidenceReadService()
     assert not proof.get_evidence(visible, "ev:a").available
     assert proof.get_evidence(visible, "ev:b").available

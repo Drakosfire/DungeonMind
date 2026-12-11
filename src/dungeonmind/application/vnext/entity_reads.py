@@ -676,6 +676,15 @@ class EntityReadService:
         listing, _, _ = self._list_entities(context)
         return listing
 
+    def list_entities_with_assertions(
+        self, context: KnowledgeReadContext,
+    ) -> tuple[EntityListResult, tuple[ParsedAssertion, ...]]:
+        """Return the catalogue and its claims with the same admitted support."""
+        listing, _, independent_evidence = self._list_entities(context)
+        return listing, _admitted_assertions(
+            context, listing.admitted_assertion_ids, independent_evidence,
+        )
+
     def _list_entities(
         self, context: KnowledgeReadContext
     ) -> tuple[EntityListResult, KnowledgeProvenanceSnapshot, dict[str, tuple[str, ...]]]:
