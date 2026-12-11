@@ -56,6 +56,7 @@ from dungeonmind.infrastructure.postgres.vnext_operator_sources import (
 from tests.unit.test_vnext_native_source_admission import (
     BODY,
     NOW,
+    _assert_exact_origin_admissions,
     _domain,
     _profile,
     _request,
@@ -890,6 +891,25 @@ def test_postgres_different_admissions_racing_same_parent_have_one_winner(pg):
     assert sum(not isinstance(item, KnowledgeStaleParentRevisionError) for item in outcomes) == 1
     assert sum(isinstance(item, KnowledgeStaleParentRevisionError) for item in outcomes) == 1
     assert len(_knowledge(repository).head_events("space:postgres-native-source")) == 2
+
+
+def test_postgres_lists_exact_origin_admissions_without_opening_bodies(pg, monkeypatch):
+    from dungeonmind.infrastructure.postgres import vnext_sources as storage
+
+    repository = _repository(pg)
+    domain, profile, genesis = _init(repository)
+    verify = storage._verified_native_metadata
+    observed = []
+
+    def metadata(conn, space, rows):
+        for row in rows:
+            assert "body_bytes" not in row
+            observed.append(row["admission_id"])
+        return verify(conn, space, rows)
+
+    monkeypatch.setattr(storage, "_verified_native_metadata", metadata)
+    _assert_exact_origin_admissions(repository, domain, profile, genesis)
+    assert set(observed) == {"admit:z", "admit:a"}
 
 
 def test_postgres_source_metadata_reads_no_body_and_defers_byte_verification(pg, monkeypatch):

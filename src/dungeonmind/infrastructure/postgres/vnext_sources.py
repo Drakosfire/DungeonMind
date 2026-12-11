@@ -524,6 +524,32 @@ def _verify_native_record(
     }
 
 
+def _verified_native_metadata(
+    conn: Connection[Any], space_id: str, rows: Sequence[dict[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    if not rows:
+        return
+    span_rows = conn.execute(
+        sql.SQL(
+            """
+            SELECT admission_id, span_id, evidence_ref_id, proof
+            FROM {}.knowledge_native_source_spans
+            WHERE space_id = %s AND admission_id = ANY(%s)
+            """
+        ).format(sql.Identifier(SCHEMA)),
+        (space_id, [row["admission_id"] for row in rows]),
+    ).fetchall()
+    spans_by_admission: dict[str, list[dict[str, Any]]] = {}
+    for span in span_rows:
+        spans_by_admission.setdefault(span["admission_id"], []).append(span)
+    for row in rows:
+        admission_id = row["admission_id"]
+        yield _verify_native_record(
+            row, spans_by_admission.get(admission_id, ()), space_id, admission_id,
+            include_body=False,
+        )
+
+
 def _read_native_receipt(
     conn: Connection[Any], space_id: str, admission_id: str
 ) -> NativeSourceAdmissionReceiptV1 | None:
@@ -683,6 +709,36 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
     ) -> NativeSourceAdmissionReceiptV1 | None:
         with self._database.transaction() as conn:
             return _read_native_receipt(conn, space_id, admission_id)
+
+    def list_native_origin_admissions(
+        self, *, space_id: str, namespace: str, object_id: str, through_epoch: int,
+        after_epoch: int = 0, limit: int = 100,
+    ) -> tuple[NativeSourceAdmissionReceiptV1, ...]:
+        if (
+            not namespace.strip() or not object_id.strip()
+            or min(after_epoch, through_epoch) < 0 or not 1 <= limit <= 100
+        ):
+            raise ValueError("Invalid native origin admission page")
+        with self._database.transaction() as conn:
+            rows = conn.execute(
+                sql.SQL(
+                    """
+                    SELECT space_id, admission_id, command_sha256, source_authority_epoch,
+                           source_artifact_id, source_revision_id, published_revision_id,
+                           source_artifact, source_revision, origin, span_proofs,
+                           receipt_payload, record_fingerprint
+                    FROM {}.knowledge_native_source_admissions
+                    WHERE space_id = %s AND source_authority_epoch > %s
+                        AND source_authority_epoch <= %s
+                        AND origin ->> 'namespace' = %s AND origin ->> 'object_id' = %s
+                    ORDER BY source_authority_epoch LIMIT %s
+                    """
+                ).format(sql.Identifier(SCHEMA)),
+                (space_id, after_epoch, through_epoch, namespace, object_id, limit),
+            ).fetchall()
+            return tuple(
+                record["receipt"] for record in _verified_native_metadata(conn, space_id, rows)
+            )
 
     def publish_native_text_source_evidence(
         self,
@@ -1373,34 +1429,13 @@ class _PostgresNativeTextSourceView:
                         list(requested_revisions),
                     ),
                 ).fetchall()
-                spans_by_admission: dict[str, list[dict[str, Any]]] = {}
-                if rows:
-                    span_rows = conn.execute(
-                        sql.SQL(
-                            """
-                            SELECT admission_id, span_id, evidence_ref_id, proof
-                            FROM {}.knowledge_native_source_spans
-                            WHERE space_id = %s AND admission_id = ANY(%s)
-                            """
-                        ).format(sql.Identifier(SCHEMA)),
-                        (self._space_id, [row["admission_id"] for row in rows]),
-                    ).fetchall()
-                    for span in span_rows:
-                        spans_by_admission.setdefault(span["admission_id"], []).append(span)
-                for row in rows:
-                    admission_id = row["admission_id"]
-                    record = _verify_native_record(
-                        row,
-                        spans_by_admission.get(admission_id, ()),
-                        self._space_id,
-                        admission_id,
-                        include_body=False,
-                    )
-                    if row["source_artifact_id"] in requested_artifacts:
-                        artifacts[row["source_artifact_id"]] = record["artifact"]
-                    if row["source_revision_id"] in requested_revisions:
-                        revisions[row["source_revision_id"]] = record["revision"]
-                        pair = (row["source_artifact_id"], row["source_revision_id"])
+                for record in _verified_native_metadata(conn, self._space_id, rows):
+                    artifact, revision = record["artifact"], record["revision"]
+                    if artifact.source_artifact_id in requested_artifacts:
+                        artifacts[artifact.source_artifact_id] = artifact
+                    if revision.source_revision_id in requested_revisions:
+                        revisions[revision.source_revision_id] = revision
+                        pair = (artifact.source_artifact_id, revision.source_revision_id)
                         origins[pair] = record["origin"]
                 pdf_rows = conn.execute(
                     """
