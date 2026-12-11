@@ -30,6 +30,7 @@ from dungeonmind.application.vnext.entity_reads import EntityReadService
 from dungeonmind.application.vnext.errors import (
     CandidateAdmissionIntegrityError,
     KnowledgeReadContextIntegrityError,
+    RevisionStructuralIntegrityError,
 )
 from dungeonmind.application.vnext.evidence_reads import EvidenceReadService
 from dungeonmind.application.vnext.provenance import (
@@ -563,6 +564,34 @@ def _mini_context_for_assertions(
         domain_policy=AlwaysAdmitPolicy(policy_id=domain_contract.admission_policy_id),
         source_reader=reader,
     )
+
+
+@pytest.mark.parametrize("role", ["context", "contradiction"])
+def test_independent_evidence_groups_require_an_actual_support_reference(role):
+    evidence = (
+        EvidenceRefV3(
+            evidence_ref_id="ev:a", source_artifact_id="doc:one",
+            evidence_role="support", can_open_source=False, can_highlight_span=False,
+        ),
+        EvidenceRefV3(
+            evidence_ref_id="ev:b", source_artifact_id="doc:two",
+            evidence_role=role, can_open_source=False, can_highlight_span=False,
+        ),
+    )
+    metadata = _default_metadata(
+        evidence_ref_ids=["ev:a", "ev:b"],
+        domain_metadata=[DomainMetadataEntry(
+            schema=INDEPENDENT_EVIDENCE_GROUPS, payload=[["ev:a"], ["ev:b"]],
+        )],
+    )
+    with pytest.raises(RevisionStructuralIntegrityError, match="group without support evidence"):
+        _mini_context_for_assertions(
+            [_assertion_with_metadata("asrt:independent", metadata)],
+            ProjectionRequest(
+                space_id="space:org-memory", scope_selector=ScopeSelector(include_unscoped=True),
+            ),
+            evidence=evidence,
+        )
 
 
 def test_independent_evidence_withdraws_only_the_failed_group_and_last_support():

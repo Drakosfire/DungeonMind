@@ -371,6 +371,13 @@ def validate_request_vocabulary(
             )
 
 
+def has_support_evidence(parsed: CandidateFacts, refs: Sequence[str]) -> bool:
+    return any(
+        record is not None and record.evidence_role == "support"
+        for record in map(parsed.get_evidence, refs)
+    )
+
+
 def assess_assertion_evidence(
     assertion: ParsedAssertion,
     *,
@@ -400,6 +407,8 @@ def assess_assertion_evidence(
     surviving: set[str] = set()
     first_exclusion = None
     for group in alternatives:
+        if not has_support_evidence(parsed, group):
+            continue
         reason = evidence_refs_pass(
             group,
             parsed=parsed,

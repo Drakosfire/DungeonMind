@@ -247,6 +247,13 @@ def _decode_records(
                 )
 
         parsed_metadata = _parse_assertion_metadata(meta, assertion_id=aid)
+        if parsed_metadata.evidence_groups is not None and any(
+            not any(evidence_dict[ref].evidence_role == "support" for ref in group)
+            for group in parsed_metadata.evidence_groups
+        ):
+            raise RevisionStructuralIntegrityError(
+                f"Assertion {aid!r} has an independent group without support evidence"
+            )
 
         assertions_dict[aid] = ParsedAssertion(
             assertion_id=aid,

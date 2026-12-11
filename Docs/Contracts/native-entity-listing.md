@@ -39,7 +39,9 @@ reinterpreted as native IDs merely because their text formats match.
 A domain can declare the assertion metadata schema
 `dungeonmind.support:independent_evidence_v1`. Its payload is a nonempty JSON
 array of nonempty arrays of evidence IDs. The union must equal the assertion's
-evidence IDs. Each inner array describes jointly required evidence. The
+evidence IDs. Each inner array describes jointly required evidence and must
+contain a support reference. Context or contradiction alone cannot keep a
+claim admitted. The
 assertion is admitted only when at least one complete group passes the exact
 source and audience gates. Assertions without this metadata continue to
 require the complete evidence chain.
