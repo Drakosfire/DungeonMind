@@ -209,7 +209,7 @@ class NativeSourceEvidenceRepository(KnowledgeRevisionRepository, Protocol):
         self, *, space_id: str, namespace: str, object_id: str, through_epoch: int,
         after_epoch: int = 0, limit: int = 100,
     ) -> tuple[NativeSourceAdmissionReceiptV1, ...]:
-        """Page retained admissions for an exact producer origin through the caller's pinned epoch."""
+        """Page retained admissions for an exact producer origin at a pinned epoch."""
         ...
 
     def publish_native_text_source_evidence(

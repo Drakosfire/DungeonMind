@@ -186,13 +186,22 @@ def _assert_exact_origin_admissions(repository, domain, profile, genesis):
             namespace=namespace, object_id=obj, revision_id=origin_revision,
         )})
         return publish_native_text_source_evidence(
-            repository=repository, request=request, domain_contract=domain, semantic_profile=profile,
+            repository=repository, request=request,
+            domain_contract=domain, semantic_profile=profile,
         )
 
-    first = publish("admit:z", "producer:build", "doc:one", "version:1", genesis.published_revision_id)
-    other = publish("admit:c", "producer:other", "doc:one", "version:1", first.published_revision_id)
-    neighbor = publish("admit:b", "producer:build", "doc:two", "version:1", other.published_revision_id)
-    second = publish("admit:a", "producer:build", "doc:one", "version:2", neighbor.published_revision_id)
+    first = publish(
+        "admit:z", "producer:build", "doc:one", "version:1", genesis.published_revision_id,
+    )
+    other = publish(
+        "admit:c", "producer:other", "doc:one", "version:1", first.published_revision_id,
+    )
+    neighbor = publish(
+        "admit:b", "producer:build", "doc:two", "version:1", other.published_revision_id,
+    )
+    second = publish(
+        "admit:a", "producer:build", "doc:one", "version:2", neighbor.published_revision_id,
+    )
     query = dict(space_id=genesis.space_id, namespace="producer:build", object_id="doc:one")
 
     first_page = repository.list_native_origin_admissions(
@@ -200,7 +209,8 @@ def _assert_exact_origin_admissions(repository, domain, profile, genesis):
     )
     assert first_page == (first,)
     assert repository.list_native_origin_admissions(
-        **query, through_epoch=second.source_authority_epoch, after_epoch=first.source_authority_epoch,
+        **query, through_epoch=second.source_authority_epoch,
+        after_epoch=first.source_authority_epoch,
     ) == (second,)
     assert repository.list_native_origin_admissions(
         **query, through_epoch=neighbor.source_authority_epoch,
@@ -214,7 +224,9 @@ def _assert_exact_origin_admissions(repository, domain, profile, genesis):
         source_revision_id=first.source_revision_id,
     )
     current_epoch = repository.open_native_source_view(genesis.space_id).epoch
-    assert repository.list_native_origin_admissions(**query, through_epoch=current_epoch) == (first, second)
+    assert repository.list_native_origin_admissions(
+        **query, through_epoch=current_epoch,
+    ) == (first, second)
 
 
 def test_lists_exact_retained_origin_admissions_at_pinned_epoch():
