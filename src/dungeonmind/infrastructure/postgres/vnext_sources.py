@@ -1396,10 +1396,23 @@ class _PostgresNativeTextSourceView:
         entries = [
             (record["artifact"], record["revision"], record["origin"]) for record in records
         ]
-        projected = (
-            self._projection(self._space_id, entries)
-            if self._projection is not None else (artifact for artifact, _, _ in entries)
-        )
+        if self._projection is None:
+            return {
+                (artifact.source_artifact_id, revision.source_revision_id): (
+                    artifact.model_copy(update={"status": "retracted"})
+                    if (artifact.source_artifact_id, revision.source_revision_id) in withdrawn
+                    else artifact
+                )
+                for artifact, revision, _ in entries
+            }
+        projected = self._projection(self._space_id, [
+            (
+                artifact.model_copy(deep=True),
+                revision.model_copy(deep=True),
+                origin.model_copy(deep=True) if origin is not None else None,
+            )
+            for artifact, revision, origin in entries
+        ])
         artifacts = {}
         for (original, revision, _), artifact in zip(entries, projected, strict=True):
             if original.model_copy(update={

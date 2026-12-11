@@ -1559,15 +1559,27 @@ def test_current_source_policy_applies_to_pinned_metadata_and_citations(pg):
     )
     request = _request(
         space_id=genesis.space_id, parent_revision_id=genesis.published_revision_id,
-    ).model_copy(update={"origin": origin})
+    )
+    prefix = BODY[:7].encode()
+    request = request.model_copy(update={
+        "origin": origin,
+        "spans": [*request.spans, NativeTextEvidenceSpanRequestV1(
+            client_ref="bounded", evidence_role="support", start_byte=0, end_byte=len(prefix),
+            expected_slice_sha256=sha256(prefix).hexdigest(),
+        )],
+    })
     receipt = publish_native_text_source_evidence(
         repository=writer, request=request, domain_contract=domain, semantic_profile=profile,
     )
     revoked = False
+    tamper = False
 
     def policy(space, entries):
         assert space == genesis.space_id
         assert all(item_origin == origin for _, _, item_origin in entries)
+        if tamper:
+            for artifact, _, _ in entries:
+                artifact.source_classification = "test.source:changed"
         return [
             artifact.model_copy(update={"status": "retracted"}) if revoked else artifact
             for artifact, _, _ in entries
@@ -1596,10 +1608,26 @@ def test_current_source_policy_applies_to_pinned_metadata_and_citations(pg):
 
     check(context.source_view, "active")
     assert list_admitted_native_text_sources(context=context).sources
+    bounded = next(proof for proof in receipt.bindings if proof.client_ref == "bounded")
+    evidence_id = bounded.evidence_ref_id
+    assert open_admitted_native_text(context, evidence_id).status == "available"
+    passages = open_admitted_native_evidence_spans(context, (evidence_id,))
+    assert passages.passages[0] is not None
+    tamper = True
+    with pytest.raises(PersistenceIntegrityError, match="changed record identity"):
+        check(context.source_view, "active")
+    tamper = False
     revoked = True
     with context.source_view.read_scope() as view:
         check(view.open_coherent_view(), "retracted")
     assert not list_admitted_native_text_sources(context=context).sources
+    assert open_admitted_native_text(context, evidence_id).status == "unavailable"
+
+    def reuse(*_):
+        pytest.fail("revoked document bytes reached the reuse boundary")
+
+    denied = open_admitted_native_evidence_spans(context, (evidence_id,), reuse_transfer=reuse)
+    assert denied.passages == (None,)
     check(writer.open_native_source_view(genesis.space_id), "active")
     revoked = False
     check(context.source_view, "active")
