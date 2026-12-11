@@ -31,17 +31,22 @@ from dungeonmind.contracts.vnext.source import SourceArtifactV3, SourceRevisionV
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError, PersistenceUnavailableError
 
-from ._read_artifact import decode_read_artifact, parse_verified_source_rows
+from ._read_artifact import (
+    _parse_verified_overview_rows,
+    decode_read_artifact,
+    parse_verified_source_rows,
+)
 from .admission import _contract_visibility_visible
 from .builder import (
     NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    _build_graph_overview,
     _build_parsed_knowledge_revision_from_records,
     build_parsed_knowledge_revision,
 )
 from .errors import KnowledgeReadContextIntegrityError, NativeTextSourceAccessIntegrityError
 from .frozen_json import FrozenDict
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
-from .model import ParsedKnowledgeRevision
+from .model import ParsedGraphOverview, ParsedKnowledgeRevision
 from .ports import (
     NativeSourceEvidenceRepository,
     NativeSpanTransferReservation,
@@ -82,7 +87,9 @@ class NativeTextSourceMembership:
 
 
 _MembershipT = TypeVar(
-    "_MembershipT", bound=ParsedKnowledgeRevision | NativeTextSourceMembership, covariant=True,
+    "_MembershipT",
+    bound=ParsedKnowledgeRevision | ParsedGraphOverview | NativeTextSourceMembership,
+    covariant=True,
 )
 
 
@@ -133,6 +140,34 @@ class NativeTextSpanSearch:
     scanned_bytes: int
 
 
+def _verified_revision_key(stored: StoredKnowledgeRevision) -> tuple[str, str, str]:
+    # The key retains the exact envelope and body representations.
+    return (
+        canonical_json(stored.revision.model_dump(mode="json")),
+        stored.graph_payload_sha256,
+        stored._payload_json,
+    )
+
+
+class NativeGraphOverviewCache:
+    """Keep one immutable overview, reusable only after a fresh exact revision read."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._entry: tuple[tuple[str, str, str], ParsedGraphOverview] | None = None
+
+    def _parse_using(
+        self, stored: StoredKnowledgeRevision, load: Callable[[], ParsedGraphOverview],
+    ) -> ParsedGraphOverview:
+        key = _verified_revision_key(stored)
+        with self._lock:
+            if self._entry is not None and self._entry[0] == key:
+                return self._entry[1]
+            parsed = load()
+            self._entry = (key, parsed)
+            return parsed
+
+
 class NativeParsedRevisionCache:
     """Keep one immutable parsed graph for repeated reads of a verified revision."""
 
@@ -168,13 +203,7 @@ class NativeParsedRevisionCache:
         stored: StoredKnowledgeRevision,
         load: Callable[[], ParsedKnowledgeRevision],
     ) -> ParsedKnowledgeRevision:
-        # Snapshot representation rather than retaining a mutable envelope model.
-        # Equal-instant offsets and bool/int JSON must not collapse into one key.
-        key = (
-            canonical_json(stored.revision.model_dump(mode="json")),
-            stored.graph_payload_sha256,
-            stored._payload_json,
-        )
+        key = _verified_revision_key(stored)
         with self._lock:
             if self._entry is not None and self._entry[0] == key:
                 return self._entry[1]
@@ -251,23 +280,9 @@ def open_native_text_source_access_context(
     A descriptor resolver receives both descriptor references from the loaded revision.
     Both descriptor forms undergo the same pin validation.
     """
-    if not space_id.strip() or not revision_id.strip():
-        raise KnowledgeReadContextIntegrityError("native source context identity is blank")
-    read_rows = getattr(repository, "get_revision_for_native_read", None)
-    if prefer_verified_source_rows and callable(read_rows):
-        read_verified = cast(
-            Callable[
-                [str, str],
-                tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None],
-            ],
-            read_rows,
-        )
-        stored, load_rows = read_verified(space_id, revision_id)
-    else:
-        stored = repository.get_revision(space_id, revision_id)
-        load_rows = None
-    if stored is None:
-        raise KnowledgeReadContextIntegrityError("native source context revision is missing")
+    stored, load_rows = _read_native_revision(
+        repository, space_id, revision_id, prefer_verified_source_rows,
+    )
     domain_snapshot = _verified_source_domain(stored.revision, domain_contract)
 
     def load_parsed() -> ParsedKnowledgeRevision:
@@ -285,6 +300,81 @@ def open_native_text_source_access_context(
     parsed = (
         load_parsed() if parsed_cache is None else parsed_cache._parse_using(stored, load_parsed)
     )
+    return _open_source_context(
+        repository, space_id, revision_id, parsed, domain_snapshot, audience_labels,
+    )
+
+
+def open_native_graph_overview_context(
+    *,
+    repository: NativeSourceEvidenceRepository,
+    space_id: str,
+    revision_id: str,
+    domain_contract: (
+        DomainContractDescriptor
+        | Callable[[DomainContractRef, SemanticProfileRef], DomainContractDescriptor]
+    ),
+    audience_labels: Sequence[str] = (),
+    parsed_cache: NativeGraphOverviewCache | None = None,
+) -> NativeTextSourceAccessContext[ParsedGraphOverview]:
+    """Open verified overview facts and a fresh source-authority epoch."""
+    stored, load_rows = _read_native_revision(repository, space_id, revision_id, True)
+    domain_snapshot = _verified_source_domain(stored.revision, domain_contract)
+
+    def load() -> ParsedGraphOverview:
+        if load_rows is not None:
+            parsed = _parse_verified_overview_rows(stored, load_rows())
+            if parsed is not None:
+                return parsed
+        return _build_graph_overview(
+            stored.revision,
+            decode_native_graph_payload(
+                stored.graph_payload, graph_schema=stored.revision.graph_schema,
+            ),
+        )
+
+    parsed = load() if parsed_cache is None else parsed_cache._parse_using(stored, load)
+    return _open_source_context(
+        repository, space_id, revision_id, parsed, domain_snapshot, audience_labels,
+    )
+
+
+def _read_native_revision(
+    repository: NativeSourceEvidenceRepository,
+    space_id: str,
+    revision_id: str,
+    prefer_verified_source_rows: bool,
+) -> tuple[StoredKnowledgeRevision, Callable[[], dict[str, Any]] | None]:
+    if not space_id.strip() or not revision_id.strip():
+        raise KnowledgeReadContextIntegrityError("native source context identity is blank")
+    read_rows = getattr(repository, "get_revision_for_native_read", None)
+    if prefer_verified_source_rows and callable(read_rows):
+        read_verified = cast(
+            Callable[
+                [str, str],
+                tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None],
+            ],
+            read_rows,
+        )
+        stored, load_rows = read_verified(space_id, revision_id)
+    else:
+        stored = repository.get_revision(space_id, revision_id)
+        load_rows = None
+    if stored is None:
+        raise KnowledgeReadContextIntegrityError("native source context revision is missing")
+    if (stored.revision.space_id, stored.revision.revision_id) != (space_id, revision_id):
+        raise KnowledgeReadContextIntegrityError("native source context revision identity mismatch")
+    return stored, load_rows
+
+
+def _open_source_context(
+    repository: NativeSourceEvidenceRepository,
+    space_id: str,
+    revision_id: str,
+    parsed: _MembershipT,
+    domain_snapshot: DomainContractDescriptor,
+    audience_labels: Sequence[str],
+) -> NativeTextSourceAccessContext[_MembershipT]:
     view = repository.open_native_source_view(space_id)
     return NativeTextSourceAccessContext(
         space_id=space_id,

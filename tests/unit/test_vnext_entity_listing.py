@@ -7,6 +7,7 @@ import pytest
 
 from dungeonmind.application.vnext import EntityListResult, EntityReadService
 from dungeonmind.application.vnext.admission import ExcludeByAssertionIdPolicy
+from dungeonmind.application.vnext.builder import _build_graph_overview_from_records
 from dungeonmind.application.vnext.errors import EntityReadIntegrityError
 from dungeonmind.application.vnext.frozen_json import FrozenDict
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
@@ -86,6 +87,14 @@ def adjusted(ctx, *, request=None, policy=None, parsed=None, reader=None):
     )
 
 
+def overview_context(ctx):
+    parsed = ctx.parsed
+    return adjusted(ctx, parsed=_build_graph_overview_from_records(
+        parsed.identity, entities=parsed.entities_by_id, assertions=parsed.assertions_by_id,
+        aliases=parsed.aliases_by_id, evidence=parsed.evidence_by_id,
+    ))
+
+
 def ids(result):
     return tuple(entity.entity_id for entity in result.entities)
 
@@ -98,6 +107,7 @@ def test_complete_listing_includes_incoming_only_endpoint_not_orphan():
     assert result.admitted_assertion_ids == ("a:visible",)
     assert result.identity == ctx.parsed.identity
     assert result.completeness.status == "complete"
+    assert SVC.list_entities(overview_context(ctx)) == result
     # Presence is not an endpoint fact grant.
     assert SVC.get_entity(ctx, "ent:incoming-only").assertions == ()
 
@@ -145,6 +155,7 @@ def test_denied_relationship_does_not_introduce_either_endpoint(gate):
     assert ids(result) == result.admitted_assertion_ids == ()
     assert result.completeness.status == "complete"
     assert "ent:incoming-only" not in str(asdict(result))
+    assert SVC.list_entities(overview_context(ctx)) == result
 
 
 def test_independent_admitted_presence_survives_a_denied_edge():

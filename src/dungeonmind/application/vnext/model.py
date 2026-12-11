@@ -43,6 +43,49 @@ def _sha256(data: bytes) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class ParsedGraphOverview:
+    """Verified revision facts for complete listing and admission, without lookup indexes."""
+
+    identity: ParsedKnowledgeRevisionIdentity
+    entities_by_id: FrozenDict[str, ParsedEntity]
+    assertions_by_id: FrozenDict[str, ParsedAssertion]
+    evidence_by_id: FrozenDict[str, ParsedEvidenceRef]
+
+    @property
+    def space_id(self) -> str:
+        return self.identity.space_id
+
+    @property
+    def revision_id(self) -> str:
+        return self.identity.revision_id
+
+    @property
+    def graph_schema(self) -> str:
+        return self.identity.graph_schema
+
+    @property
+    def graph_payload_sha256(self) -> str:
+        return self.identity.graph_payload_sha256
+
+    @property
+    def domain_contract_ref(self) -> ParsedDomainContractRef:
+        return self.identity.domain_contract_ref
+
+    @property
+    def semantic_profile_ref(self) -> ParsedSemanticProfileRef:
+        return self.identity.semantic_profile_ref
+
+    def get_entity(self, entity_id: str) -> ParsedEntity | None:
+        return self.entities_by_id.get(entity_id)
+
+    def get_assertion(self, assertion_id: str) -> ParsedAssertion | None:
+        return self.assertions_by_id.get(assertion_id)
+
+    def get_evidence(self, evidence_ref_id: str) -> ParsedEvidenceRef | None:
+        return self.evidence_by_id.get(evidence_ref_id)
+
+
+@dataclass(frozen=True, slots=True)
 class ParsedKnowledgeRevision:
     """An immutable, deterministic, revision-local representation of decoded vNext knowledge.
 

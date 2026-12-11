@@ -76,11 +76,13 @@ from .materialization import (
 )
 from .model import (
     PARSED_REVISION_FORMAT_VERSION,
+    ParsedGraphOverview,
     ParsedKnowledgeRevision,
     compute_compatibility_key,
     compute_semantic_digest,
 )
 from .native_source_access import (
+    NativeGraphOverviewCache,
     NativeTextPassage,
     NativeTextPassageBatch,
     NativeTextSourceAccessContext,
@@ -93,6 +95,7 @@ from .native_source_access import (
     open_admitted_native_span,
     open_admitted_native_text,
     open_admitted_native_text_batch,
+    open_native_graph_overview_context,
     open_native_text_source_access_context,
     refresh_native_text_source_access_context,
     refresh_native_text_source_access_scope,
@@ -217,6 +220,7 @@ __all__ = [
     "KnowledgeReadContextIntegrityError",
     "KnowledgeSpaceProvisioningConflictError",
     "KnowledgeStaleParentRevisionError",
+    "NativeGraphOverviewCache",
     "NativeTextPassage",
     "NativeTextPassageBatch",
     "NativeTextSourceAccessContext",
@@ -241,6 +245,7 @@ __all__ = [
     "ParsedEntity",
     "ParsedEntityRefValue",
     "ParsedEvidenceRef",
+    "ParsedGraphOverview",
     "ParsedIdentityAlias",
     "ParsedKnowledgeRevision",
     "ParsedKnowledgeRevisionIdentity",
@@ -288,6 +293,7 @@ __all__ = [
     "open_admitted_native_span",
     "open_admitted_native_text",
     "open_admitted_native_text_batch",
+    "open_native_graph_overview_context",
     "open_native_text_source_access_context",
     "preview_native_source_evidence_extension",
     "preview_native_source_publication_evidence",

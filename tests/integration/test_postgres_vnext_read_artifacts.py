@@ -305,6 +305,67 @@ def test_postgres_artifact_memory_hit_refreshes_withdrawal_and_source_verificati
         open_native_text_source_access_context(**args)
 
 
+def test_postgres_graph_overview_preserves_verified_source_authority(pg, monkeypatch):
+    from dungeonmind.application.vnext import (
+        NativeGraphOverviewCache,
+        builder,
+        open_admitted_native_text,
+        open_native_graph_overview_context,
+        open_native_text_source_access_context,
+        publish_native_text_source_evidence,
+    )
+    from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+    from dungeonmind.infrastructure.postgres.vnext_knowledge import VerifiedKnowledgeRevisionCache
+    from tests.integration.test_postgres_vnext_native_source_admission import _init
+    from tests.unit.test_vnext_native_source_admission import _request
+
+    repo = PostgresNativeSourceEvidenceRepository(
+        pg.database, verification_cache=VerifiedKnowledgeRevisionCache(max_bytes=1_000_000),
+    )
+    domain, profile, genesis = _init(repo)
+    request = _request(space_id=genesis.space_id, parent_revision_id=genesis.published_revision_id)
+    receipt = publish_native_text_source_evidence(
+        repository=repo, request=request, domain_contract=domain, semantic_profile=profile,
+    )
+    args = dict(
+        repository=repo, space_id=receipt.space_id, revision_id=receipt.published_revision_id,
+        domain_contract=domain,
+    )
+    full = open_native_text_source_access_context(**args)
+    cache = NativeGraphOverviewCache()
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("overview built full Graph indexes")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(builder, "_frozen_dense_index", forbidden)
+        first = open_native_graph_overview_context(**args, parsed_cache=cache)
+    assert first.parsed.identity == full.parsed.identity
+    assert first.parsed.entities_by_id == full.parsed.entities_by_id
+    assert first.parsed.assertions_by_id == full.parsed.assertions_by_id
+    assert first.parsed.evidence_by_id == full.parsed.evidence_by_id
+    evidence = receipt.bindings[0].evidence_ref_id
+    assert open_admitted_native_text(first, evidence).status == "available"
+
+    repo.withdraw_native_source(
+        space_id=receipt.space_id, source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    second = open_native_graph_overview_context(**args, parsed_cache=cache)
+    assert second.parsed is first.parsed
+    assert second.source_view.epoch > first.source_view.epoch
+    assert open_admitted_native_text(second, evidence).status == "unavailable"
+
+    with pg.database.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_revisions SET record_fingerprint=%s "
+            "WHERE space_id=%s AND revision_id=%s",
+            ("0" * 64, receipt.space_id, receipt.published_revision_id),
+        )
+    with pytest.raises(PersistenceIntegrityError, match="fingerprint"):
+        open_native_graph_overview_context(**args, parsed_cache=cache)
+
+
 @pytest.mark.parametrize("field", ["format", "parsed_format"])
 def test_current_row_with_future_body_manifest_fails_closed(migrated_database, pg, field):
     from dungeonmind.application.vnext.native_source_access import _parse_verified_revision
