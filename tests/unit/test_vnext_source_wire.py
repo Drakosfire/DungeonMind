@@ -343,6 +343,46 @@ def test_mutable_inspection_de_pools_every_occurrence():
     assert result["assertions"][1]["value"]["value"]["nested"] == []
 
 
+def _assert_overview_rows_match(stored, expected):
+    from dungeonmind.application.vnext._read_artifact import _parse_verified_overview_rows
+    from dungeonmind.application.vnext.builder import _build_graph_overview
+
+    overview = _parse_verified_overview_rows(stored, stored.graph_payload)
+    canonical = _build_graph_overview(
+        stored.revision,
+        decode_native_graph_payload(
+            stored.graph_payload, graph_schema=stored.revision.graph_schema,
+        ),
+    )
+    assert overview == canonical
+    assert overview.identity == expected.identity
+    assert overview.entities_by_id == expected.entities_by_id
+    assert overview.assertions_by_id == expected.assertions_by_id
+    assert overview.evidence_by_id == expected.evidence_by_id
+
+
+def test_legacy_graph_overview_rows_match_full_revision():
+    stored = _source(_payload())
+    _assert_overview_rows_match(stored, NativeParsedRevisionCache().parse(stored))
+
+
+@pytest.mark.parametrize("corruption", ["duplicate", "dangling_alias", "dangling_relationship"])
+def test_overview_preserves_structural_checks(corruption):
+    from dungeonmind.application.vnext._read_artifact import _parse_verified_overview_rows
+
+    payload = _payload()
+    if corruption == "duplicate":
+        payload["entities"].append(payload["entities"][0].copy())
+    elif corruption == "dangling_alias":
+        payload["aliases"][0]["entity_id"] = "entity:missing"
+    else:
+        relationship = next(a for a in payload["assertions"] if a["value"]["kind"] == "entity_ref")
+        relationship["value"]["entity_id"] = "entity:missing"
+    stored = _source(payload)
+    with pytest.raises(PersistenceIntegrityError):
+        _parse_verified_overview_rows(stored, stored.graph_payload)
+
+
 def test_audience_graph_read_paths_reconstruct_the_same_pinned_revision():
     payload = _payload()
     for assertion in payload["assertions"]:
@@ -365,6 +405,7 @@ def test_audience_graph_read_paths_reconstruct_the_same_pinned_revision():
     assert decode_source_wire(wire, stored) == payload
     assert decode_read_artifact(wire, stored) == parsed
     assert parse_verified_source_rows(stored, stored.graph_payload) == parsed
+    _assert_overview_rows_match(stored, parsed)
     assert all(a.metadata.lifecycle == "active" for a in parsed.assertions_by_id.values())
     assert all(a.lifecycle == "retracted" for a in parsed.aliases_by_id.values())
 

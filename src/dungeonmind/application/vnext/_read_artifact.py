@@ -31,6 +31,7 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 from ._source_wire import _decode_source_wire
 from .builder import (
     NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    _build_graph_overview_from_records,
     _build_parsed_knowledge_revision_from_records,
     _parse_alias,
     _parse_assertion_metadata,
@@ -38,7 +39,7 @@ from .builder import (
     _parse_revision_identity,
 )
 from .frozen_json import canonical_json_text, freeze_json_value
-from .model import ParsedKnowledgeRevision
+from .model import ParsedGraphOverview, ParsedKnowledgeRevision
 from .records import (
     ParsedAssertion,
     ParsedAssertionMetadata,
@@ -78,6 +79,26 @@ def parse_verified_source_rows(
 ) -> ParsedKnowledgeRevision | None:
     """Consume a request-owned decoded payload already bound by the source verifier."""
     return _parse_authenticated_fact_rows(source.revision, rows)
+
+
+def _parse_verified_overview_rows(
+    source: StoredKnowledgeRevision, rows: dict[str, Any],
+) -> ParsedGraphOverview | None:
+    decoded = _decode_authenticated_fact_rows(rows, graph_schema=source.revision.graph_schema)
+    if decoded is None:
+        return None
+    try:
+        return _build_graph_overview_from_records(
+            _parse_revision_identity(source.revision),
+            entities=decoded.entities,
+            assertions=decoded.assertions,
+            aliases=decoded.aliases,
+            evidence=decoded.evidence,
+        )
+    except (ValidationError, TypeError, ValueError, KeyError) as exc:
+        raise PersistenceIntegrityError(
+            f"native Graph overview contract validation failed: {exc}"
+        ) from exc
 
 
 def _parse_authenticated_fact_rows(

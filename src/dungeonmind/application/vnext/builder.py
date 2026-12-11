@@ -46,6 +46,7 @@ from .frozen_json import (
     freeze_json_value,
 )
 from .model import (
+    ParsedGraphOverview,
     ParsedKnowledgeRevision,
     _stream_semantic_digest,
     compute_compatibility_key,
@@ -108,6 +109,28 @@ def build_parsed_knowledge_revision(
     Raises:
         RevisionStructuralIntegrityError: if duplicate IDs exist or referential integrity fails.
     """
+    identity, entities_by_id, assertions_by_id, aliases_by_id, evidence_by_id = _decode_records(
+        revision, entities=entities, assertions=assertions, aliases=aliases,
+        evidence=evidence, decoded_content=decoded_content,
+    )
+    return build_parsed_knowledge_revision_from_records(
+        identity, entities=entities_by_id, assertions=assertions_by_id,
+        aliases=aliases_by_id, evidence=evidence_by_id,
+    )
+
+
+def _decode_records(
+    revision: KnowledgeRevision,
+    *,
+    entities: Sequence[Entity] = (),
+    assertions: Sequence[Assertion | AssertionV2] = (),
+    aliases: Sequence[IdentityAlias | IdentityAliasV2] = (),
+    evidence: Sequence[EvidenceRefV3] = (),
+    decoded_content: DecodedKnowledgeContent | None = None,
+) -> tuple[
+    ParsedKnowledgeRevisionIdentity, dict[str, ParsedEntity], dict[str, ParsedAssertion],
+    dict[str, ParsedIdentityAlias], dict[str, ParsedEvidenceRef],
+]:
     if decoded_content is not None:
         if (
             decoded_content.graph_schema is not None
@@ -235,12 +258,17 @@ def build_parsed_knowledge_revision(
     # --- 5. Identity ---
     identity = _parse_revision_identity(revision)
 
-    return build_parsed_knowledge_revision_from_records(
-        identity=identity,
-        entities=entities_dict,
-        assertions=assertions_dict,
-        aliases=aliases_dict,
-        evidence=evidence_dict,
+    return identity, entities_dict, assertions_dict, aliases_dict, evidence_dict
+
+
+def _build_graph_overview(
+    revision: KnowledgeRevision, decoded_content: DecodedKnowledgeContent,
+) -> ParsedGraphOverview:
+    identity, entities, assertions, aliases, evidence = _decode_records(
+        revision, decoded_content=decoded_content,
+    )
+    return _build_graph_overview_from_records(
+        identity, entities=entities, assertions=assertions, aliases=aliases, evidence=evidence,
     )
 
 
@@ -266,21 +294,17 @@ def build_parsed_knowledge_revision_from_records(
     )
 
 
-def _build_parsed_knowledge_revision_from_records(
-    identity: ParsedKnowledgeRevisionIdentity,
+def _validated_records(
     *,
     entities: Mapping[str, ParsedEntity] | Sequence[ParsedEntity] = (),
     assertions: Mapping[str, ParsedAssertion] | Sequence[ParsedAssertion] = (),
     aliases: Mapping[str, ParsedIdentityAlias] | Sequence[ParsedIdentityAlias] = (),
     evidence: Mapping[str, ParsedEvidenceRef] | Sequence[ParsedEvidenceRef] = (),
-    _stream_digest: bool = False,
     _reuse_frozen_records: bool = False,
-) -> ParsedKnowledgeRevision:
-    """Build a deterministic, immutable ParsedKnowledgeRevision from internal immutable records.
-
-    Raises:
-        RevisionStructuralIntegrityError: if duplicate IDs exist or referential integrity fails.
-    """
+) -> tuple[
+    Mapping[str, ParsedEntity], Mapping[str, ParsedAssertion],
+    Mapping[str, ParsedIdentityAlias], Mapping[str, ParsedEvidenceRef],
+]:
     if _reuse_frozen_records and isinstance(entities, FrozenDict):
         entities_dict = entities
     elif isinstance(entities, Mapping):
@@ -381,6 +405,46 @@ def _build_parsed_knowledge_revision_from_records(
                 raise RevisionStructuralIntegrityError(
                     f"Assertion {aid!r} references missing evidence {ev_id!r}"
                 )
+
+    return entities_dict, assertions_dict, aliases_dict, evidence_dict
+
+
+def _build_graph_overview_from_records(
+    identity: ParsedKnowledgeRevisionIdentity,
+    *,
+    entities: Mapping[str, ParsedEntity] | Sequence[ParsedEntity] = (),
+    assertions: Mapping[str, ParsedAssertion] | Sequence[ParsedAssertion] = (),
+    aliases: Mapping[str, ParsedIdentityAlias] | Sequence[ParsedIdentityAlias] = (),
+    evidence: Mapping[str, ParsedEvidenceRef] | Sequence[ParsedEvidenceRef] = (),
+) -> ParsedGraphOverview:
+    entities, assertions, _, evidence = _validated_records(
+        entities=entities, assertions=assertions, aliases=aliases, evidence=evidence,
+    )
+    return ParsedGraphOverview(
+        identity=identity, entities_by_id=FrozenDict(entities),
+        assertions_by_id=FrozenDict(assertions), evidence_by_id=FrozenDict(evidence),
+    )
+
+
+def _build_parsed_knowledge_revision_from_records(
+    identity: ParsedKnowledgeRevisionIdentity,
+    *,
+    entities: Mapping[str, ParsedEntity] | Sequence[ParsedEntity] = (),
+    assertions: Mapping[str, ParsedAssertion] | Sequence[ParsedAssertion] = (),
+    aliases: Mapping[str, ParsedIdentityAlias] | Sequence[ParsedIdentityAlias] = (),
+    evidence: Mapping[str, ParsedEvidenceRef] | Sequence[ParsedEvidenceRef] = (),
+    _stream_digest: bool = False,
+    _reuse_frozen_records: bool = False,
+) -> ParsedKnowledgeRevision:
+    """Build a deterministic, immutable ParsedKnowledgeRevision from internal immutable records.
+
+    Raises:
+        RevisionStructuralIntegrityError: if duplicate IDs exist or referential integrity fails.
+    """
+    entities_dict, assertions_dict, aliases_dict, evidence_dict = _validated_records(
+        entities=entities, assertions=assertions, aliases=aliases, evidence=evidence,
+        _reuse_frozen_records=_reuse_frozen_records,
+    )
 
     # --- Structural Indexes ---
     # Sparse temporary buckets avoid retaining empty mutable containers for
