@@ -11,11 +11,18 @@ from typing import Any
 from psycopg import Connection, sql
 from psycopg.types.json import Jsonb
 
+from dungeonmind.application.vnext.materialization import decode_native_graph_payload
 from dungeonmind.application.vnext.native_source_admission import (
     build_native_pdf_source_records,
     native_source_command_sha256,
     validate_native_pdf_body,
     validate_native_source_write,
+)
+from dungeonmind.application.vnext.native_source_purge import (
+    NativePdfSourcePurgeBlockedError,
+    NativePdfSourcePurgeIdempotencyConflictError,
+    NativePdfSourcePurgeNotFoundError,
+    NativePdfSourcePurgeVersionConflictError,
 )
 from dungeonmind.application.vnext.ports import (
     NativeSpanTransferReservation,
@@ -53,6 +60,11 @@ from dungeonmind.contracts.vnext.native_source import (
     NativeTextSourceOriginV1,
     NativeTextSpanPin,
     NativeUtf8SpanProofV1,
+)
+from dungeonmind.contracts.vnext.native_source_purge import (
+    NativePdfSourcePurgeCommandV1,
+    NativePdfSourcePurgePreviewV1,
+    NativePdfSourcePurgeReceiptV1,
 )
 from dungeonmind.contracts.vnext.native_source_publication import (
     GovernedNativeSourcePublicationReceiptV1,
