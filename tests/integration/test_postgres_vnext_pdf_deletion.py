@@ -320,15 +320,68 @@ def test_deleted_pdf_blocks_late_text_admissions_and_citations(pg, ref):
     assert snapshot(pg) == before
 
 
-def test_deleted_pdf_cannot_be_referenced_by_delayed_publication(pg):
+@pytest.mark.parametrize("locator_only", [False, True])
+def test_deleted_pdf_cannot_be_referenced_by_delayed_publication(pg, locator_only):
     repo, host, _, _, revision = _pdf(pg)
     evidence = bind_native_pdf_evidence(_region(revision), **_access(repo))
     pending = _child(repo, [evidence.model_dump(mode="json")])
+    if locator_only:
+        pending.graph_payload["evidence"][0].update(
+            source_revision_id=None,
+            source_artifact_id="fixture:other",
+            source_locator=f"srev:{'a' * 64} then {revision.source_revision_id}",
+        )
     args = host.fence(host.api.preview(request=_intent(host, revision)))
     host.api.confirm(**args, confirmed=True)
     before = snapshot(pg)
     with pytest.raises(PersistenceIntegrityError):
         repo.publish_publication(pending, "fixture:late")
+    assert snapshot(pg) == before
+
+
+@pytest.mark.parametrize("malformation", ["missing_id", "opaque", "unexpected"])
+def test_pdf_requires_decodable_unpublished_history(pg, malformation):
+    repo, host, _, _, revision = _pdf(pg)
+    evidence = bind_native_pdf_evidence(_region(revision), **_access(repo)).model_dump(mode="json")
+    del evidence["evidence_ref_id"]
+    older = _child(repo, [evidence])
+    if malformation == "opaque":
+        older.graph_payload["evidence"] = {"records": [evidence]}
+    elif malformation == "unexpected":
+        older.graph_payload["unrecognized"] = older.graph_payload.pop("evidence")
+    repo.publish_revision(older)
+    child = _child(repo, [])
+    child.graph_payload.pop("unrecognized", None)
+    repo.publish_revision(child)
+    before = snapshot(pg)
+    with pytest.raises(DeletionRefused, match="unsupported_dependency"):
+        host.api.preview(request=_intent(host, revision))
+    assert snapshot(pg) == before
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_pdf_rechecks_history_digest_before_commit(pg, retired):
+    repo, host, _, _, revision = _pdf(pg)
+    older = _child(repo, [])
+    older.graph_payload["entities"] = [{"entity_id": "entity:fixture"}]
+    rid = repo.publish_revision(older).revision.revision_id
+    if retired:
+        preview = host.api.preview(request=host.request("entity", "entity:fixture"))
+        host.api.confirm(**host.fence(preview), confirmed=True)
+    else:
+        repo.publish_revision(_child(repo, []))
+    args = host.fence(host.api.preview(request=_intent(host, revision)))
+    with pg.database.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_revisions SET graph_payload='{}' "
+            "WHERE space_id=%s AND revision_id=%s",
+            (SPACE, rid),
+        )
+    before = snapshot(pg)
+    with pytest.raises(PersistenceIntegrityError):
+        host.api.preview(request=_intent(host, revision))
+    with pytest.raises(PersistenceIntegrityError):
+        host.api.confirm(**args, confirmed=True)
     assert snapshot(pg) == before
 
 

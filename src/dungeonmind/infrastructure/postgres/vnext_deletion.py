@@ -11,6 +11,7 @@ from psycopg import Connection, sql
 from dungeonmind.application.vnext.authority import commit_expected_parent, revision_from_command
 from dungeonmind.application.vnext.builder import build_parsed_knowledge_revision
 from dungeonmind.application.vnext.deletion import DeletionRefused, check_scope, survivors
+from dungeonmind.application.vnext.errors import GovernedMaterializationIntegrityError
 from dungeonmind.application.vnext.materialization import decode_native_graph_payload
 from dungeonmind.application.vnext.records import StoredKnowledgeRevision
 from dungeonmind.contracts.vnext.deletion import (
@@ -108,11 +109,22 @@ def _history(conn: Connection[Any], request: DeletionRequest, *, lock: bool) -> 
         revision = _read_revision_header(conn, space, rid)
         if revision is None or revision.migration_origin_ref is not None:
             raise DeletionRefused("external_authority")
-        if request.target_kind in {"entity", "assertion"}:
-            graph = _load_graph(conn, space, rid)
+        # A missing or opaque evidence identity cannot prove a PDF is
+        # unreferenced. Authenticate and decode even retired residuals before
+        # relying on the SQL counts, including rows without a publication.
+        graph = _load_graph(conn, space, rid)
+        if (
+            not isinstance(graph, dict)
+            or set(graph) != {"entities", "aliases", "evidence", "assertions"}
+            or not all(isinstance(items, list) for items in graph.values())
+        ):
+            raise DeletionRefused("unsupported_dependency")
+        try:
             decode_native_graph_payload(graph, graph_schema=revision.graph_schema)
-            if survivors(graph, request) == graph:
-                continue
+        except GovernedMaterializationIntegrityError:
+            raise DeletionRefused("unsupported_dependency") from None
+        if request.target_kind in {"entity", "assertion"} and survivors(graph, request) == graph:
+            continue
         affected.append(rid)
     return affected
 
@@ -239,12 +251,12 @@ def _plan(
     if head is None or head.head_revision_id != request.expected_revision_id:
         raise DeletionRefused("stale_revision")
     _check_ownership(conn, space)
+    affected = _history(conn, request, lock=lock)
     artifact_key = None
     pdf_size = 0
     if pdf:
         artifact, pdf_size = check_pdf(conn, request, lock=lock, host_blockers=host_blockers)
         artifact_key = sha256_text(artifact)
-    affected = _history(conn, request, lock=lock)
     parent = _read_revision(conn, space, request.expected_revision_id)
     if parent is None:
         raise PersistenceIntegrityError("missing current revision")

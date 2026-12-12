@@ -92,9 +92,12 @@ def upgrade() -> None:
                          e->>'source_revision_id','UTF8')),'hex')
                         OR d.artifact_key=encode(sha256(convert_to(
                          e->>'source_artifact_id','UTF8')),'hex')
-                        OR d.target_key=encode(sha256(convert_to(
-                         substring(e->>'source_locator' from 'srev:[0-9a-f]{64}'),
-                         'UTF8')),'hex'))
+                        OR EXISTS (
+                            SELECT FROM regexp_matches(e->>'source_locator',
+                                'srev:[0-9a-f]{64}', 'g') AS token(parts)
+                            WHERE d.target_key=encode(sha256(convert_to(
+                                token.parts[1], 'UTF8')),'hex')
+                        ))
                 ) THEN
                     RAISE EXCEPTION 'deleted PDF evidence';
                 END IF;
