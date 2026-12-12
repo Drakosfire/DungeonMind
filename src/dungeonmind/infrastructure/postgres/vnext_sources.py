@@ -37,6 +37,7 @@ from dungeonmind.contracts.vnext.domain import (
 )
 from dungeonmind.contracts.vnext.knowledge import (
     KnowledgeHead,
+    KnowledgeRevision,
     PublishKnowledgeRevisionCommand,
 )
 from dungeonmind.contracts.vnext.native_source import (
@@ -312,6 +313,9 @@ class _ExtensionLockedView:
 
     def get_revision(self, space: str, revision: str) -> StoredKnowledgeRevision | None:
         return _read_revision(self.conn, space, revision)
+
+    def get_retired_ancestor_header(self, space: str, revision: str) -> KnowledgeRevision | None:
+        return _read_revision_header(self.conn, space, revision, retired_only=True)
 
     def get_publication_receipt(
         self, space: str, operation: str

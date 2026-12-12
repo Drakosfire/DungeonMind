@@ -1,0 +1,108 @@
+# Confirmed native deletion v1
+
+This is the PostgreSQL authority for [OverMind #119](https://github.com/Drakosfire/DungeonOverMind/issues/119).
+The feature is inactive until the host supplies the guard, records consent,
+coordinates local writes and composes the matching WorldKeeper adapter.
+
+## Server boundary
+
+Use `dungeonmind.infrastructure.postgres.vnext_deletion.PostgresDeletionAuthority(database, guard=...)`.
+The guard is mandatory. It takes a validated, frozen `DeletionRequest` and
+`"preview"`, `"confirm"` or `"receipt"`. Its context manager must yield an
+independently resolved `DeletionScope` and hold the host lock until exit,
+including through the native commit. Both models live in
+`dungeonmind.contracts.vnext.deletion`. Only the trusted backend constructs
+them. Screen labels, model output, ordinary write permission and request
+parameters cannot authorize a purge.
+
+| Method | Required keyword arguments | Result |
+| --- | --- | --- |
+| `preview` | `request` | Read-only repeatable snapshot, counts, protection counts, state and preview SHA-256 |
+| `confirm` | `request`, `preview_sha256`, `purge_id`, `confirmed=True` | Independently readable terminal receipt or the identical previous outcome |
+| `receipt` | `request`, `preview_sha256`, `purge_id` | Matching durable receipt or no known outcome. Never initiates a write |
+
+The request wire is `DeletionRequest.wire()`. Required fields are a stable
+canonical UUID `operation_id`, `owner_subject`, `managed_world_id`, `space_id`,
+positive integer `catalog_revision` and `binding_version`, `inventory_sha256`,
+`expected_revision_id` from the current native head, `target_kind` and
+`target_id`. Only PDFs include `content_sha256`. Keep the request, both
+previews and confirmation privately. The host must reauthenticate the actor,
+check exact ownership, resolve one exclusive binding, lock local dependencies,
+and compare the local inventory on every active attempt. Reject ambiguous,
+shared, guest, unowned, delegated or in-flight operations before exposing counts.
+
+For confirmation, the host must first commit its local write fence and record
+`fenced_request_sha256=canonical_sha256(request)`, `confirmed_preview_sha256`
+and WorldKeeper's deterministic `confirmed_purge_id`. The guard needs those
+three fields on confirmation and receipt reads. Use `mode="active"` and
+`exclusive=True` only with current ownership and exclusivity proven.
+`mode="recovery"` can use the original binding and owner from a protected
+operation journal after local deletion. It can only return a prior outcome.
+Never accept a client-provided scope. The preview digest binds the exact request,
+counts and native inventory. A physical row version change can conservatively
+invalidate it even if the current graph head is unchanged.
+
+## Exact impact
+
+| Kind and ID | Effect | Protected or blocked |
+| --- | --- | --- |
+| `world` with the bound space ID | Remove that space's native history, head, publications, source rows, PDF bodies, indexes and allocation receipt. Advance source authority. | Refuse classic, migrated and operator-backed authority. Keep global policy, other spaces, hashed identity fences and deletion receipts. |
+| `entity` with an entity ID | Publish a verified child without that entity, its aliases and typed inbound, outbound and self assertions. | Keep other entities, unrelated assertions, evidence and sources. |
+| `assertion` with an assertion ID | Remove only this published assertion and publish a verified child. | Keep endpoints and evidence. |
+| `pdf_revision` with a source revision ID | Remove one active unwithdrawn public upload matching its admission identity and actual SHA-256. Advance source authority, leave graph head unchanged. | Reject missing dependency counts, host citations, publishing work, shared-byte references, derived text, graph evidence including historical regions, and dependent publications. Equal-content uploads remain independent. |
+
+Graph-object deletion permanently retires **every affected exact snapshot**.
+The original authenticated headers remain for ancestry. The payload column
+retains only surviving records under a separate digest. Old pins cannot reopen
+any part of a retired snapshot, including unrelated items in that snapshot.
+Read artifacts and selective projections for those pins are removed. The host
+must check outstanding receipt consumers, historical pins and shared releases
+across the space before granting exclusivity. Refuse retirement of a source
+proof's introducing snapshot. No rewriting of citations, prose, independent
+sources, or retained identity-only publication metadata is implied.
+
+Counts for entities, assertions, aliases and evidence describe the full current
+graph, including hidden rows. Revisions count affected historical payloads,
+including previously retired residuals when applicable. Publications are a
+subset of receipts. `affected_rows` counts pre-existing physical rows changed
+or removed in the native space, including the head update for an object.
+New receipt, child and index inserts and the global epoch update are excluded.
+`protected_shared` describes retained data in this scope. It includes sources,
+receipts and surviving graph records, even if no other user shares them.
+These dimensions overlap. Never add them together. No cross-owner census is
+returned.
+
+For a PDF the host must explicitly supply `dependent_citations`,
+`dependent_publications` and `shared_byte_references`. All three must be zero
+under lock. Key on bound space and exact revision. The SHA-256 validates bytes.
+Never use it as a deletion selector. This storage version has private row-local
+PDF bytes. A shared store would require a separate reference-owner contract.
+The canonical list is `list_public_native_pdf_revisions(space_id)`. Use
+`get_native_pdf_source` for exact lookup. Withdrawal has different semantics.
+
+## Recovery and delivery
+
+A single native transaction checks the confirmed inventory again, performs
+bounded writes, verifies survivors and records the receipt. Destructive writes
+serialize with source authority and the space writer. A failed transaction rolls
+back entirely. A connection loss can hide a successful commit. Read the same
+receipt, then retry only that exact confirmed operation if still unresolved.
+Retain the local fence until idempotent local cleanup succeeds. A conflicting
+key, corrupt proof or stale preview cannot authorize an automatic replacement.
+Use the typed `DeletionRefused.reason` and optional `details["blockers"]`
+counts. Withhold local cleanup on an uncertain result.
+
+Apply migration `0026_confirmed_deletion` before upgrading any readers. Upgrade
+all consumers before enabling deletes. A populated deletion ledger refuses
+downgrade. Limit lock waits and measure confirmation on large disposable
+histories before rollout. Object history processing is linear in stored graph
+volume and serializes source writers during confirmation. Drain old read
+contexts and invalidate host projections, exports and cached selections.
+This removes live authority records. Backup retention, replicas, previous
+exports and independently stored copies need their own policies.
+
+Run the deletion, PDF deletion and migration integration tests only with an
+isolated disposable database. Run `tests/integration/test_worldkeeper_confirmed_deletion.py`
+with the matching WorldKeeper source checkout on `PYTHONPATH` to exercise the
+real adapter and recovery after a lost commit response. Without that checkout
+the optional consumer tests skip.

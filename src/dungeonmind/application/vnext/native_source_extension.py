@@ -98,6 +98,15 @@ def _require_original_ancestor(
         if read_ancestor_header is None or verify_envelopes:
             stored = repository.get_revision(space_id, current)
             revision = stored.revision if stored is not None else None
+            if stored is None and current != revision_id:
+                # Permanent deletion can retire an intermediate snapshot.
+                # Only its authenticated parent link may survive. The exact
+                # parent and support origin still require readable payloads.
+                retired = getattr(repository, "get_retired_ancestor_header", None)
+                if callable(retired):
+                    header = retired(space_id, current)
+                    if isinstance(header, KnowledgeRevision):
+                        revision = header
         else:
             revision = read_ancestor_header(space_id, current)
         if (
