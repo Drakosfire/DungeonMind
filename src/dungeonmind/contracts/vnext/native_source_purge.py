@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Literal
 
 from pydantic import Field
@@ -52,7 +51,6 @@ class NativePdfSourcePurgeCommandV1(DungeonMindModel):
     expected_authority_version: Sha256Hex
     expected_content_sha256: Sha256Hex
     confirmed_by: NonBlankId
-    confirmed_at: datetime
 
 
 class NativePdfSourcePurgeReceiptV1(DungeonMindModel):
@@ -70,4 +68,3 @@ class NativePdfSourcePurgeReceiptV1(DungeonMindModel):
     protected_shared_revision_count: int = Field(strict=True, ge=0)
     protected_shared_source_bytes: int = Field(strict=True, ge=0)
     confirmed_by: NonBlankId
-    confirmed_at: datetime
