@@ -101,6 +101,13 @@ class PostgresKnowledgeRevisionRepository:
                     return result
             return _read_revision(conn, space_id, revision_id)
 
+    def get_retired_ancestor_header(
+        self, space_id: str, revision_id: str,
+    ) -> KnowledgeRevision | None:
+        """Follow only a verified ancestry link across a permanently retired snapshot."""
+        with self._database.transaction() as conn:
+            return _read_revision_header(conn, space_id, revision_id, retired_only=True)
+
     def get_revision_for_native_read(
         self, space_id: str, revision_id: str,
     ) -> tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None]:
@@ -560,7 +567,7 @@ def _read_revision(
             f"""
             SELECT {_REVISION_SELECT}
             FROM {{}}.knowledge_revisions
-            WHERE space_id = %s AND revision_id = %s
+            WHERE space_id = %s AND revision_id = %s AND retired_payload_sha256 IS NULL
             """
             + (" FOR SHARE" if lock else "")
         ).format(sql.Identifier(SCHEMA)),
@@ -625,7 +632,7 @@ def _read_verified_revision(
     row = conn.execute(
         sql.SQL(
             f"SELECT {_RAW_REVISION_SELECT} FROM {{}}.knowledge_revisions "
-            "WHERE space_id = %s AND revision_id = %s"
+            "WHERE space_id = %s AND revision_id = %s AND retired_payload_sha256 IS NULL"
         ).format(sql.Identifier(SCHEMA)), (space_id, revision_id),
     ).fetchone()
     if row is None:
@@ -943,14 +950,15 @@ def _read_parent_graph_schema(
 
 
 def _read_revision_header(
-    conn: Connection[Any], space_id: str, revision_id: str
+    conn: Connection[Any], space_id: str, revision_id: str, *, retired_only: bool = False,
 ) -> KnowledgeRevision | None:
     """Authenticate the immutable revision link without loading its Graph payload."""
     row = conn.execute(
         f"""SELECT parent_revision_id, created_at, graph_schema, graph_payload_sha256,
                    schema_version, revision_payload
             FROM {SCHEMA}.knowledge_revisions
-            WHERE space_id = %s AND revision_id = %s""",
+            WHERE space_id = %s AND revision_id = %s"""
+        + (" AND retired_payload_sha256 IS NOT NULL" if retired_only else ""),
         (space_id, revision_id),
     ).fetchone()
     if row is None:

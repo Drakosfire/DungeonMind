@@ -1,0 +1,635 @@
+"""Atomic, explicitly confirmed deletion in one owner-authorized native space."""
+
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from psycopg import Connection, sql
+
+from dungeonmind.application.vnext.authority import commit_expected_parent, revision_from_command
+from dungeonmind.application.vnext.builder import build_parsed_knowledge_revision
+from dungeonmind.application.vnext.deletion import DeletionRefused, check_scope, survivors
+from dungeonmind.application.vnext.errors import GovernedMaterializationIntegrityError
+from dungeonmind.application.vnext.materialization import decode_native_graph_payload
+from dungeonmind.application.vnext.records import StoredKnowledgeRevision
+from dungeonmind.contracts.vnext.deletion import (
+    DeletionAction,
+    DeletionCounts,
+    DeletionReceipt,
+    DeletionRequest,
+    DeletionScope,
+)
+from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
+from dungeonmind.domain.canonical import canonical_sha256, sha256_text
+from dungeonmind.domain.errors import PersistenceIntegrityError
+
+from ._pdf_deletion import check_pdf, delete_pdf
+from .database import SCHEMA, PostgresDatabase, jsonb
+from .vnext_knowledge import (
+    _advance_head,
+    _insert_revision,
+    _read_head,
+    _read_revision,
+    _read_revision_header,
+    _read_space_provisioning_receipt,
+    _verify_publication_receipt_row,
+)
+from .vnext_sources import (
+    _lock_native_epoch,
+    _read_source_publication,
+    _verified_native_metadata,
+    _verify_extension_row,
+)
+
+Guard = Callable[[DeletionRequest, DeletionAction], AbstractContextManager[DeletionScope]]
+Wire = dict[str, Any]
+# Ordered child first. Never cascade or infer ownership from a name prefix.
+_DERIVED = (
+    "selective_read_records",
+    "selective_read_buckets",
+    "selective_read_proofs",
+    "selective_read_activations",
+    "knowledge_native_read_artifacts",
+)
+_SPACE = (
+    *_DERIVED,
+    "knowledge_native_span_terms",
+    "knowledge_native_source_spans",
+    "knowledge_native_source_withdrawals",
+    "knowledge_native_source_publications",
+    "knowledge_native_source_extensions",
+    "knowledge_native_source_admissions",
+    "knowledge_native_pdf_sources",
+    "knowledge_prospective_publication_results",
+    "knowledge_space_provisioning_receipts",
+    "knowledge_publication_receipts",
+    "knowledge_head_events",
+    "knowledge_heads",
+    "knowledge_revisions",
+    "knowledge_spaces",
+)
+
+
+@dataclass(frozen=True)
+class _Plan:
+    preview: Wire
+    parent: StoredKnowledgeRevision
+    affected: list[str]
+    rows: dict[str, int]
+    protected_digest: str
+    allocation_key: str | None
+    artifact_key: str | None
+
+
+def _load_graph(conn: Connection[Any], space: str, rid: str) -> Wire:
+    """Subsequent deletions must also excise records in previously retired history."""
+    stored = _read_revision(conn, space, rid)
+    if stored is not None:
+        return stored.graph_payload
+    row = conn.execute(
+        """
+        SELECT graph_payload, retired_payload_sha256 FROM dungeonmind.knowledge_revisions
+        WHERE space_id=%s AND revision_id=%s
+    """,
+        (space, rid),
+    ).fetchone()
+    if row is None or canonical_sha256(row["graph_payload"]) != row["retired_payload_sha256"]:
+        raise PersistenceIntegrityError("retired snapshot integrity failure")
+    return row["graph_payload"]
+
+
+def _history(conn: Connection[Any], request: DeletionRequest, *, lock: bool) -> list[str]:
+    space = request.space_id
+    rows = conn.execute(
+        """
+        SELECT revision_id FROM dungeonmind.knowledge_revisions
+        WHERE space_id=%s ORDER BY revision_id
+    """
+        + (" FOR UPDATE" if lock else ""),
+        (space,),
+    ).fetchall()
+    affected = []
+    for row in rows:
+        rid = row["revision_id"]
+        revision = _read_revision_header(conn, space, rid)
+        if revision is None or revision.migration_origin_ref is not None:
+            raise DeletionRefused("external_authority")
+        # A missing or opaque evidence identity cannot prove a PDF is
+        # unreferenced. Authenticate and decode even retired residuals before
+        # relying on the SQL counts, including rows without a publication.
+        graph = _load_graph(conn, space, rid)
+        if (
+            not isinstance(graph, dict)
+            or set(graph) != {"entities", "aliases", "evidence", "assertions"}
+            or not all(isinstance(items, list) for items in graph.values())
+        ):
+            raise DeletionRefused("unsupported_dependency")
+        try:
+            decode_native_graph_payload(graph, graph_schema=revision.graph_schema)
+        except GovernedMaterializationIntegrityError:
+            raise DeletionRefused("unsupported_dependency") from None
+        if request.target_kind in {"entity", "assertion"} and survivors(graph, request) == graph:
+            continue
+        affected.append(rid)
+    return affected
+
+
+def _source_proofs(conn: Connection[Any], space: str, *, lock: bool) -> set[str]:
+    """Verify all scoped links before using any of them to rule out a dependency.
+
+    Filtering by origin, publication or mode first would miss damaged rows.
+    The epoch and space locks exclude new publications. Lock the existing
+    admissions too, including against term writers outside publication.
+    """
+    suffix = " FOR UPDATE" if lock else ""
+    publications = {
+        row["publication_id"]: _verify_publication_receipt_row(row)
+        for row in conn.execute(
+            """
+            SELECT schema_version, space_id, publication_id, command_sha256,
+                   expected_parent_revision_id, published_revision_id,
+                   graph_payload_sha256, status, record_fingerprint
+            FROM dungeonmind.knowledge_publication_receipts WHERE space_id=%s
+            """
+            + suffix,
+            (space,),
+        ).fetchall()
+    }
+    rows = conn.execute(
+        """
+        SELECT space_id, admission_id, command_sha256, source_authority_epoch,
+               source_artifact_id, source_revision_id, published_revision_id,
+               source_artifact, source_revision, origin, span_proofs,
+               receipt_payload, record_fingerprint
+        FROM dungeonmind.knowledge_native_source_admissions WHERE space_id=%s
+        """
+        + suffix,
+        (space,),
+    ).fetchall()
+    protected: set[str] = set()
+    roots = {}
+    for record in _verified_native_metadata(conn, space, rows):
+        root = record["receipt"]
+        if publications.get(root.admission_id) != root.publication_receipt:
+            raise PersistenceIntegrityError("native source publication drift")
+        roots[root.admission_id] = root
+        protected.add(root.published_revision_id)
+    for row in conn.execute(
+        "SELECT * FROM dungeonmind.knowledge_native_source_extensions WHERE space_id=%s" + suffix,
+        (space,),
+    ).fetchall():
+        extension = _verify_extension_row(
+            conn,
+            space,
+            row,
+            metadata_only=True,
+            verified_root=roots.get(row["original_admission_id"]),
+            verified_publications=publications,
+        )
+        protected.add(extension.publication_receipt.published_revision_id)
+    for row in conn.execute(
+        "SELECT publication_id FROM dungeonmind.knowledge_native_source_publications "
+        "WHERE space_id=%s" + suffix,
+        (space,),
+    ).fetchall():
+        receipt = _read_source_publication(conn, space, row["publication_id"])
+        if receipt is None:
+            raise PersistenceIntegrityError("missing source publication")
+        origin = roots.get(receipt.original_admission_id)
+        if (
+            origin is None
+            or canonical_sha256(origin.model_dump(mode="json")) != receipt.original_admission_sha256
+        ):
+            raise PersistenceIntegrityError("source publication lineage drift")
+        if receipt.mode == "new_intervals":
+            protected.add(receipt.publication_receipt.published_revision_id)
+    return protected
+
+
+def _check_ownership(conn: Connection[Any], space: str) -> None:
+    if conn.execute(
+        """
+        SELECT 1 FROM dungeonmind.knowledge_operator_source_preparations WHERE space_id=%s
+        UNION ALL SELECT 1 FROM dungeonmind.knowledge_operator_source_artifacts WHERE space_id=%s
+        UNION ALL SELECT 1 FROM dungeonmind.worlds WHERE world_id=%s LIMIT 1
+    """,
+        (space, space, space),
+    ).fetchone():
+        raise DeletionRefused("external_authority")
+    # A future cascading FK must never silently widen this operation's scope.
+    if conn.execute(
+        """
+        SELECT 1 FROM pg_constraint c JOIN pg_class t ON t.oid=c.confrelid
+        WHERE t.relnamespace='dungeonmind'::regnamespace AND t.relname=ANY(%s)
+        AND c.contype='f' AND c.confdeltype IN ('c','n','d') LIMIT 1
+    """,
+        (list(_SPACE),),
+    ).fetchone():
+        raise DeletionRefused("unsupported_dependency")
+
+
+_RECEIPTS = (
+    "knowledge_publication_receipts",
+    "knowledge_space_provisioning_receipts",
+    "knowledge_native_source_extensions",
+    "knowledge_native_source_publications",
+    "knowledge_prospective_publication_results",
+)
+_PROTECTED = tuple(
+    t
+    for t in _SPACE
+    if t not in (*_DERIVED, "knowledge_revisions", "knowledge_heads", "knowledge_head_events")
+)
+
+
+def _inventory(
+    conn: Connection[Any],
+    space: str,
+    affected: list[str] | None,
+    tables: tuple[str, ...] = _SPACE,
+    *,
+    exclude_pdf: str | None = None,
+) -> tuple[dict[str, int], str, str]:
+    # Pin MVCC versions without serializing source bodies or derived binaries.
+    # Content identities are bound separately. This includes sources, PDFs,
+    # withdrawals, and derived rows that may change without advancing the head.
+    inventory = {}
+    for table in tables:
+        condition = sql.SQL("space_id=%s")
+        params: tuple[Any, ...] = (space,)
+        if exclude_pdf is not None and table == "knowledge_native_pdf_sources":
+            condition += sql.SQL(" AND source_revision_id<>%s")
+            params += (exclude_pdf,)
+        if affected is not None and table in _DERIVED:
+            condition += sql.SQL(" AND revision_id=ANY(%s)")
+            params += (affected,)
+        row = conn.execute(
+            sql.SQL("""
+            SELECT count(*) AS n, encode(sha256(convert_to(
+                coalesce(string_agg(token, ',' ORDER BY token), ''), 'UTF8')), 'hex') AS digest
+            FROM (
+                SELECT t.xmin::text || ':' || t.ctid::text AS token
+                FROM {}.{} t WHERE {}
+            ) versions
+        """).format(sql.Identifier(SCHEMA), sql.Identifier(table), condition),
+            params,
+        ).fetchone()
+        if row is None:
+            raise PersistenceIntegrityError("missing deletion inventory")
+        inventory[table] = row
+    protected = {k: v for k, v in inventory.items() if k in _PROTECTED}
+    return (
+        {k: v["n"] for k, v in inventory.items()},
+        canonical_sha256(inventory),
+        canonical_sha256(protected),
+    )
+
+
+def _plan(
+    conn: Connection[Any], request: DeletionRequest, *, lock: bool, host_blockers: dict[str, int]
+) -> _Plan:
+    space = request.space_id
+    world = request.target_kind == "world"
+    pdf = request.target_kind == "pdf_revision"
+    # Same lock order as source publication. Never call _lock_space, which
+    # can create an absent space. Artifact publishers lock their parent row.
+    if lock:
+        _lock_native_epoch(conn)
+    if not conn.execute(
+        """
+        SELECT 1 FROM dungeonmind.knowledge_spaces WHERE space_id=%s
+    """
+        + (" FOR UPDATE" if lock else ""),
+        (space,),
+    ).fetchone():
+        raise DeletionRefused("unavailable")
+    head = _read_head(conn, space)
+    if head is None or head.head_revision_id != request.expected_revision_id:
+        raise DeletionRefused("stale_revision")
+    _check_ownership(conn, space)
+    affected = _history(conn, request, lock=lock)
+    protected_revisions = _source_proofs(conn, space, lock=lock)
+    artifact_key = None
+    pdf_size = 0
+    if pdf:
+        artifact, pdf_size = check_pdf(conn, request, lock=lock, host_blockers=host_blockers)
+        artifact_key = sha256_text(artifact)
+    parent = _read_revision(conn, space, request.expected_revision_id)
+    if parent is None:
+        raise PersistenceIntegrityError("missing current revision")
+    graph = parent.graph_payload
+    if set(graph) != {"entities", "aliases", "evidence", "assertions"}:
+        raise DeletionRefused("unsupported_dependency")
+    build_parsed_knowledge_revision(
+        parent.revision,
+        decoded_content=decode_native_graph_payload(
+            graph, graph_schema=parent.revision.graph_schema
+        ),
+    )
+    if request.expected_revision_id not in affected:
+        raise DeletionRefused("unavailable")
+    allocation_key = None
+    if world:
+        allocations = conn.execute(
+            "SELECT allocation_id FROM dungeonmind.knowledge_space_provisioning_receipts "
+            "WHERE space_id=%s" + (" FOR UPDATE" if lock else ""),
+            (space,),
+        ).fetchall()
+        if len(allocations) > 1:
+            raise PersistenceIntegrityError("ambiguous space allocation")
+        if allocations:
+            allocation = _read_space_provisioning_receipt(conn, allocations[0]["allocation_id"])
+            if allocation is None or allocation.space_id != space:
+                raise PersistenceIntegrityError("world allocation identity drift")
+            allocation_key = sha256_text(allocation.allocation_id)
+    elif not pdf and protected_revisions.intersection(affected):
+        raise DeletionRefused("shared_source_proof")
+    sizes = conn.execute(
+        """
+        SELECT coalesce(sum(octet_length(body_bytes)),0) AS n
+        FROM dungeonmind.knowledge_native_pdf_sources WHERE space_id=%s
+    """,
+        (space,),
+    ).fetchone()
+    if sizes is None:
+        raise PersistenceIntegrityError("missing PDF inventory")
+    pdf_bytes = int(sizes["n"])
+    rows, state, protected_digest = _inventory(conn, space, None if world or pdf else affected)
+    if pdf:
+        _, protected_digest, _ = _inventory(conn, space, None, exclude_pdf=request.target_id)
+        affected = []
+    kept = {} if world else graph if pdf else survivors(graph, request)
+    delta = {key: len(graph[key]) - len(kept.get(key, [])) for key in graph}
+    if (
+        not (world or pdf)
+        and delta["entities" if request.target_kind == "entity" else "assertions"] != 1
+    ):
+        raise DeletionRefused("unavailable")
+    receipts = sum(rows[t] for t in _RECEIPTS)
+    protected = DeletionCounts(
+        **{k: len(kept.get(k, [])) for k in ("entities", "assertions", "aliases", "evidence")},
+        revisions=0 if world else rows["knowledge_revisions"] - len(affected),
+        native_sources=0 if world else rows["knowledge_native_source_admissions"],
+        pdf_bytes=0 if world else pdf_bytes - pdf_size,
+        pdf_sources=0 if world else rows["knowledge_native_pdf_sources"] - int(pdf),
+        receipts=0 if world else receipts,
+        publications=0 if world else rows["knowledge_publication_receipts"],
+        affected_rows=0
+        if world
+        else sum(rows.values()) - 1
+        if pdf
+        else sum(rows[t] for t in _PROTECTED),
+    )
+    counts = DeletionCounts(
+        receipts=receipts if world else 0,
+        publications=rows["knowledge_publication_receipts"] if world else 0,
+        **delta,
+        revisions=len(affected),
+        native_sources=rows["knowledge_native_source_admissions"] if world else 0,
+        pdf_sources=rows["knowledge_native_pdf_sources"] if world else int(pdf),
+        pdf_bytes=pdf_bytes if world else pdf_size,
+        affected_rows=sum(rows.values())
+        if world
+        else 1
+        if pdf
+        else len(affected) + sum(rows[t] for t in _DERIVED) + 1,
+    )
+    preview = {
+        "schema_version": "dm_deletion_preview_v1",
+        "request": request.wire(),
+        "protected_shared": protected.model_dump(mode="json"),
+        "counts": counts.model_dump(mode="json"),
+        "state_sha256": state,
+    }
+    preview["preview_sha256"] = canonical_sha256(preview)
+    return _Plan(preview, parent, affected, rows, protected_digest, allocation_key, artifact_key)
+
+
+def _purge(conn: Connection[Any], plan: _Plan, *, world: bool) -> None:
+    space = plan.parent.revision.space_id
+    for table in _SPACE if world else _DERIVED:
+        statement = sql.SQL("DELETE FROM {}.{} WHERE space_id=%s").format(
+            sql.Identifier(SCHEMA), sql.Identifier(table)
+        )
+        params: tuple[Any, ...] = (space,)
+        if not world:
+            statement += sql.SQL(" AND revision_id=ANY(%s)")
+            params += (plan.affected,)
+        if conn.execute(statement, params).rowcount != plan.rows[table]:
+            raise PersistenceIntegrityError("deletion inventory changed during execution")
+    if world:
+        if any(_inventory(conn, space, None)[0].values()):
+            raise PersistenceIntegrityError("space purge left durable rows")
+        conn.execute("""
+            UPDATE dungeonmind.knowledge_native_source_authority
+            SET epoch=epoch+1 WHERE singleton_id=1
+        """)
+
+
+def _publish_survivors(conn: Connection[Any], request: DeletionRequest, plan: _Plan) -> str:
+    parent = plan.parent.revision
+    space = request.space_id
+    command = PublishKnowledgeRevisionCommand(
+        space_id=space,
+        parent_revision_id=parent.revision_id,
+        expected_parent_revision_id=parent.revision_id,
+        graph_schema=parent.graph_schema,
+        graph_payload=survivors(plan.parent.graph_payload, request),
+        domain_contract_ref=parent.domain_contract_ref,
+        semantic_profile_ref=parent.semantic_profile_ref,
+        operation_ids=[f"permanent-delete:{request.operation_id}"],
+        created_at=datetime.now(UTC),
+    )
+    build_parsed_knowledge_revision(
+        revision_from_command(command),
+        decoded_content=decode_native_graph_payload(
+            command.graph_payload, graph_schema=command.graph_schema
+        ),
+    )
+    stored = commit_expected_parent(
+        command,
+        read_head=lambda: _read_head(conn, space),
+        read_revision=lambda rid: _read_revision(conn, space, rid),
+        insert_revision=lambda value: _insert_revision(conn, value),
+        advance_head=lambda head, event: _advance_head(conn, head, event),
+    )
+    _purge(conn, plan, world=False)
+    for rid in plan.affected:
+        kept = survivors(_load_graph(conn, space, rid), request)
+        # Headers remain immutable ancestry proofs. The residual data preserves
+        # unrelated records but can never be served under the old content ID.
+        changed = conn.execute(
+            """
+            UPDATE dungeonmind.knowledge_revisions
+            SET graph_payload=%s, retired_payload_sha256=%s
+            WHERE space_id=%s AND revision_id=%s
+        """,
+            (jsonb(kept), canonical_sha256(kept), space, rid),
+        )
+        if changed.rowcount != 1:
+            raise PersistenceIntegrityError("historical payload retirement failed")
+    head = _read_head(conn, space)
+    if (
+        head is None
+        or head.head_revision_id != stored.revision.revision_id
+        or _read_revision(conn, space, stored.revision.revision_id) != stored
+        or _inventory(conn, space, None, _PROTECTED)[2] != plan.protected_digest
+    ):
+        raise PersistenceIntegrityError("deletion child verification failed")
+    return stored.revision.revision_id
+
+
+def _read_receipt(
+    conn: Connection[Any],
+    request: DeletionRequest,
+    preview_sha256: str | None,
+    purge_id: str | None = None,
+    *,
+    expected_keys: tuple[str | None, str | None] | None = None,
+) -> Wire | None:
+    row = conn.execute(
+        """
+        SELECT operation_id, purge_id, space_key, target_kind, target_key,
+               allocation_key, artifact_key, receipt, fingerprint
+        FROM dungeonmind.knowledge_deletion_receipts
+        WHERE operation_id=%s OR purge_id=%s
+    """,
+        (request.operation_id, purge_id),
+    ).fetchone()
+    if row is None:
+        return None
+    if expected_keys is not None and (row["allocation_key"], row["artifact_key"]) != expected_keys:
+        raise PersistenceIntegrityError("deletion receipt fence drift")
+    record = row["receipt"]
+    if (
+        not isinstance(record, dict)
+        or set(record)
+        != {"receipt", "space_key", "target_kind", "target_key", "allocation_key", "artifact_key"}
+        or record["allocation_key"] != row["allocation_key"]
+        or record["artifact_key"] != row["artifact_key"]
+        or canonical_sha256(record) != row["fingerprint"]
+    ):
+        raise PersistenceIntegrityError("deletion receipt integrity failure")
+    if any(record[key] != row[key] for key in ("space_key", "target_kind", "target_key")):
+        raise PersistenceIntegrityError("deletion receipt identity drift")
+    receipt = DeletionReceipt.model_validate(record["receipt"])
+    if (
+        receipt.request_sha256 != canonical_sha256(request.wire())
+        or receipt.preview_sha256 != preview_sha256
+        or receipt.purge_id != purge_id
+    ):
+        raise DeletionRefused("operation_conflict")
+    if (
+        str(row["operation_id"]) != request.operation_id
+        or row["purge_id"] != purge_id
+        or row["target_kind"] != request.target_kind
+        or row["space_key"] != sha256_text(request.space_id)
+        or row["target_key"] != sha256_text(request.target_id)
+    ):
+        raise PersistenceIntegrityError("deletion receipt identity drift")
+    return receipt.model_dump(mode="json")
+
+
+class PostgresDeletionAuthority:
+    """Only a trusted host can supply the locked scope and durable local fence."""
+
+    def __init__(self, database: PostgresDatabase, *, guard: Guard) -> None:
+        self._database = database
+        self._guard = guard
+
+    def preview(self, *, request: Wire) -> Wire:
+        intent = DeletionRequest.model_validate(request)
+        with self._guard(intent, "preview") as scope:
+            blockers = check_scope(intent, DeletionScope.model_validate(scope), "preview", None)
+            with self._database.transaction() as conn:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                _read_receipt(conn, intent, None)  # rejects already consumed operations
+                return _plan(conn, intent, lock=False, host_blockers=blockers).preview
+
+    def receipt(self, *, request: Wire, purge_id: str, preview_sha256: str) -> Wire | None:
+        intent = DeletionRequest.model_validate(request)
+        with self._guard(intent, "receipt") as scope:
+            check_scope(
+                intent, DeletionScope.model_validate(scope), "receipt", preview_sha256, purge_id
+            )
+            with self._database.transaction() as conn:
+                return _read_receipt(conn, intent, preview_sha256, purge_id)
+
+    def confirm(
+        self, *, request: Wire, purge_id: str, preview_sha256: str, confirmed: bool
+    ) -> Wire:
+        if confirmed is not True:
+            raise DeletionRefused("confirmation_required")
+        intent = DeletionRequest.model_validate(request)
+        with self._guard(intent, "confirm") as evidence:
+            scope = DeletionScope.model_validate(evidence)
+            check_scope(intent, scope, "confirm", preview_sha256, purge_id)
+            with self._database.transaction() as conn:
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s), 26)", (intent.operation_id,)
+                )
+                existing = _read_receipt(conn, intent, preview_sha256, purge_id)
+                if existing is not None:
+                    return existing
+                if scope.mode != "active":
+                    raise DeletionRefused("recovery_only")
+                plan = _plan(conn, intent, lock=True, host_blockers={})
+                if plan.preview["preview_sha256"] != preview_sha256:
+                    raise DeletionRefused("stale_preview")
+                result = None
+                if intent.target_kind == "world":
+                    _purge(conn, plan, world=True)
+                elif intent.target_kind == "pdf_revision":
+                    delete_pdf(conn, intent)
+                    if _inventory(conn, intent.space_id, None)[1] != plan.protected_digest:
+                        raise PersistenceIntegrityError("PDF protected inventory changed")
+                    result = intent.expected_revision_id
+                else:
+                    result = _publish_survivors(conn, intent, plan)
+                receipt = DeletionReceipt(
+                    request_sha256=canonical_sha256(intent.wire()),
+                    preview_sha256=preview_sha256,
+                    protected_shared=plan.preview["protected_shared"],
+                    purge_id=purge_id,
+                    counts=plan.preview["counts"],
+                    result_revision_id=result,
+                ).model_dump(mode="json")
+                # Bind all delayed-write fences independently of the lookup columns.
+                record = {
+                    "receipt": receipt,
+                    "space_key": sha256_text(intent.space_id),
+                    "target_kind": intent.target_kind,
+                    "target_key": sha256_text(intent.target_id),
+                    "allocation_key": plan.allocation_key,
+                    "artifact_key": plan.artifact_key,
+                }
+                conn.execute(
+                    """
+                    INSERT INTO dungeonmind.knowledge_deletion_receipts
+                    (operation_id, purge_id, space_key, target_kind, target_key, allocation_key,
+                     artifact_key, receipt, fingerprint) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """,
+                    (
+                        intent.operation_id,
+                        purge_id,
+                        record["space_key"],
+                        record["target_kind"],
+                        record["target_key"],
+                        plan.allocation_key,
+                        plan.artifact_key,
+                        jsonb(record),
+                        canonical_sha256(record),
+                    ),
+                )
+                stored = _read_receipt(
+                    conn,
+                    intent,
+                    preview_sha256,
+                    purge_id,
+                    expected_keys=(plan.allocation_key, plan.artifact_key),
+                )
+                if stored != receipt:
+                    raise PersistenceIntegrityError("deletion receipt failed verification")
+                return receipt
