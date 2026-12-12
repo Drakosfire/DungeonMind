@@ -330,6 +330,151 @@ class _ExtensionLockedView:
     ) -> KnowledgePublicationReceipt | None:
         return _read_receipt(self.conn, space, operation)
 
+    def preview_native_pdf_source_purge(
+        self,
+        space_id: str,
+        source_revision_id: str,
+    ) -> NativePdfSourcePurgePreviewV1 | None:
+        """Preview one exact public retained PDF revision without loading its bytes."""
+        with self._database.transaction() as conn:
+            return _native_pdf_purge_preview(conn, space_id, source_revision_id)
+
+    def purge_native_pdf_source(
+        self,
+        command: NativePdfSourcePurgeCommandV1,
+    ) -> NativePdfSourcePurgeReceiptV1:
+        """Physically remove one reviewed PDF revision when no durable dependency remains."""
+        command_sha256 = _native_pdf_purge_command_sha256(command)
+        with self._database.transaction() as conn:
+            _lock_native_epoch(conn)
+            space = conn.execute(
+                """
+                SELECT space_id FROM dungeonmind.knowledge_spaces
+                WHERE space_id = %s FOR UPDATE
+                """,
+                (command.space_id,),
+            ).fetchone()
+            if space is None:
+                raise NativePdfSourcePurgeNotFoundError("native PDF purge World is missing")
+
+            existing = _read_native_pdf_purge_receipt(
+                conn, command.space_id, command.purge_id
+            )
+            if existing is not None:
+                prior_sha, receipt = existing
+                if prior_sha != command_sha256:
+                    raise NativePdfSourcePurgeIdempotencyConflictError(
+                        "purge ID is already bound to different meaning"
+                    )
+                return receipt
+
+            prior_for_source = conn.execute(
+                """
+                SELECT purge_id FROM dungeonmind.knowledge_native_pdf_purges
+                WHERE space_id = %s AND source_revision_id = %s
+                """,
+                (command.space_id, command.source_revision_id),
+            ).fetchone()
+            if prior_for_source is not None:
+                raise NativePdfSourcePurgeIdempotencyConflictError(
+                    "source revision is already bound to a different purge"
+                )
+
+            preview = _native_pdf_purge_preview(
+                conn,
+                command.space_id,
+                command.source_revision_id,
+                lock_target=True,
+            )
+            if preview is None:
+                raise NativePdfSourcePurgeNotFoundError(
+                    "native PDF source revision is absent or not purge-eligible"
+                )
+            if (
+                preview.authority_version != command.expected_authority_version
+                or preview.content_sha256 != command.expected_content_sha256
+            ):
+                raise NativePdfSourcePurgeVersionConflictError(
+                    "native PDF purge preview changed before commit"
+                )
+            if preview.blocked:
+                raise NativePdfSourcePurgeBlockedError(preview)
+
+            epoch = conn.execute(
+                """
+                UPDATE dungeonmind.knowledge_native_source_authority
+                SET epoch = epoch + 1
+                WHERE singleton_id = 1
+                RETURNING epoch
+                """
+            ).fetchone()
+            if epoch is None:
+                raise PersistenceIntegrityError(
+                    "native source authority epoch row missing during purge"
+                )
+            deleted = conn.execute(
+                """
+                DELETE FROM dungeonmind.knowledge_native_pdf_sources
+                WHERE space_id = %s AND source_revision_id = %s
+                  AND source_revision ->> 'content_sha256' = %s
+                RETURNING admission_id
+                """,
+                (
+                    command.space_id,
+                    command.source_revision_id,
+                    command.expected_content_sha256,
+                ),
+            ).fetchone()
+            if deleted is None:
+                raise PersistenceIntegrityError(
+                    "native PDF purge target disappeared while locked"
+                )
+            receipt = NativePdfSourcePurgeReceiptV1(
+                purge_id=command.purge_id,
+                space_id=command.space_id,
+                source_artifact_id=preview.source_artifact_id,
+                source_revision_id=command.source_revision_id,
+                content_sha256=preview.content_sha256,
+                authority_version_before=preview.authority_version,
+                source_authority_epoch_after=epoch["epoch"],
+                deleted_source_bytes=preview.source_bytes,
+                protected_shared_revision_count=preview.shared_revision_count,
+                protected_shared_source_bytes=preview.shared_source_bytes,
+                confirmed_by=command.confirmed_by,
+            )
+            payload = receipt.model_dump(mode="json")
+            conn.execute(
+                """
+                INSERT INTO dungeonmind.knowledge_native_pdf_purges
+                    (space_id, purge_id, source_artifact_id, source_revision_id,
+                     authority_version_before, command_sha256,
+                     source_authority_epoch_after, receipt_payload, record_fingerprint)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    receipt.space_id,
+                    receipt.purge_id,
+                    receipt.source_artifact_id,
+                    receipt.source_revision_id,
+                    receipt.authority_version_before,
+                    command_sha256,
+                    receipt.source_authority_epoch_after,
+                    Jsonb(payload),
+                    canonical_sha256(payload),
+                ),
+            )
+            return receipt
+
+    def recover_native_pdf_source_purge(
+        self,
+        space_id: str,
+        purge_id: str,
+    ) -> NativePdfSourcePurgeReceiptV1 | None:
+        """Recover one durable PDF purge receipt without mutating authority."""
+        with self._database.transaction() as conn:
+            result = _read_native_pdf_purge_receipt(conn, space_id, purge_id)
+            return None if result is None else result[1]
+
     def get_native_source_admission_receipt(
         self, space: str, operation: str
     ) -> NativeSourceAdmissionReceiptV1 | None:
