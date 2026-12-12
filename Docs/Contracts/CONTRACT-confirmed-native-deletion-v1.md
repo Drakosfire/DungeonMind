@@ -105,8 +105,12 @@ key, corrupt proof or stale preview cannot authorize an automatic replacement.
 Use the typed `DeletionRefused.reason` and optional `details["blockers"]`
 counts. Withhold local cleanup on an uncertain result.
 
-Apply migration `0026_confirmed_deletion` before upgrading any readers. Upgrade
-all consumers before enabling deletes. A populated deletion ledger refuses
+Use [the 0027 cutover procedure](../../migrations/README.md) before upgrading
+any readers. From 0025, apply 0026 and `0027_deletion_guard_owner` in a single
+transaction. Serving on 0026 alone can break ordinary writes. The runtime
+needs to read `knowledge_revisions.retired_payload_sha256`. Keep deletion
+receipts private to the native authority and its restricted trigger owner.
+Upgrade all consumers before enabling deletes. A populated deletion ledger refuses
 downgrade. Limit lock waits and measure confirmation on large disposable
 histories before rollout. Object history processing is linear in stored graph
 volume and serializes source writers during confirmation. Drain old read

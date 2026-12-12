@@ -151,11 +151,14 @@ uv run ruff check .
 uv run pyright
 ```
 
-PostgreSQL integration:
+For PostgreSQL integration, provision the non-login trigger owner once per
+fresh disposable cluster. See the [migration prerequisites](migrations/README.md)
+before updating an existing installation.
 
 ```bash
 uv sync --locked --extra postgres --extra api
 docker compose -f compose.postgres.yml up -d
+docker compose -f compose.postgres.yml exec -T postgres psql -U dungeonmind -d dungeonmind -v ON_ERROR_STOP=1 -c 'CREATE ROLE dungeonmind_deletion_guard NOLOGIN NOINHERIT'
 export DUNGEONMIND_DATABASE_URL=postgresql://dungeonmind:dungeonmind-dev@localhost:54329/dungeonmind
 uv run alembic upgrade head
 uv run pytest -m integration
