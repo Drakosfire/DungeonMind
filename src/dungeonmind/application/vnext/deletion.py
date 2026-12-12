@@ -21,7 +21,7 @@ def check_scope(
     action: DeletionAction,
     digest: str | None,
     purge_id: str | None = None,
-) -> None:
+) -> dict[str, int]:
     """Authorize before any native lookup, including idempotent replay."""
     if (
         scope.actor_subject != scope.owner_subject
@@ -40,6 +40,7 @@ def check_scope(
         raise DeletionRefused("unavailable")
     if scope.mode == "active" and not scope.exclusive:
         raise DeletionRefused("shared_or_busy")
+    blockers: dict[str, int] = {}
     if scope.mode == "active" and request.target_kind == "pdf_revision":
         dependencies = {
             "dependent_citations": scope.dependent_citations,
@@ -49,7 +50,7 @@ def check_scope(
         if None in dependencies.values():
             raise DeletionRefused("dependency_inventory_required")
         blockers = {code: n for code, n in dependencies.items() if n}
-        if blockers:
+        if blockers and action != "preview":
             raise DeletionRefused(next(iter(blockers)), blockers=blockers)
     if action != "preview" and (
         type(digest) is not str
@@ -59,6 +60,7 @@ def check_scope(
         or scope.confirmed_preview_sha256 != digest
     ):
         raise DeletionRefused("confirmation_required")
+    return blockers
 
 
 def survivors(graph: dict[str, Any], request: DeletionRequest) -> dict[str, Any]:

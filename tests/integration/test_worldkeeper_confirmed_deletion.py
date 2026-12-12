@@ -5,7 +5,7 @@ import pytest
 from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.infrastructure.postgres.vnext_deletion import PostgresDeletionAuthority
 from tests.integration.test_postgres_vnext_deletion import Host, _graph
-from tests.integration.test_postgres_vnext_pdf_deletion import _intent, _pdf
+from tests.integration.test_postgres_vnext_pdf_deletion import _access, _intent, _pdf, _region
 from tests.unit.test_vnext_cas_publication import SPACE
 
 pytestmark = pytest.mark.integration
@@ -81,4 +81,44 @@ def test_real_consumer_recovers_the_same_purge_after_lost_ack(pg, kind):
     else:
         assert head.head_revision_id == result.authority_version_after
     assert recovered.commit_purge(preview, preview.confirmation, owner).deleted == result.deleted
+    assert repo.get_head(SPACE) == head
+
+
+def test_real_consumer_pdf_blockers_are_counted_and_cannot_be_confirmed(pg):
+    from dungeonmind.application.vnext.native_pdf_access import register_native_pdf_evidence
+    from tests.unit.test_vnext_cas_publication import NOW
+
+    wk = pytest.importorskip("worldkeeper")
+    integration = pytest.importorskip("worldkeeper.integrations.dungeonmind")
+    if not hasattr(integration, "DungeonMindPurgeAuthority"):
+        pytest.skip("requires the matching WorldKeeper purge adapter")
+    repo, host, _, _, revision = _pdf(pg)
+    register_native_pdf_evidence(
+        _region(revision),
+        **_access(repo),
+        repository=repo,
+        created_at=NOW,
+        expected_parent_revision_id=repo.get_head(SPACE).head_revision_id,
+        publication_id="fixture:region",
+    )
+    head = repo.get_head(SPACE)
+    owner = host.scope["actor_subject"]
+    host.scope.update(dependent_citations=2, dependent_publications=1, shared_byte_references=3)
+    adapter = integration.DungeonMindPurgeAuthority(
+        authority=host.api, actor_subject=owner, request=_intent(host, revision)
+    )
+    service = wk.OwnerScopedPurgeCoordinator(adapter)
+    target = wk.NativePdfSourceRevisionPurgeTarget(SPACE, revision.source_revision_id)
+    preview = service.preview_purge(wk.PurgePreviewRequest(owner, target))
+    assert not preview.eligible and adapter.native_preview is None
+    assert {item.code: item.count for item in preview.blockers} == {
+        "dependent_citations": 2,
+        "dependent_revisions": 1,
+        "graph_evidence": 1,
+        "publication_dependency": 2,
+        "shared_source_bytes": 3,
+    }
+    with pytest.raises(wk.PurgeBlocked):
+        service.commit_purge(preview, preview.confirmation, owner)
+    assert repo.list_public_native_pdf_revisions(SPACE) == [revision]
     assert repo.get_head(SPACE) == head

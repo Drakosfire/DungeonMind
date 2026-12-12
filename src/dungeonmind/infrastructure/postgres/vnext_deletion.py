@@ -217,7 +217,9 @@ def _inventory(
     )
 
 
-def _plan(conn: Connection[Any], request: DeletionRequest, *, lock: bool) -> _Plan:
+def _plan(
+    conn: Connection[Any], request: DeletionRequest, *, lock: bool, host_blockers: dict[str, int]
+) -> _Plan:
     space = request.space_id
     world = request.target_kind == "world"
     pdf = request.target_kind == "pdf_revision"
@@ -240,7 +242,7 @@ def _plan(conn: Connection[Any], request: DeletionRequest, *, lock: bool) -> _Pl
     artifact_key = None
     pdf_size = 0
     if pdf:
-        artifact, pdf_size = check_pdf(conn, request)
+        artifact, pdf_size = check_pdf(conn, request, lock=lock, host_blockers=host_blockers)
         artifact_key = sha256_text(artifact)
     affected = _history(conn, request, lock=lock)
     parent = _read_revision(conn, space, request.expected_revision_id)
@@ -460,11 +462,11 @@ class PostgresDeletionAuthority:
     def preview(self, *, request: Wire) -> Wire:
         intent = DeletionRequest.model_validate(request)
         with self._guard(intent, "preview") as scope:
-            check_scope(intent, DeletionScope.model_validate(scope), "preview", None)
+            blockers = check_scope(intent, DeletionScope.model_validate(scope), "preview", None)
             with self._database.transaction() as conn:
                 conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 _read_receipt(conn, intent, None)  # rejects already consumed operations
-                return _plan(conn, intent, lock=False).preview
+                return _plan(conn, intent, lock=False, host_blockers=blockers).preview
 
     def receipt(self, *, request: Wire, purge_id: str, preview_sha256: str) -> Wire | None:
         intent = DeletionRequest.model_validate(request)
@@ -493,7 +495,7 @@ class PostgresDeletionAuthority:
                     return existing
                 if scope.mode != "active":
                     raise DeletionRefused("recovery_only")
-                plan = _plan(conn, intent, lock=True)
+                plan = _plan(conn, intent, lock=True, host_blockers={})
                 if plan.preview["preview_sha256"] != preview_sha256:
                     raise DeletionRefused("stale_preview")
                 result = None

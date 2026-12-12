@@ -72,6 +72,11 @@ receipts and surviving graph records, even if no other user shares them.
 These dimensions overlap. Never add them together. No cross-owner census is
 returned.
 
+PDF blockers count unique region evidence identities, revisions containing those
+references and publication receipts separately. Citations include per-revision
+assertion and alias links plus derived text admissions and host-local references.
+The host counts only dependencies it owns to prevent double counting.
+
 For a PDF the host must explicitly supply `dependent_citations`,
 `dependent_publications` and `shared_byte_references`. All three must be zero
 under lock. Key on bound space and exact revision. The SHA-256 validates bytes.

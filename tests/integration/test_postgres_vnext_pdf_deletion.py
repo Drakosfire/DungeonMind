@@ -330,3 +330,46 @@ def test_deleted_pdf_cannot_be_referenced_by_delayed_publication(pg):
     with pytest.raises(PersistenceIntegrityError):
         repo.publish_publication(pending, "fixture:late")
     assert snapshot(pg) == before
+
+
+def test_count_both_graph_citation_kinds_host_and_publications(pg):
+    from tests.unit.test_vnext_governed_materialization import _literal
+
+    repo, host, _, _, revision = _pdf(pg)
+    evidence, _ = register_native_pdf_evidence(
+        _region(revision),
+        **_access(repo),
+        repository=repo,
+        created_at=NOW,
+        expected_parent_revision_id=repo.get_head(SPACE).head_revision_id,
+        publication_id="fixture:region",
+    )
+    child = _child(repo, [evidence.model_dump(mode="json")])
+    key = evidence.evidence_ref_id
+    child.graph_payload.update(
+        entities=[{"entity_id": "entity:owner"}],
+        assertions=[
+            _literal("claim:1", "entity:owner", "citation", evidence_id=key).model_dump(mode="json")
+        ],
+        aliases=[
+            dict(
+                alias_id="alias:1",
+                entity_id="entity:owner",
+                alias_text="Owner",
+                evidence_ref_ids=[key],
+                standing="established",
+            )
+        ],
+    )
+    repo.publish_publication(child, "fixture:claim")
+    host.scope.update(dependent_citations=1, dependent_publications=1)
+    before = snapshot(pg)
+    with pytest.raises(DeletionRefused) as blocked:
+        host.api.preview(request=_intent(host, revision))
+    assert blocked.value.details["blockers"] == {
+        "dependent_citations": 3,
+        "dependent_revisions": 2,
+        "graph_evidence": 1,
+        "publication_dependency": 3,
+    }
+    assert snapshot(pg) == before
