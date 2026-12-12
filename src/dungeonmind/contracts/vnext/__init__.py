@@ -81,6 +81,11 @@ from .native_source import (
     NativeTextSourceOriginV1,
     NativeUtf8SpanProofV1,
 )
+from .native_source_purge import (
+    NativePdfSourcePurgeCommandV1,
+    NativePdfSourcePurgePreviewV1,
+    NativePdfSourcePurgeReceiptV1,
+)
 from .native_source_publication import (
     GovernedNativeSourcePublicationReceiptV1,
     GovernedNativeSourcePublicationV1,
@@ -187,6 +192,9 @@ __all__ = [
     "LiteralValue",
     "MigrationOriginRef",
     "NativeSourceAdmissionReceiptV1",
+    "NativePdfSourcePurgeReceiptV1",
+    "NativePdfSourcePurgePreviewV1",
+    "NativePdfSourcePurgeCommandV1",
     "NativeSourcePublicationBasisV1",
     "NativeSourcePublicationExistingSupportV1",
     "NativeSourcePublicationNewIntervalsV1",
