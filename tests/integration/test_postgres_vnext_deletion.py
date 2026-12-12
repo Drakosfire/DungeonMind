@@ -466,6 +466,10 @@ def _damage_ledger(pg, purge_id, damage):
         assert (
             conn.execute(
                 {
+                    "space": "UPDATE dungeonmind.knowledge_deletion_receipts "
+                    "SET space_key='damaged' WHERE purge_id=%s",
+                    "kind": "UPDATE dungeonmind.knowledge_deletion_receipts "
+                    "SET target_kind='entity' WHERE purge_id=%s",
                     "target": "UPDATE dungeonmind.knowledge_deletion_receipts "
                     "SET target_key='damaged' "
                     "WHERE purge_id=%s",
@@ -484,6 +488,56 @@ def _damage_ledger(pg, purge_id, damage):
             "ALTER TABLE dungeonmind.knowledge_deletion_receipts "
             "ENABLE TRIGGER protect_deletion_receipt"
         )
+
+
+@pytest.mark.parametrize(
+    "kind,target,damage",
+    [
+        ("world", None, "space"),
+        ("entity", "ent:alice", "target"),
+        ("assertion", "edge:0", "kind"),
+        ("assertion", "edge:0", "target"),
+    ],
+)
+def test_damaged_identity_stops_recovery_and_late_publication(pg, kind, target, damage):
+    repo, first = _graph(pg)
+    original = repo.get_revision(SPACE, first).graph_payload
+    host = Host(pg)
+    args = host.fence(host.api.preview(request=host.request(kind, target)))
+    rid = host.api.confirm(**args, confirmed=True)["result_revision_id"]
+    _damage_ledger(pg, args["purge_id"], damage)
+    before = snapshot(pg)
+    with pytest.raises(PersistenceIntegrityError, match="identity drift"):
+        host.api.receipt(**args)
+    with pytest.raises(PersistenceIntegrityError, match="identity drift"):
+        host.api.confirm(**args, confirmed=True)
+    with pytest.raises(PersistenceIntegrityError, match="identity drift"):
+        repo.publish_revision(
+            genesis_command(
+                payload=original,
+                parent_revision_id=rid,
+                expected_parent_revision_id=rid,
+                operation_ids=["delayed"],
+            )
+        )
+    assert snapshot(pg) == before
+
+
+def test_damaged_pdf_target_stops_readmission(pg):
+    from tests.integration.test_postgres_vnext_pdf_deletion import _intent, _pdf
+
+    repo, host, upload, data, pdf = _pdf(pg)
+    args = host.fence(host.api.preview(request=_intent(host, pdf)))
+    host.api.confirm(**args, confirmed=True)
+    _damage_ledger(pg, args["purge_id"], "target")
+    before = snapshot(pg)
+    with pytest.raises(PersistenceIntegrityError, match="identity drift"):
+        host.api.receipt(**args)
+    with pytest.raises(PersistenceIntegrityError, match="identity drift"):
+        host.api.confirm(**args, confirmed=True)
+    with pytest.raises(PersistenceIntegrityError, match="identity drift"):
+        repo.retain_native_pdf_source(upload, data)
+    assert snapshot(pg) == before
 
 
 @pytest.mark.parametrize("damage", ["allocation", "artifact"])

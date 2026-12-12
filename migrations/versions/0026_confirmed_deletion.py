@@ -25,6 +25,8 @@ def upgrade() -> None:
         );
         CREATE INDEX deletion_original_allocation
         ON dungeonmind.knowledge_deletion_receipts ((receipt->>'allocation_key'));
+        CREATE INDEX deletion_original_space
+        ON dungeonmind.knowledge_deletion_receipts ((receipt->>'space_key'));
         CREATE FUNCTION dungeonmind.protect_deletion_receipt()
         RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
@@ -44,6 +46,17 @@ def upgrade() -> None:
         RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE sk text := encode(sha256(convert_to(NEW.space_id,'UTF8')),'hex');
         BEGIN
+            -- A damaged lookup column must not hide the fence. Check both
+            -- space identities before filtering by any target kind or key.
+            IF EXISTS (
+                SELECT FROM dungeonmind.knowledge_deletion_receipts d
+                WHERE (d.space_key=sk OR d.receipt->>'space_key'=sk)
+                  AND (d.space_key IS DISTINCT FROM d.receipt->>'space_key'
+                    OR d.target_kind IS DISTINCT FROM d.receipt->>'target_kind'
+                    OR d.target_key IS DISTINCT FROM d.receipt->>'target_key')
+            ) THEN
+                RAISE EXCEPTION 'deletion receipt identity drift';
+            END IF;
             IF TG_TABLE_NAME = 'knowledge_spaces' THEN
                 IF EXISTS (SELECT FROM dungeonmind.knowledge_deletion_receipts
                            WHERE space_key=sk AND target_kind='world') THEN

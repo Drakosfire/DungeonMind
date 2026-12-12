@@ -92,7 +92,9 @@ bounded writes, verifies survivors and records the receipt. Destructive writes
 serialize with source authority and the space writer. A failed transaction rolls
 back entirely. Preview and confirmation verify source and publication records
 before filtering dependencies. Corrupt metadata stops deletion. The append-only
-ledger authenticates the allocation and PDF artifact keys alongside the receipt.
+ledger binds the space, target kind, target key, allocation and PDF artifact
+keys to the receipt fingerprint. If either copy of a space or target identity
+drifts, writes covered by the deletion triggers stop for the affected space.
 Delayed publications cannot restore a deleted entity through an alias, assertion
 subject or typed entity reference.
 

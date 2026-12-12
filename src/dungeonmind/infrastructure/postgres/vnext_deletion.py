@@ -505,12 +505,15 @@ def _read_receipt(
     record = row["receipt"]
     if (
         not isinstance(record, dict)
-        or set(record) != {"receipt", "allocation_key", "artifact_key"}
+        or set(record)
+        != {"receipt", "space_key", "target_kind", "target_key", "allocation_key", "artifact_key"}
         or record["allocation_key"] != row["allocation_key"]
         or record["artifact_key"] != row["artifact_key"]
         or canonical_sha256(record) != row["fingerprint"]
     ):
         raise PersistenceIntegrityError("deletion receipt integrity failure")
+    if any(record[key] != row[key] for key in ("space_key", "target_kind", "target_key")):
+        raise PersistenceIntegrityError("deletion receipt identity drift")
     receipt = DeletionReceipt.model_validate(record["receipt"])
     if (
         receipt.request_sha256 != canonical_sha256(request.wire())
@@ -593,10 +596,12 @@ class PostgresDeletionAuthority:
                     counts=plan.preview["counts"],
                     result_revision_id=result,
                 ).model_dump(mode="json")
-                # The internal record binds both auxiliary keys. Writers also
-                # consult this copy if an indexed mirror has been damaged.
+                # Bind all delayed-write fences independently of the lookup columns.
                 record = {
                     "receipt": receipt,
+                    "space_key": sha256_text(intent.space_id),
+                    "target_kind": intent.target_kind,
+                    "target_key": sha256_text(intent.target_id),
                     "allocation_key": plan.allocation_key,
                     "artifact_key": plan.artifact_key,
                 }
@@ -609,9 +614,9 @@ class PostgresDeletionAuthority:
                     (
                         intent.operation_id,
                         purge_id,
-                        sha256_text(intent.space_id),
-                        intent.target_kind,
-                        sha256_text(intent.target_id),
+                        record["space_key"],
+                        record["target_kind"],
+                        record["target_key"],
                         plan.allocation_key,
                         plan.artifact_key,
                         jsonb(record),
