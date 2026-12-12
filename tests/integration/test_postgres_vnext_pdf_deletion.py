@@ -274,6 +274,36 @@ def test_pdf_derived_text_origin_blocks_even_without_a_region_in_the_graph(pg):
         host.api.preview(request=_intent(host, revision))
     assert blocked.value.details["blockers"]["dependent_citations"] > 0
     assert snapshot(pg) == before
+    with pg.database.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_native_source_admissions SET origin=NULL "
+            "WHERE space_id=%s AND admission_id=%s",
+            (SPACE, text.admission_id),
+        )
+    damaged = snapshot(pg)
+    with pytest.raises(PersistenceIntegrityError, match="fingerprint drift"):
+        host.api.preview(request=_intent(host, revision))
+    assert snapshot(pg) == damaged
+    assert repo.list_public_native_pdf_revisions(SPACE) == [revision]
+
+
+def test_pdf_confirmation_rechecks_all_admission_fingerprints(pg):
+    repo, host, _, _, revision = _pdf(pg)
+    text = _request(space_id=SPACE, parent_revision_id=repo.get_head(SPACE).head_revision_id)
+    publish_native_text_source_evidence(
+        repository=repo, request=text, domain_contract=_domain(), semantic_profile=_profile()
+    )
+    args = host.fence(host.api.preview(request=_intent(host, revision)))
+    with pg.database.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_native_source_admissions SET record_fingerprint=%s "
+            "WHERE space_id=%s AND admission_id=%s",
+            ("0" * 64, SPACE, text.admission_id),
+        )
+    damaged = snapshot(pg)
+    with pytest.raises(PersistenceIntegrityError, match="fingerprint drift"):
+        host.api.confirm(**args, confirmed=True)
+    assert snapshot(pg) == damaged
 
 
 def test_pdf_requires_a_digest_and_refuses_drifted_bytes(pg):

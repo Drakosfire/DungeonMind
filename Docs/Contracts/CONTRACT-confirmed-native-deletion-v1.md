@@ -90,7 +90,13 @@ The canonical list is `list_public_native_pdf_revisions(space_id)`. Use
 A single native transaction checks the confirmed inventory again, performs
 bounded writes, verifies survivors and records the receipt. Destructive writes
 serialize with source authority and the space writer. A failed transaction rolls
-back entirely. A connection loss can hide a successful commit. Read the same
+back entirely. Preview and confirmation verify source and publication records
+before filtering dependencies. Corrupt metadata stops deletion. The append-only
+ledger authenticates the allocation and PDF artifact keys alongside the receipt.
+Delayed publications cannot restore a deleted entity through an alias, assertion
+subject or typed entity reference.
+
+A connection loss can hide a successful commit. Read the same
 receipt, then retry only that exact confirmed operation if still unresolved.
 Retain the local fence until idempotent local cleanup succeeds. A conflicting
 key, corrupt proof or stale preview cannot authorize an automatic replacement.

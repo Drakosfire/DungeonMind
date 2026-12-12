@@ -33,8 +33,15 @@ from .vnext_knowledge import (
     _read_head,
     _read_revision,
     _read_revision_header,
+    _read_space_provisioning_receipt,
+    _verify_publication_receipt_row,
 )
-from .vnext_sources import _lock_native_epoch
+from .vnext_sources import (
+    _lock_native_epoch,
+    _read_source_publication,
+    _verified_native_metadata,
+    _verify_extension_row,
+)
 
 Guard = Callable[[DeletionRequest, DeletionAction], AbstractContextManager[DeletionScope]]
 Wire = dict[str, Any]
@@ -129,25 +136,76 @@ def _history(conn: Connection[Any], request: DeletionRequest, *, lock: bool) -> 
     return affected
 
 
-def _check_dependencies(conn: Connection[Any], space: str, affected: list[str]) -> None:
-    # Evidence reuse and extension can require the introducing immutable Graph.
-    # Retiring that child would invalidate a separate source's proof.
-    if conn.execute(
+def _source_proofs(conn: Connection[Any], space: str, *, lock: bool) -> set[str]:
+    """Verify all scoped links before using any of them to rule out a dependency.
+
+    Filtering by origin, publication or mode first would miss damaged rows.
+    The epoch and space locks exclude new publications. Lock the existing
+    admissions too, including against term writers outside publication.
+    """
+    suffix = " FOR UPDATE" if lock else ""
+    publications = {
+        row["publication_id"]: _verify_publication_receipt_row(row)
+        for row in conn.execute(
+            """
+            SELECT schema_version, space_id, publication_id, command_sha256,
+                   expected_parent_revision_id, published_revision_id,
+                   graph_payload_sha256, status, record_fingerprint
+            FROM dungeonmind.knowledge_publication_receipts WHERE space_id=%s
+            """
+            + suffix,
+            (space,),
+        ).fetchall()
+    }
+    rows = conn.execute(
         """
-        SELECT 1 FROM dungeonmind.knowledge_publication_receipts p
-        WHERE p.space_id=%s AND p.published_revision_id=ANY(%s)
-        AND p.publication_id IN (
-            SELECT admission_id FROM dungeonmind.knowledge_native_source_admissions
-                WHERE space_id=p.space_id
-            UNION ALL SELECT extension_id FROM dungeonmind.knowledge_native_source_extensions
-                WHERE space_id=p.space_id
-            UNION ALL SELECT publication_id FROM dungeonmind.knowledge_native_source_publications
-                WHERE space_id=p.space_id AND mode='new_intervals'
-        ) LIMIT 1
-    """,
-        (space, affected),
-    ).fetchone():
-        raise DeletionRefused("shared_source_proof")
+        SELECT space_id, admission_id, command_sha256, source_authority_epoch,
+               source_artifact_id, source_revision_id, published_revision_id,
+               source_artifact, source_revision, origin, span_proofs,
+               receipt_payload, record_fingerprint
+        FROM dungeonmind.knowledge_native_source_admissions WHERE space_id=%s
+        """
+        + suffix,
+        (space,),
+    ).fetchall()
+    protected: set[str] = set()
+    roots = {}
+    for record in _verified_native_metadata(conn, space, rows):
+        root = record["receipt"]
+        if publications.get(root.admission_id) != root.publication_receipt:
+            raise PersistenceIntegrityError("native source publication drift")
+        roots[root.admission_id] = root
+        protected.add(root.published_revision_id)
+    for row in conn.execute(
+        "SELECT * FROM dungeonmind.knowledge_native_source_extensions WHERE space_id=%s" + suffix,
+        (space,),
+    ).fetchall():
+        extension = _verify_extension_row(
+            conn,
+            space,
+            row,
+            metadata_only=True,
+            verified_root=roots.get(row["original_admission_id"]),
+            verified_publications=publications,
+        )
+        protected.add(extension.publication_receipt.published_revision_id)
+    for row in conn.execute(
+        "SELECT publication_id FROM dungeonmind.knowledge_native_source_publications "
+        "WHERE space_id=%s" + suffix,
+        (space,),
+    ).fetchall():
+        receipt = _read_source_publication(conn, space, row["publication_id"])
+        if receipt is None:
+            raise PersistenceIntegrityError("missing source publication")
+        origin = roots.get(receipt.original_admission_id)
+        if (
+            origin is None
+            or canonical_sha256(origin.model_dump(mode="json")) != receipt.original_admission_sha256
+        ):
+            raise PersistenceIntegrityError("source publication lineage drift")
+        if receipt.mode == "new_intervals":
+            protected.add(receipt.publication_receipt.published_revision_id)
+    return protected
 
 
 def _check_ownership(conn: Connection[Any], space: str) -> None:
@@ -252,6 +310,7 @@ def _plan(
         raise DeletionRefused("stale_revision")
     _check_ownership(conn, space)
     affected = _history(conn, request, lock=lock)
+    protected_revisions = _source_proofs(conn, space, lock=lock)
     artifact_key = None
     pdf_size = 0
     if pdf:
@@ -273,26 +332,20 @@ def _plan(
         raise DeletionRefused("unavailable")
     allocation_key = None
     if world:
-        allocation = conn.execute(
-            """
-            SELECT allocation_id FROM dungeonmind.knowledge_space_provisioning_receipts
-            WHERE space_id=%s
-        """,
-            (space,),
-        ).fetchone()
-        if allocation:
-            allocation_key = sha256_text(allocation["allocation_id"])
-    elif not pdf:
-        _check_dependencies(conn, space, affected)
-    if lock:
-        # Term writers take an admission FK lock outside the publication path.
-        conn.execute(
-            """
-            SELECT admission_id FROM dungeonmind.knowledge_native_source_admissions
-            WHERE space_id=%s FOR UPDATE
-        """,
+        allocations = conn.execute(
+            "SELECT allocation_id FROM dungeonmind.knowledge_space_provisioning_receipts "
+            "WHERE space_id=%s" + (" FOR UPDATE" if lock else ""),
             (space,),
         ).fetchall()
+        if len(allocations) > 1:
+            raise PersistenceIntegrityError("ambiguous space allocation")
+        if allocations:
+            allocation = _read_space_provisioning_receipt(conn, allocations[0]["allocation_id"])
+            if allocation is None or allocation.space_id != space:
+                raise PersistenceIntegrityError("world allocation identity drift")
+            allocation_key = sha256_text(allocation.allocation_id)
+    elif not pdf and protected_revisions.intersection(affected):
+        raise DeletionRefused("shared_source_proof")
     sizes = conn.execute(
         """
         SELECT coalesce(sum(octet_length(body_bytes)),0) AS n
@@ -433,20 +486,32 @@ def _read_receipt(
     request: DeletionRequest,
     preview_sha256: str | None,
     purge_id: str | None = None,
+    *,
+    expected_keys: tuple[str | None, str | None] | None = None,
 ) -> Wire | None:
     row = conn.execute(
         """
         SELECT operation_id, purge_id, space_key, target_kind, target_key,
-               receipt, fingerprint FROM dungeonmind.knowledge_deletion_receipts
+               allocation_key, artifact_key, receipt, fingerprint
+        FROM dungeonmind.knowledge_deletion_receipts
         WHERE operation_id=%s OR purge_id=%s
     """,
         (request.operation_id, purge_id),
     ).fetchone()
     if row is None:
         return None
-    if canonical_sha256(row["receipt"]) != row["fingerprint"]:
+    if expected_keys is not None and (row["allocation_key"], row["artifact_key"]) != expected_keys:
+        raise PersistenceIntegrityError("deletion receipt fence drift")
+    record = row["receipt"]
+    if (
+        not isinstance(record, dict)
+        or set(record) != {"receipt", "allocation_key", "artifact_key"}
+        or record["allocation_key"] != row["allocation_key"]
+        or record["artifact_key"] != row["artifact_key"]
+        or canonical_sha256(record) != row["fingerprint"]
+    ):
         raise PersistenceIntegrityError("deletion receipt integrity failure")
-    receipt = DeletionReceipt.model_validate(row["receipt"])
+    receipt = DeletionReceipt.model_validate(record["receipt"])
     if (
         receipt.request_sha256 != canonical_sha256(request.wire())
         or receipt.preview_sha256 != preview_sha256
@@ -528,6 +593,13 @@ class PostgresDeletionAuthority:
                     counts=plan.preview["counts"],
                     result_revision_id=result,
                 ).model_dump(mode="json")
+                # The internal record binds both auxiliary keys. Writers also
+                # consult this copy if an indexed mirror has been damaged.
+                record = {
+                    "receipt": receipt,
+                    "allocation_key": plan.allocation_key,
+                    "artifact_key": plan.artifact_key,
+                }
                 conn.execute(
                     """
                     INSERT INTO dungeonmind.knowledge_deletion_receipts
@@ -542,10 +614,17 @@ class PostgresDeletionAuthority:
                         sha256_text(intent.target_id),
                         plan.allocation_key,
                         plan.artifact_key,
-                        jsonb(receipt),
-                        canonical_sha256(receipt),
+                        jsonb(record),
+                        canonical_sha256(record),
                     ),
                 )
-                if _read_receipt(conn, intent, preview_sha256, purge_id) != receipt:
+                stored = _read_receipt(
+                    conn,
+                    intent,
+                    preview_sha256,
+                    purge_id,
+                    expected_keys=(plan.allocation_key, plan.artifact_key),
+                )
+                if stored != receipt:
                     raise PersistenceIntegrityError("deletion receipt failed verification")
                 return receipt

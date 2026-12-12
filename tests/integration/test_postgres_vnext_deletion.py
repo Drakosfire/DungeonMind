@@ -178,6 +178,33 @@ def test_entity_closure_history_and_exact_cache_fence(pg):
         ).fetchone()
 
 
+@pytest.mark.parametrize("link", ["alias", "edge:0", "edge:1", "edge:2"])
+def test_delayed_references_cannot_resurrect_deleted_entity(pg, link):
+    repo, first = _graph(pg)
+    original = repo.get_revision(SPACE, first).graph_payload
+    host = Host(pg)
+    preview = host.api.preview(request=host.request("entity", "ent:alice"))
+    rid = host.api.confirm(**host.fence(preview), confirmed=True)["result_revision_id"]
+    graph = repo.get_revision(SPACE, rid).graph_payload
+    if link == "alias":
+        graph["aliases"] = original["aliases"]
+    else:
+        graph["assertions"].append(
+            next(a for a in original["assertions"] if a["assertion_id"] == link)
+        )
+    before = snapshot(pg)
+    with pytest.raises(PersistenceIntegrityError, match="deleted graph identity"):
+        repo.publish_revision(
+            genesis_command(
+                payload=graph,
+                parent_revision_id=rid,
+                expected_parent_revision_id=rid,
+                operation_ids=["delayed"],
+            )
+        )
+    assert snapshot(pg) == before
+
+
 def test_relationship_removal_preserves_both_endpoints(pg):
     repo, first = _graph(pg)
     host = Host(pg)
@@ -263,6 +290,11 @@ def test_world_allocation_concurrent_retry_and_no_resurrection(pg, migrated_data
     host.scope.update(mode="recovery", exclusive=False)
     assert PostgresDeletionAuthority(pg.database, guard=host.guard).receipt(**args) == results[0]
     assert host.api.confirm(**args, confirmed=True) == results[0]
+    with (
+        pytest.raises(PersistenceIntegrityError, match="append-only"),
+        pg.database.transaction() as conn,
+    ):
+        conn.execute("UPDATE dungeonmind.knowledge_deletion_receipts SET allocation_key=NULL")
     with pytest.raises(PersistenceIntegrityError, match="deleted allocation"):
         _create(migrated_database, "fixture:allocation")
     repo = PostgresKnowledgeRevisionRepository(pg.database)
@@ -275,6 +307,25 @@ def test_world_allocation_concurrent_retry_and_no_resurrection(pg, migrated_data
             len(conn.execute("SELECT 1 FROM dungeonmind.knowledge_deletion_receipts").fetchall())
             == 1
         )
+
+
+def test_world_allocation_drift_refuses_both_preview_and_confirm(pg, migrated_database):
+    receipt = _create(migrated_database, "fixture:allocation")
+    host = Host(pg, receipt.space_id)
+    request = host.request()
+    args = host.fence(host.api.preview(request=request))
+    with pg.database.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_space_provisioning_receipts "
+            "SET allocation_id='drifted' WHERE space_id=%s",
+            (receipt.space_id,),
+        )
+    before = snapshot(pg)
+    with pytest.raises(PersistenceIntegrityError, match="provisioning receipt column drift"):
+        host.api.preview(request=request)
+    with pytest.raises(PersistenceIntegrityError, match="provisioning receipt column drift"):
+        host.api.confirm(**args, confirmed=True)
+    assert snapshot(pg) == before
 
 
 @pytest.mark.parametrize("kind", ["world", "entity"])
@@ -374,6 +425,106 @@ def test_source_proof_dependency_blocks_object_world_removes_sources_and_pdf(pg)
     assert repo.get_native_source_admission_receipt(root.space_id, root.admission_id) is None
 
 
+@pytest.mark.parametrize("drift", ["published_revision_id", "mode"])
+def test_drift_cannot_hide_proof_introduction(pg, drift):
+    repo = PostgresNativeSourceEvidenceRepository(pg.database)
+    _, _, root, _, pub = exercise_success(repo, "new_intervals")
+    published = pub.publication_receipt.published_revision_id
+    parent = repo.get_revision(root.space_id, published)
+    host = Host(pg, root.space_id)
+    request = host.request("entity", parent.graph_payload["entities"][0]["entity_id"])
+    with pytest.raises(DeletionRefused, match="shared_source_proof"):
+        host.api.preview(request=request)
+    with pg.database.transaction() as conn:
+        if drift == "published_revision_id":
+            conn.execute(
+                "UPDATE dungeonmind.knowledge_publication_receipts "
+                "SET published_revision_id=%s WHERE space_id=%s AND published_revision_id=%s",
+                (root.published_revision_id, root.space_id, published),
+            )
+        else:
+            conn.execute(
+                "UPDATE dungeonmind.knowledge_native_source_publications "
+                "SET mode='existing_support', "
+                "source_authority_epoch_after=source_authority_epoch_before "
+                "WHERE space_id=%s",
+                (root.space_id,),
+            )
+    before = snapshot(pg)
+    with pytest.raises(PersistenceIntegrityError):
+        host.api.preview(request=request)
+    assert snapshot(pg) == before
+
+
+def _damage_ledger(pg, purge_id, damage):
+    # Simulate storage corruption outside ordinary DML only in this disposable fixture.
+    with pg.database.transaction() as conn:
+        conn.execute(
+            "ALTER TABLE dungeonmind.knowledge_deletion_receipts "
+            "DISABLE TRIGGER protect_deletion_receipt"
+        )
+        assert (
+            conn.execute(
+                {
+                    "target": "UPDATE dungeonmind.knowledge_deletion_receipts "
+                    "SET target_key='damaged' "
+                    "WHERE purge_id=%s",
+                    "allocation": "UPDATE dungeonmind.knowledge_deletion_receipts "
+                    "SET allocation_key=NULL "
+                    "WHERE purge_id=%s AND allocation_key IS NOT NULL",
+                    "artifact": "UPDATE dungeonmind.knowledge_deletion_receipts "
+                    "SET artifact_key=NULL "
+                    "WHERE purge_id=%s AND artifact_key IS NOT NULL",
+                }[damage],
+                (purge_id,),
+            ).rowcount
+            == 1
+        )
+        conn.execute(
+            "ALTER TABLE dungeonmind.knowledge_deletion_receipts "
+            "ENABLE TRIGGER protect_deletion_receipt"
+        )
+
+
+@pytest.mark.parametrize("damage", ["allocation", "artifact"])
+def test_recovery_and_replay_require_intact_auxiliary_fences(pg, migrated_database, damage):
+    from dungeonmind.application.vnext.native_pdf_access import bind_native_pdf_evidence
+    from tests.integration.test_postgres_vnext_pdf_deletion import (
+        _access,
+        _child,
+        _intent,
+        _pdf,
+        _region,
+    )
+
+    if damage == "allocation":
+        receipt = _create(migrated_database, "fixture:allocation")
+        host = Host(pg, receipt.space_id)
+        request = host.request()
+    else:
+        repo, host, _, _, pdf = _pdf(pg)
+        evidence = bind_native_pdf_evidence(_region(pdf), **_access(repo)).model_dump(mode="json")
+        evidence.update(source_revision_id=None, source_locator=None)
+        pending = _child(repo, [evidence])
+        request = _intent(host, pdf)
+    args = host.fence(host.api.preview(request=request))
+    result = host.api.confirm(**args, confirmed=True)
+    assert host.api.receipt(**args) == result
+    _damage_ledger(pg, args["purge_id"], damage)
+    before = snapshot(pg)
+    with pytest.raises(PersistenceIntegrityError, match="integrity failure"):
+        host.api.receipt(**args)
+    with pytest.raises(PersistenceIntegrityError, match="integrity failure"):
+        host.api.confirm(**args, confirmed=True)
+    if damage == "allocation":
+        with pytest.raises(PersistenceIntegrityError, match="deleted allocation"):
+            _create(migrated_database, "fixture:allocation")
+    else:
+        with pytest.raises(PersistenceIntegrityError, match="deleted PDF evidence"):
+            repo.publish_publication(pending, "fixture:late")
+    assert snapshot(pg) == before
+
+
 def test_durable_receipt_refuses_downgrade_and_detects_corruption(pg):
     import subprocess
     import sys
@@ -393,12 +544,12 @@ def test_durable_receipt_refuses_downgrade_and_detects_corruption(pg):
     assert downgrade.returncode != 0
     assert "cannot downgrade permanent deletion authority" in downgrade.stderr
     assert host.api.receipt(**args) == result
-    with pg.database.transaction() as conn:
-        conn.execute(
-            "UPDATE dungeonmind.knowledge_deletion_receipts "
-            "SET target_key='damaged' WHERE purge_id=%s",
-            (args["purge_id"],),
-        )
+    with (
+        pytest.raises(PersistenceIntegrityError, match="append-only"),
+        pg.database.transaction() as conn,
+    ):
+        conn.execute("DELETE FROM dungeonmind.knowledge_deletion_receipts")
+    _damage_ledger(pg, args["purge_id"], "target")
     with pytest.raises(PersistenceIntegrityError, match="identity drift"):
         host.api.receipt(**args)
     with pytest.raises(PersistenceIntegrityError, match="identity drift"):
