@@ -108,6 +108,15 @@ jobs:
       - name: Type check service host
         run: uv run pyright src/dungeonmind/service
 
+      - name: Provision the isolated test cluster's trigger owner
+        run: |
+          uv run python - <<'PY'
+          import os
+          import psycopg
+          with psycopg.connect(os.environ["DUNGEONMIND_DATABASE_URL"]) as conn:
+              conn.execute("CREATE ROLE dungeonmind_deletion_guard NOLOGIN NOINHERIT")
+          PY
+
       - name: Migrate
         run: uv run alembic upgrade head
 
