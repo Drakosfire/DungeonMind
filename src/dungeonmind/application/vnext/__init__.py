@@ -109,6 +109,16 @@ from .native_source_extension import (
     publish_native_source_evidence_extension,
     recover_native_source_evidence_extension,
 )
+from .native_source_purge import (
+    NativePdfSourcePurgeBlockedError,
+    NativePdfSourcePurgeIdempotencyConflictError,
+    NativePdfSourcePurgeNotFoundError,
+    NativePdfSourcePurgeRepository,
+    NativePdfSourcePurgeVersionConflictError,
+    preview_native_pdf_source_purge,
+    purge_native_pdf_source,
+    recover_native_pdf_source_purge,
+)
 from .native_source_publication import (
     get_native_source_publication_support,
     preview_native_source_publication_evidence,
@@ -174,6 +184,14 @@ from .space_provisioning import (
 )
 
 __all__ = [
+    "NativePdfSourcePurgeBlockedError",
+    "NativePdfSourcePurgeIdempotencyConflictError",
+    "NativePdfSourcePurgeNotFoundError",
+    "NativePdfSourcePurgeRepository",
+    "NativePdfSourcePurgeVersionConflictError",
+    "preview_native_pdf_source_purge",
+    "purge_native_pdf_source",
+    "recover_native_pdf_source_purge",
     "MAX_NEIGHBORHOOD_SEED_COUNT",
     "NATIVE_VNEXT_GRAPH_SCHEMA",
     "PARSED_REVISION_FORMAT_VERSION",
