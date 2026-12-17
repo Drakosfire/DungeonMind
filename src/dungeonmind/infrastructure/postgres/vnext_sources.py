@@ -305,8 +305,12 @@ def _lookup_source_support(
 class _ExtensionLockedView:
     """Transaction-local publication reads; immutable source reads pin its held epoch."""
 
-    def __init__(self, conn: Connection[Any], database: PostgresDatabase) -> None:
+    def __init__(
+        self, conn: Connection[Any], database: PostgresDatabase,
+        projection: NativeSourceReadProjection | None = None,
+    ) -> None:
         self.conn, self.database = conn, database
+        self._projection = projection
 
     def get_head(self, space: str) -> KnowledgeHead | None:
         return _read_head(self.conn, space)
@@ -360,7 +364,7 @@ class _ExtensionLockedView:
         ).fetchone()
         if row is None:
             raise PersistenceIntegrityError("native source epoch missing")
-        return _PostgresNativeTextSourceView(self.database, space, row["epoch"])
+        return _PostgresNativeTextSourceView(self.database, space, row["epoch"], self._projection)
 
 
 def _withdrawn_sources(
@@ -999,7 +1003,7 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
         with self._database.transaction() as conn:
             _lock_native_epoch(conn)
             _lock_space(conn, request.space_id, created_at=request.created_at)
-            locked = _ExtensionLockedView(conn, self._database)
+            locked = _ExtensionLockedView(conn, self._database, self._source_read_projection)
             record = _read_native_record(
                 conn, request.space_id, request.original_admission_id, include_body=False
             )
@@ -1120,6 +1124,7 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
         from ...application.vnext.native_source_extension import (
             extension_plan,
             make_extension_receipt,
+            registered_root_intervals,
             snapshot_extension_inputs,
         )
 
@@ -1131,14 +1136,12 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
         with self._database.transaction() as conn:
             _lock_native_epoch(conn)
             _lock_space(conn, request.space_id, created_at=request.created_at)
-            locked = _ExtensionLockedView(conn, self._database)
+            locked = _ExtensionLockedView(conn, self._database, self._source_read_projection)
             root_record = _read_native_record(
                 conn, request.space_id, request.original_admission_id, include_body=True
             )
-            intervals = (
-                set()
-                if root_record is None
-                else {(p.start_byte, p.end_byte) for p in root_record["proofs"]}
+            intervals = registered_root_intervals(
+                request, () if root_record is None else root_record["proofs"]
             )
             rows = conn.execute(
                 sql.SQL(

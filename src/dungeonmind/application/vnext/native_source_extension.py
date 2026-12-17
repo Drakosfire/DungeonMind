@@ -22,6 +22,7 @@ from dungeonmind.contracts.vnext.native_source import (
     GovernedNativeSourceEvidenceExtensionReceiptV1,
     GovernedNativeSourceEvidenceExtensionV1,
     GovernedNativeSourceEvidenceExtensionV2,
+    NativeContextSupportGrantV1,
     NativeSourceAdmissionReceiptV1,
     NativeSourceEvidenceExtensionReceiptV1,
     NativeSourceEvidenceExtensionV1,
@@ -125,6 +126,20 @@ def _require_original_ancestor(
             _fail("extension_original_admission_not_ancestor")
 
 
+def registered_root_intervals(
+    request: NativeSourceEvidenceExtensionV1, proofs: Sequence[NativeUtf8SpanProofV1]
+) -> set[tuple[int, int]]:
+    """Only the exact named root proof may be reused. Never filter later grants."""
+    return {
+        (proof.start_byte, proof.end_byte)
+        for proof in proofs
+        if not (
+            type(request) is NativeContextSupportGrantV1
+            and proof.evidence_ref_id == request.context_evidence_ref_id
+        )
+    }
+
+
 def extension_plan(
     *,
     repository: Any,
@@ -154,7 +169,12 @@ def extension_plan(
         domain_contract=domain_contract,
         audience_labels=audience_labels,
     )
-    access = open_admitted_native_text(context, root.bindings[0].evidence_ref_id)
+    target = (
+        request.context_evidence_ref_id
+        if type(request) is NativeContextSupportGrantV1
+        else root.bindings[0].evidence_ref_id
+    )
+    access = open_admitted_native_text(context, target)
     if access.status != "available" or (
         access.source_artifact_id,
         access.source_revision_id,
@@ -163,6 +183,15 @@ def extension_plan(
         _fail("extension_source_inaccessible")
     if access.body_text is None:
         _fail("extension_source_body_missing")
+    if type(request) is NativeContextSupportGrantV1:
+        current = context.parsed.get_evidence(target)
+        if current is None or current.evidence_role != "context":
+            _fail("context_grant_role_mismatch")
+        span = request.spans[0]
+        if (access.span_start_byte, access.span_end_byte, access.span_sha256) != (
+            span.start_byte, span.end_byte, span.expected_slice_sha256
+        ):
+            _fail("context_grant_interval_mismatch")
     body = access.body_text.encode("utf-8")
     intent = extension_intent(request, domain_contract, semantic_profile)
     prior = repository.get_native_source_evidence_extension_receipt(
@@ -204,6 +233,15 @@ def extension_plan(
         read_ancestor_header=read_ancestor_header if prior is None else None,
     )
     if prior is not None:
+        if type(request) is NativeContextSupportGrantV1:
+            ref = prior.bindings[0].evidence_ref_id
+            support = context.parsed.get_evidence(ref)
+            if (
+                support is None
+                or support.evidence_role != "support"
+                or open_admitted_native_text(context, ref).status != "available"
+            ):
+                _fail("context_grant_support_unavailable")
         verify_extension_receipt(repository, prior, plan)
         return prior.model_copy(deep=True)
     return plan
@@ -256,6 +294,28 @@ def _reconstruct_extension_plan(
     evidence = {e.evidence_ref_id: e for e in content.evidence}
     if len(evidence) != len(content.evidence):
         _fail("extension_parent_evidence_duplicate")
+    if type(request) is NativeContextSupportGrantV1:
+        ref = request.context_evidence_ref_id
+        original = repository.get_revision(request.space_id, root.published_revision_id)
+        if original is None:
+            _fail("context_grant_origin_missing")
+        verify_stored_revision(original)
+        graph = decode_native_graph_payload(
+            original.graph_payload, graph_schema=original.revision.graph_schema
+        )
+        item = evidence.get(ref)
+        if (
+            item is None
+            or item.evidence_role != "context"
+            or item not in graph.evidence
+            or item.source_revision_id != request.source_revision_id
+            or item.source_artifact_id != request.source_artifact_id
+            or not any(
+                b.evidence_ref_id == ref and b.span_id == item.source_span_ref_id
+                for b in root.bindings
+            )
+        ):
+            _fail("context_grant_origin_mismatch")
     proofs, bindings = [], []
     for span in request.spans:
         if prior is None and (span.start_byte, span.end_byte) in registered_intervals:
