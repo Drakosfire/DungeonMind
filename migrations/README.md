@@ -70,9 +70,9 @@ gates](../Docs/Contracts/CONTRACT-confirmed-native-deletion-v1.md).
 ## World identity exclusion in 0028
 
 Apply `0028_world_identity_claim` only after the 0027 prerequisites above.
-Keep writers drained during upgrade. The migration locks the spaces and
+Keep writers drained during upgrade. The migration locks the legacy Worlds, spaces and
 receipt tables against writes and builds a single unique index over live
-space hashes and retired World hashes. Budget for one row per identity.
+space hashes and retired World hashes. Budget for one row per live identity in each namespace and two per retirement.
 A collision or inconsistent receipt lookup aborts the transaction. Reconcile
 the source records with the authority owner before retrying. Never discard
 a receipt to make an upgrade pass.
@@ -86,8 +86,8 @@ insertion compete on the same key even under an older transaction snapshot.
 The normal purge deletes the live row and inserts the retirement receipt
 in one transaction. An aborted transaction preserves the prior claim.
 
-After restore, verify ownership, grants, both space_identity triggers and
-the exact set of (space_key, retired) pairs against the two original tables
+After restore, verify ownership, grants, all three space_identity triggers and
+the exact set of (space_key, legacy, retired) tuples against the three original tables
 before starting writers. An owner-stripped restore cannot serve writes.
 Downgrade is for isolated empty-ledger testing only. This migration does
 not authorize a reservation purge or a deployment.
