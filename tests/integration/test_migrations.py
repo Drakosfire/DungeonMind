@@ -89,7 +89,7 @@ def test_vector_extension_and_schema_tables(db) -> None:
 
         version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
         assert version is not None
-        assert version["version_num"] == "0026_confirmed_deletion"
+        assert version["version_num"] == "0027_deletion_guard_owner"
 
         constraints = conn.execute(
             """
@@ -112,6 +112,75 @@ def test_vector_extension_and_schema_tables(db) -> None:
 
 
 @pytest.mark.integration
+def test_guard_has_only_the_declared_bindings_and_ledger_columns(db) -> None:
+    guard = "dungeonmind_deletion_guard"
+    with db.connect() as conn:
+        proc = conn.execute("""
+            SELECT pg_get_userbyid(proowner) AS owner, prosecdef, proconfig,
+                   has_schema_privilege(proowner,'dungeonmind','CREATE') AS can_create,
+                   has_any_column_privilege(proowner,'dungeonmind.knowledge_deletion_receipts',
+                                            'INSERT, UPDATE, REFERENCES') AS can_write,
+                   has_table_privilege(proowner,'dungeonmind.knowledge_deletion_receipts',
+                                       'DELETE, TRUNCATE, TRIGGER') AS can_remove,
+                   EXISTS (
+                       SELECT FROM aclexplode(coalesce(proacl, acldefault('f', proowner))) a
+                       WHERE a.grantee<>proowner
+                   ) AS shared
+            FROM pg_proc WHERE oid='dungeonmind.prevent_deleted_identity()'::regprocedure
+        """).fetchone()
+        assert proc["owner"] == guard and proc["prosecdef"]
+        assert set(proc["proconfig"]) == {"search_path=pg_catalog, pg_temp", "row_security=off"}
+        assert not any(proc[k] for k in ("can_create", "can_write", "can_remove", "shared"))
+        cols = conn.execute(
+            """
+            SELECT attname FROM pg_attribute
+            WHERE attrelid='dungeonmind.knowledge_deletion_receipts'::regclass
+              AND attnum>0 AND NOT attisdropped
+              AND has_column_privilege(%s, attrelid, attnum, 'SELECT')
+        """,
+            (guard,),
+        ).fetchall()
+        assert {c["attname"] for c in cols} == {
+            "space_key",
+            "target_kind",
+            "target_key",
+            "allocation_key",
+            "artifact_key",
+            "receipt",
+        }
+        bindings = conn.execute("""
+            SELECT n.nspname, c.relname, t.tgname, t.tgenabled, t.tgtype
+            FROM pg_trigger t JOIN pg_class c ON t.tgrelid=c.oid
+            JOIN pg_namespace n ON n.oid=c.relnamespace
+            WHERE tgfoid='dungeonmind.prevent_deleted_identity()'::regprocedure
+        """).fetchall()
+        assert len(bindings) == 5
+        assert {row["relname"] for row in bindings} == {
+            "knowledge_spaces",
+            "knowledge_space_provisioning_receipts",
+            "knowledge_revisions",
+            "knowledge_native_pdf_sources",
+            "knowledge_native_source_admissions",
+        }
+        for row in bindings:
+            assert row["nspname"] == "dungeonmind"
+            assert row["tgname"] == "deleted_identity"
+            assert row["tgenabled"] == "O" and row["tgtype"] == 5  # AFTER INSERT FOR EACH ROW
+
+
+@pytest.mark.integration
+def test_restore_under_an_unexpected_definer_refuses_writes(db) -> None:
+    from psycopg import errors
+
+    with db.connect() as conn, conn.transaction(force_rollback=True):
+        conn.execute("ALTER FUNCTION dungeonmind.prevent_deleted_identity() OWNER TO CURRENT_USER")
+        with pytest.raises(errors.RaiseException, match="unexpected deletion guard owner"):
+            conn.execute(
+                "INSERT INTO dungeonmind.knowledge_spaces VALUES ('fixture:bad-restore', now())"
+            )
+
+
+@pytest.mark.integration
 def test_migrate_empty_database_roundtrip(database_url: str) -> None:
     """empty → upgrade → assert → downgrade base → upgrade → smoke publish."""
     psycopg = pytest.importorskip("psycopg")
@@ -129,7 +198,60 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
 
     env = {**os.environ, "DUNGEONMIND_DATABASE_URL": target}
     try:
+        # A failure *inside* 0027 must also roll back 0026, so older writers
+        # never see the broken intermediate trigger. Use only this scratch DB.
+        subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", "0025_native_span_terms"],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+        )
+        with psycopg.connect(target) as conn:
+            conn.execute(
+                "INSERT INTO dungeonmind.knowledge_spaces VALUES ('fixture:existing', now())"
+            )
+        for grant, revoke, reason in (
+            (
+                "GRANT CREATE ON SCHEMA dungeonmind TO dungeonmind_deletion_guard",
+                "REVOKE CREATE ON SCHEMA dungeonmind FROM dungeonmind_deletion_guard",
+                "unsafe deletion guard owner",
+            ),
+            (
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA dungeonmind "
+                "GRANT SELECT ON TABLES TO dungeonmind_deletion_guard",
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA dungeonmind "
+                "REVOKE SELECT ON TABLES FROM dungeonmind_deletion_guard",
+                "unexpected deletion receipt privileges",
+            ),
+            (
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA dungeonmind "
+                "GRANT EXECUTE ON FUNCTIONS TO dungeonmind_deletion_guard",
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA dungeonmind "
+                "REVOKE EXECUTE ON FUNCTIONS FROM dungeonmind_deletion_guard",
+                "unexpected deletion guard execute grant",
+            ),
+        ):
+            with psycopg.connect(target) as conn:
+                conn.execute(grant)
+            refused = subprocess.run(
+                [sys.executable, "-m", "alembic", "upgrade", "head"],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert refused.returncode and reason in refused.stderr
+            with psycopg.connect(target) as conn:
+                assert conn.execute("""
+                    SELECT version_num, to_regclass('dungeonmind.knowledge_deletion_receipts'),
+                           (SELECT count(*) FROM dungeonmind.knowledge_spaces)
+                    FROM dungeonmind.alembic_version
+                """).fetchone() == ("0025_native_span_terms", None, 1)
+                conn.execute(revoke)
         for args in (
+            ["upgrade", "head"],
+            ["downgrade", "0026_confirmed_deletion"],
             ["upgrade", "head"],
             ["downgrade", "0013_adopted_withdrawal_v1"],
             ["upgrade", "head"],
@@ -157,7 +279,7 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
         database = PostgresDatabase(target)
         with database.connect() as conn:
             version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
-            assert version["version_num"] == "0026_confirmed_deletion"
+            assert version["version_num"] == "0027_deletion_guard_owner"
             tables = conn.execute(
                 """
                 SELECT COUNT(*) AS n
