@@ -42,7 +42,8 @@ def _state(conn, space):
         SELECT EXISTS (SELECT FROM dungeonmind.knowledge_spaces WHERE space_id=%s) AS live,
                EXISTS (SELECT FROM dungeonmind.knowledge_deletion_receipts
                        WHERE space_key=%s AND target_kind='world') AS retired,
-               (SELECT retired FROM dungeonmind.world_identity_claim WHERE space_key=%s) AS claim
+               (SELECT retired FROM dungeonmind.world_identity_claim
+                WHERE space_key=%s AND NOT legacy) AS claim
         """,
         (space, _key(space), _key(space)),
     ).fetchone()
@@ -126,3 +127,30 @@ def test_mismatched_receipt_cannot_retire_either_identity(pg, field):
             assert _state(conn, space) == dict(live=False, retired=False, claim=None)
         row = conn.execute("SELECT 1 FROM dungeonmind.knowledge_deletion_receipts").fetchone()
         assert row is None
+
+
+@pytest.mark.parametrize("retire", [False, True])
+def test_legacy_writer_and_retirement_cannot_both_commit(pg, retire):
+    def write(conn, retirement):
+        if retirement:
+            _insert(conn, "shared", True)
+        else:
+            conn.execute("INSERT INTO dungeonmind.worlds VALUES ('shared', now())")
+
+    with pg.database.connect() as old, pg.database.connect() as fresh:
+        old.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        assert _state(old, "shared")["claim"] is None
+        write(fresh, retire)
+        fresh.commit()
+        with pytest.raises(errors.UniqueViolation, match="world_identity_claim_pkey"):
+            write(old, not retire)
+        old.rollback()
+        assert _state(fresh, "shared")["retired"] == retire
+        if not retire:
+            # Both namespaces can be live. Removing only one cannot retire the other.
+            _insert(fresh, "shared", False)
+            fresh.execute("DELETE FROM dungeonmind.knowledge_spaces WHERE space_id='shared'")
+            with pytest.raises(errors.UniqueViolation), fresh.transaction():
+                _insert(fresh, "shared", True)
+            fresh.execute("DELETE FROM dungeonmind.worlds WHERE world_id='shared'")
+            _insert(fresh, "shared", True)

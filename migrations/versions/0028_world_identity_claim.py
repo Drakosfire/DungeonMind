@@ -12,11 +12,14 @@ def upgrade() -> None:
     # A snapshot check cannot see a concurrent retirement of an absent key.
     # Both writers must compete on one unique index, including older clients.
     op.execute("""
-        LOCK TABLE dungeonmind.knowledge_spaces, dungeonmind.knowledge_deletion_receipts
+        LOCK TABLE dungeonmind.worlds, dungeonmind.knowledge_spaces,
+                   dungeonmind.knowledge_deletion_receipts
             IN SHARE ROW EXCLUSIVE MODE;
         CREATE TABLE dungeonmind.world_identity_claim (
-            space_key text PRIMARY KEY,
-            retired boolean NOT NULL
+            space_key text NOT NULL,
+            legacy boolean NOT NULL,
+            retired boolean NOT NULL,
+            PRIMARY KEY (space_key, legacy)
         );
         DO $check$
         DECLARE guard oid := 'dungeonmind_deletion_guard'::regrole;
@@ -54,19 +57,28 @@ def upgrade() -> None:
         END $check$;
 
         INSERT INTO dungeonmind.world_identity_claim
-        SELECT encode(sha256(convert_to(space_id,'UTF8')),'hex'), false
+        SELECT encode(sha256(convert_to(space_id,'UTF8')),'hex'), false, false
         FROM dungeonmind.knowledge_spaces
         UNION ALL
-        SELECT space_key, true FROM dungeonmind.knowledge_deletion_receipts
+        SELECT encode(sha256(convert_to(world_id,'UTF8')),'hex'), true, false
+        FROM dungeonmind.worlds
+        UNION ALL
+        SELECT space_key, legacy, true FROM dungeonmind.knowledge_deletion_receipts
+        CROSS JOIN (VALUES (true), (false)) AS namespaces(legacy)
         WHERE target_kind='world';
 
         CREATE FUNCTION dungeonmind.claim_space_identity() RETURNS trigger
         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
         SET row_security = off AS $$
+        DECLARE
+            is_legacy boolean := TG_TABLE_NAME='worlds';
+            previous_id text;
+            next_id text;
         BEGIN
             IF current_user <> 'dungeonmind_deletion_guard' OR TG_TABLE_SCHEMA <> 'dungeonmind'
                 OR TG_LEVEL <> 'ROW' OR TG_WHEN <> 'AFTER' OR TG_NAME <> 'space_identity'
-                OR TG_TABLE_NAME NOT IN ('knowledge_spaces','knowledge_deletion_receipts') THEN
+                OR TG_TABLE_NAME NOT IN
+                    ('worlds','knowledge_spaces','knowledge_deletion_receipts') THEN
                 RAISE EXCEPTION 'invalid space identity guard';
             END IF;
             IF TG_TABLE_NAME='knowledge_deletion_receipts' THEN
@@ -78,19 +90,30 @@ def upgrade() -> None:
                     RAISE EXCEPTION 'deletion receipt identity drift';
                 END IF;
                 IF NEW.target_kind='world' THEN
-                    INSERT INTO dungeonmind.world_identity_claim VALUES (NEW.space_key, true);
+                    -- Live legacy and native records may coexist. Retirement
+                    -- excludes both namespaces in the same statement.
+                    INSERT INTO dungeonmind.world_identity_claim VALUES
+                        (NEW.space_key, false, true), (NEW.space_key, true, true);
                 END IF;
                 RETURN NULL;
             END IF;
-            IF TG_OP='UPDATE' AND OLD.space_id=NEW.space_id THEN RETURN NULL; END IF;
+            IF is_legacy THEN
+                previous_id := OLD.world_id;
+                next_id := NEW.world_id;
+            ELSE
+                previous_id := OLD.space_id;
+                next_id := NEW.space_id;
+            END IF;
+            IF TG_OP='UPDATE' AND previous_id=next_id THEN RETURN NULL; END IF;
             IF TG_OP IN ('UPDATE','DELETE') THEN
                 DELETE FROM dungeonmind.world_identity_claim WHERE NOT retired
-                    AND space_key=encode(sha256(convert_to(OLD.space_id,'UTF8')),'hex');
+                    AND legacy=is_legacy
+                    AND space_key=encode(sha256(convert_to(previous_id,'UTF8')),'hex');
                 IF NOT FOUND THEN RAISE EXCEPTION 'missing live space claim'; END IF;
             END IF;
             IF TG_OP<>'DELETE' THEN
                 INSERT INTO dungeonmind.world_identity_claim VALUES
-                    (encode(sha256(convert_to(NEW.space_id,'UTF8')),'hex'), false);
+                    (encode(sha256(convert_to(next_id,'UTF8')),'hex'), is_legacy, false);
             END IF;
             RETURN NULL;
         END $$;
@@ -108,6 +131,9 @@ def upgrade() -> None:
         CREATE TRIGGER space_identity AFTER INSERT OR UPDATE OR DELETE
             ON dungeonmind.knowledge_spaces
             FOR EACH ROW EXECUTE FUNCTION dungeonmind.claim_space_identity();
+        CREATE TRIGGER space_identity AFTER INSERT OR UPDATE OR DELETE
+            ON dungeonmind.worlds
+            FOR EACH ROW EXECUTE FUNCTION dungeonmind.claim_space_identity();
         CREATE TRIGGER space_identity AFTER INSERT ON dungeonmind.knowledge_deletion_receipts
             FOR EACH ROW EXECUTE FUNCTION dungeonmind.claim_space_identity();
         GRANT SELECT, INSERT, DELETE ON dungeonmind.world_identity_claim
@@ -120,7 +146,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.execute("""
-        LOCK TABLE dungeonmind.knowledge_spaces, dungeonmind.knowledge_deletion_receipts
+        LOCK TABLE dungeonmind.worlds, dungeonmind.knowledge_spaces,
+                   dungeonmind.knowledge_deletion_receipts
             IN ACCESS EXCLUSIVE MODE;
         DO $$ BEGIN
             IF EXISTS (SELECT FROM dungeonmind.knowledge_deletion_receipts)
@@ -128,6 +155,7 @@ def downgrade() -> None:
                 RAISE EXCEPTION 'cannot downgrade permanent deletion authority';
             END IF;
         END $$;
+        DROP TRIGGER space_identity ON dungeonmind.worlds;
         DROP TRIGGER space_identity ON dungeonmind.knowledge_spaces;
         DROP TRIGGER space_identity ON dungeonmind.knowledge_deletion_receipts;
         ALTER FUNCTION dungeonmind.claim_space_identity() OWNER TO CURRENT_USER;
