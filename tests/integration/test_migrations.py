@@ -37,6 +37,7 @@ EXPECTED_TABLES = {
     "knowledge_spaces",
     "knowledge_deletion_receipts",
     "world_identity_claim",
+    "deletion_decision",
     "knowledge_revisions",
     "selective_read_activations",
     "selective_read_proofs",
@@ -90,7 +91,7 @@ def test_vector_extension_and_schema_tables(db) -> None:
 
         version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
         assert version is not None
-        assert version["version_num"] == "0028_world_identity_claim"
+        assert version["version_num"] == "0029_deletion_decision"
 
         constraints = conn.execute(
             """
@@ -280,7 +281,7 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
         database = PostgresDatabase(target)
         with database.connect() as conn:
             version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
-            assert version["version_num"] == "0028_world_identity_claim"
+            assert version["version_num"] == "0029_deletion_decision"
             tables = conn.execute(
                 """
                 SELECT COUNT(*) AS n
@@ -325,6 +326,22 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
         assert result.returncode != 0 and "world_identity_claim_pkey" in result.stderr
         with database.connect() as conn:
             conn.execute("DELETE FROM dungeonmind.worlds WHERE world_id='conflict'")
+            _insert(conn, "damaged", True, receipt={"purge_id": "wrong"})
+        result = migrate("upgrade", "head")
+        assert result.returncode != 0 and "receipt_purge_identity" in result.stderr
+        with database.connect() as conn:
+            assert conn.execute("""
+                SELECT to_regclass('dungeonmind.deletion_decision') AS decisions,
+                       to_regclass('dungeonmind.world_identity_claim') AS claims
+            """).fetchone() == dict(decisions=None, claims=None)
+            conn.execute("""
+                ALTER TABLE dungeonmind.knowledge_deletion_receipts
+                    DISABLE TRIGGER protect_deletion_receipt;
+                DELETE FROM dungeonmind.knowledge_deletion_receipts
+                    WHERE receipt #>> '{receipt,purge_id}' = 'wrong';
+                ALTER TABLE dungeonmind.knowledge_deletion_receipts
+                    ENABLE TRIGGER protect_deletion_receipt;
+            """)
         result = migrate("upgrade", "head")
         assert result.returncode == 0, result.stderr
         with database.connect() as conn:
@@ -338,6 +355,11 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
             """, (_key("retired"),)).fetchall() == [
                 dict(legacy=False, retired=True), dict(legacy=True, retired=True),
             ]
+            assert conn.execute("""
+                SELECT count(*) AS n FROM dungeonmind.deletion_decision d
+                JOIN dungeonmind.knowledge_deletion_receipts r USING (operation_id, purge_id)
+                WHERE d.committed AND d.cancellation IS NULL AND d.fingerprint IS NULL
+            """).fetchone() == dict(n=2)
             assert _state(conn, "live") == dict(live=True, retired=False, claim=False)
             assert _state(conn, "retired") == dict(live=False, retired=True, claim=True)
         result = migrate("downgrade", "0027_deletion_guard_owner")

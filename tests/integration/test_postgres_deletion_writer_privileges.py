@@ -58,6 +58,12 @@ def writer(restricted_role):
                                    'DELETE,TRUNCATE,TRIGGER')
             OR has_function_privilege(current_user, 'dungeonmind.prevent_deleted_identity()',
                                       'EXECUTE')
+            OR has_function_privilege(current_user, 'dungeonmind.commit_deletion_decision()',
+                                      'EXECUTE')
+            OR has_any_column_privilege(current_user, 'dungeonmind.deletion_decision',
+                                        'SELECT,INSERT,UPDATE,REFERENCES')
+            OR has_table_privilege(current_user, 'dungeonmind.deletion_decision',
+                                   'DELETE,TRUNCATE,TRIGGER')
             OR has_function_privilege(current_user, 'dungeonmind.claim_space_identity()',
                                       'EXECUTE')
             OR has_any_column_privilege(current_user, 'dungeonmind.world_identity_claim',
