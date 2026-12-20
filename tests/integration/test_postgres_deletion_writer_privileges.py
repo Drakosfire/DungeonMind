@@ -57,7 +57,13 @@ def writer(restricted_role):
             OR has_table_privilege(current_user, 'dungeonmind.knowledge_deletion_receipts',
                                    'DELETE,TRUNCATE,TRIGGER')
             OR has_function_privilege(current_user, 'dungeonmind.prevent_deleted_identity()',
-                                      'EXECUTE') AS allowed
+                                      'EXECUTE')
+            OR has_function_privilege(current_user, 'dungeonmind.claim_space_identity()',
+                                      'EXECUTE')
+            OR has_any_column_privilege(current_user, 'dungeonmind.world_identity_claim',
+                                        'SELECT,INSERT,UPDATE,REFERENCES')
+            OR has_table_privilege(current_user, 'dungeonmind.world_identity_claim',
+                                   'DELETE,TRUNCATE,TRIGGER') AS allowed
     """).fetchone()["allowed"]
 
     # Keep repository calls on the same restricted connection. A failed publication

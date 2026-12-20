@@ -66,3 +66,27 @@ its existing writer grants. For column-specific readers verify SELECT on
 
 Schema readiness is independent of the [deletion activation
 gates](../Docs/Contracts/CONTRACT-confirmed-native-deletion-v1.md).
+
+## World identity exclusion in 0028
+
+Apply `0028_world_identity_claim` only after the 0027 prerequisites above.
+Keep writers drained during upgrade. The migration locks the spaces and
+receipt tables against writes and builds a single unique index over live
+space hashes and retired World hashes. Budget for one row per identity.
+A collision or inconsistent receipt lookup aborts the transaction. Reconcile
+the source records with the authority owner before retrying. Never discard
+a receipt to make an upgrade pass.
+
+The dedicated guard additionally owns `claim_space_identity()` and receives
+SELECT, INSERT and DELETE on `world_identity_claim`. No application login
+needs direct access to this table or function. Keep TRUNCATE and trigger
+management unavailable to writers. Space insertion and World receipt
+insertion compete on the same key even under an older transaction snapshot.
+The normal purge deletes the live row and inserts the retirement receipt
+in one transaction. An aborted transaction preserves the prior claim.
+
+After restore, verify ownership, grants, both space_identity triggers and
+the exact set of (space_key, retired) pairs against the two original tables
+before starting writers. An owner-stripped restore cannot serve writes.
+Downgrade is for isolated empty-ledger testing only. This migration does
+not authorize a reservation purge or a deployment.
