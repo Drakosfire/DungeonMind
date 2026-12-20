@@ -16,7 +16,7 @@ def _key(space):
     return sha256(space.encode()).hexdigest()
 
 
-def _insert(conn, space, retire):
+def _insert(conn, space, retire, **overrides):
     if not retire:
         conn.execute(
             "INSERT INTO dungeonmind.knowledge_spaces VALUES (%s, now()) ON CONFLICT DO NOTHING",
@@ -25,6 +25,7 @@ def _insert(conn, space, retire):
         return
     key = _key(space)
     record = dict(space_key=key, target_key=key, target_kind="world")
+    record.update(overrides)
     conn.execute(
         """
         INSERT INTO dungeonmind.knowledge_deletion_receipts
@@ -113,3 +114,15 @@ def test_identity_update_and_owner_stripped_restore_fail_closed(pg):
         ):
             conn.execute("ALTER FUNCTION dungeonmind.claim_space_identity() OWNER TO CURRENT_USER")
             _insert(conn, "new", False)
+
+
+@pytest.mark.parametrize("field", ["space_key", "target_kind", "target_key"])
+def test_mismatched_receipt_cannot_retire_either_identity(pg, field):
+    with pg.database.connect() as conn:
+        value = "entity" if field == "target_kind" else _key("other")
+        with pytest.raises(errors.RaiseException, match="identity drift"), conn.transaction():
+            _insert(conn, "reserved", True, **{field: value})
+        for space in ("reserved", "other"):
+            assert _state(conn, space) == dict(live=False, retired=False, claim=None)
+        row = conn.execute("SELECT 1 FROM dungeonmind.knowledge_deletion_receipts").fetchone()
+        assert row is None

@@ -71,6 +71,12 @@ def upgrade() -> None:
             END IF;
             IF TG_TABLE_NAME='knowledge_deletion_receipts' THEN
                 IF TG_OP<>'INSERT' THEN RAISE EXCEPTION 'invalid receipt operation'; END IF;
+                IF NEW.space_key IS DISTINCT FROM NEW.receipt->>'space_key'
+                    OR NEW.target_kind IS DISTINCT FROM NEW.receipt->>'target_kind'
+                    OR NEW.target_key IS DISTINCT FROM NEW.receipt->>'target_key'
+                    OR (NEW.target_kind='world' AND NEW.target_key<>NEW.space_key) THEN
+                    RAISE EXCEPTION 'deletion receipt identity drift';
+                END IF;
                 IF NEW.target_kind='world' THEN
                     INSERT INTO dungeonmind.world_identity_claim VALUES (NEW.space_key, true);
                 END IF;
