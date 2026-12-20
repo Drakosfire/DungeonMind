@@ -9,7 +9,7 @@ from ..base import DungeonMindModel
 from .common import NonBlankId, Sha256Hex
 
 PurgeId = Annotated[str, Field(pattern=r"^purge:[a-f0-9]{64}$")]
-DeletionAction = Literal["preview", "confirm", "receipt"]
+DeletionAction = Literal["preview", "confirm", "receipt", "decision", "cancel"]
 
 
 class DeletionRequest(DungeonMindModel):
@@ -81,7 +81,7 @@ class DeletionScope(DungeonMindModel):
     """Trusted host evidence held through commit. Never accept this from the browser.
 
     For recovery after local cleanup the durable host fence can authorize only a
-    receipt read. An absent receipt never grants permission to start a new write.
+    receipt or decision read. An absent receipt never grants permission to start a new write.
     """
 
     model_config = ConfigDict(
@@ -99,6 +99,7 @@ class DeletionScope(DungeonMindModel):
     dependent_citations: int | None = Field(default=None, ge=0)
     dependent_publications: int | None = Field(default=None, ge=0)
     shared_byte_references: int | None = Field(default=None, ge=0)
+    cancellation_authorized: bool = False
     exclusive: bool
     mode: Literal["active", "recovery"]
     fenced_request_sha256: Sha256Hex | None = None

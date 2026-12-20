@@ -41,8 +41,14 @@ def check_scope(
         raise DeletionRefused("unavailable")
     if scope.mode == "active" and not scope.exclusive:
         raise DeletionRefused("shared_or_busy")
+    if action == "cancel" and (scope.mode != "active" or not scope.cancellation_authorized):
+        raise DeletionRefused("cancellation_not_authorized")
     blockers: dict[str, int] = {}
-    if scope.mode == "active" and request.target_kind == "pdf_revision":
+    if (
+        scope.mode == "active"
+        and request.target_kind == "pdf_revision"
+        and action not in ("cancel", "decision")
+    ):
         dependencies = {
             "dependent_citations": scope.dependent_citations,
             "publication_dependency": scope.dependent_publications,

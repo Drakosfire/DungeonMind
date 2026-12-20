@@ -155,3 +155,35 @@ The dedicated deletion connection requires SELECT on
 `dungeonmind.world_identity_claim` to verify retirement. Never grant it
 direct claim writes. Keep the ordinary runtime isolated. Do not enable
 this path until the matching WorldKeeper and Buddy contracts are deployed.
+
+### Settle an interrupted command (held for coordinated adoption)
+
+Schema 0029 and the upgraded authority are required. Apply the migration
+with writers drained. Give only the dedicated deletion authority SELECT
+and INSERT(operation_id, purge_id, cancellation, fingerprint) on
+dungeonmind.deletion_decision. The trigger alone inserts success markers.
+Keep both ledgers and their guards together through restore. Verify both
+outcomes after restore before activation. Never downgrade a populated ledger.
+
+Call decision with the original request, purge_id and preview_sha256.
+This read-only call returns None for an unresolved operation. Preserve the
+host freeze in that case and on any error. The receipt method remains
+success-only and refuses a cancelled command.
+
+Only an active exclusive owner guard with cancellation_authorized set
+independently by the server may call cancel with the same arguments.
+Recheck the pinned request and consent against the pending journal under
+lock. Neither settlement method depends on the current head or PDF usage.
+Confirmation and cancellation serialize on the same operation lock.
+Both settlement methods return one of the following terminal results.
+
+* A committed status carries the original receipt in receipt. Finish only
+  outstanding cleanup, even when this result came from cancel.
+* A cancelled status carries dm_deletion_cancellation_v1 in cancellation.
+  Verify the IDs and both digests against the original pending claim.
+  Only release the matching freeze after ruling out any contradictory
+  acknowledgement or cleanup. A future deletion requires a new operation,
+  preview and confirmation.
+
+After a lost response read decision again. Never infer cancellation from
+an absent receipt, a conflict or a timeout.

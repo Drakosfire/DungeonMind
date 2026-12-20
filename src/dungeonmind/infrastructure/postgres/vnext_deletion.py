@@ -539,6 +539,21 @@ def _publish_survivors(conn: Connection[Any], request: DeletionRequest, plan: _P
     return stored.revision.revision_id
 
 
+def _lock_operation(conn: Connection[Any], request: DeletionRequest) -> None:
+    conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s), 26)", (request.operation_id,))
+
+
+def _proof(request: DeletionRequest, purge_id: str, digest: str) -> Wire:
+    return {
+        "schema_version": "dm_deletion_cancellation_v1",
+        "operation_id": request.operation_id,
+        "purge_id": purge_id,
+        "request_sha256": canonical_sha256(request.wire()),
+        "preview_sha256": digest,
+    }
+
+
 def _read_receipt(
     conn: Connection[Any],
     request: DeletionRequest,
@@ -547,17 +562,73 @@ def _read_receipt(
     *,
     expected_keys: tuple[str | None, str | None] | None = None,
 ) -> Wire | None:
-    row = conn.execute(
-        """
-        SELECT operation_id, purge_id, space_key, target_kind, target_key,
-               allocation_key, artifact_key, receipt, fingerprint
-        FROM dungeonmind.knowledge_deletion_receipts
-        WHERE operation_id=%s OR purge_id=%s
-    """,
-        (request.operation_id, purge_id),
-    ).fetchone()
-    if row is None:
+    decision = _decision(conn, request, preview_sha256, purge_id, expected_keys)
+    if decision is None:
         return None
+    if decision["status"] == "cancelled":
+        raise DeletionRefused("cancelled")
+    return dict(decision["receipt"])
+
+
+def _decision(
+    conn: Connection[Any],
+    request: DeletionRequest,
+    preview_sha256: str | None,
+    purge_id: str | None,
+    expected_keys: tuple[str | None, str | None] | None = None,
+) -> Wire | None:
+    # Match both ledgers in one snapshot, including a missing half of a commit.
+    rows = conn.execute(
+        """
+        SELECT r.*, d.operation_id AS decision_id, d.purge_id AS decision_purge,
+               d.committed, d.cancellation, d.fingerprint AS seal
+        FROM (SELECT * FROM dungeonmind.knowledge_deletion_receipts
+              WHERE operation_id=%s OR purge_id=%s) r
+        FULL JOIN (SELECT * FROM dungeonmind.deletion_decision
+                   WHERE operation_id=%s OR purge_id=%s) d
+          ON r.operation_id=d.operation_id AND r.purge_id=d.purge_id
+        """,
+        (request.operation_id, purge_id) * 2,
+    ).fetchall()
+    guard = conn.execute("""
+        SELECT count(*) AS enabled FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+        WHERE current_setting('session_replication_role') <> 'replica'
+          AND t.tgenabled IN ('O','A') AND t.tgqual IS NULL AND (
+            (t.tgrelid='dungeonmind.knowledge_deletion_receipts'::regclass
+             AND t.tgname='protect_deletion_receipt' AND t.tgtype=27
+             AND t.tgfoid='dungeonmind.protect_deletion_receipt()'::regprocedure)
+            OR
+            (t.tgrelid='dungeonmind.knowledge_deletion_receipts'::regclass
+             AND t.tgname='commit_deletion_decision' AND t.tgtype=5
+             AND t.tgfoid='dungeonmind.commit_deletion_decision()'::regprocedure
+             AND p.prosecdef AND p.proowner='dungeonmind_deletion_guard'::regrole)
+            OR (t.tgrelid='dungeonmind.deletion_decision'::regclass
+             AND t.tgname='protect_deletion_decision' AND t.tgtype=27
+             AND t.tgfoid='dungeonmind.protect_deletion_receipt()'::regprocedure))
+    """).fetchone()
+    if not guard or guard["enabled"] != 3:
+        raise PersistenceIntegrityError("deletion decision guards unavailable")
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise DeletionRefused("operation_conflict")
+    row = rows[0]
+    if row["committed"] is None or row["committed"] != (row["operation_id"] is not None):
+        raise PersistenceIntegrityError("deletion decision identity drift")
+    if (
+        str(row["decision_id"]) != request.operation_id
+        or row["decision_purge"] != purge_id
+        or purge_id is None
+        or preview_sha256 is None
+    ):
+        raise DeletionRefused("operation_conflict")
+    if not row["committed"]:
+        proof = row["cancellation"]
+        if not isinstance(proof, dict) or canonical_sha256(proof) != row["seal"]:
+            raise PersistenceIntegrityError("cancellation integrity failure")
+        if proof != _proof(request, purge_id, preview_sha256):
+            raise DeletionRefused("operation_conflict")
+        return {"status": "cancelled", "cancellation": proof}
     if expected_keys is not None and (row["allocation_key"], row["artifact_key"]) != expected_keys:
         raise PersistenceIntegrityError("deletion receipt fence drift")
     record = row["receipt"]
@@ -589,7 +660,7 @@ def _read_receipt(
         raise PersistenceIntegrityError("deletion receipt identity drift")
     if request.absent_provisioning_id is not None:
         _check_retirement(conn, request.space_id, committed=True)
-    return receipt.model_dump(mode="json")
+    return {"status": "committed", "receipt": receipt.model_dump(mode="json")}
 
 
 class PostgresDeletionAuthority:
@@ -617,6 +688,41 @@ class PostgresDeletionAuthority:
             with self._database.transaction() as conn:
                 return _read_receipt(conn, intent, preview_sha256, purge_id)
 
+    def decision(self, *, request: Wire, purge_id: str, preview_sha256: str) -> Wire | None:
+        intent = DeletionRequest.model_validate(request)
+        with self._guard(intent, "decision") as scope:
+            check_scope(
+                intent, DeletionScope.model_validate(scope), "decision", preview_sha256, purge_id
+            )
+            with self._database.transaction() as conn:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                return _decision(conn, intent, preview_sha256, purge_id)
+
+    def cancel(self, *, request: Wire, purge_id: str, preview_sha256: str) -> Wire:
+        intent = DeletionRequest.model_validate(request)
+        with self._guard(intent, "cancel") as scope:
+            check_scope(
+                intent, DeletionScope.model_validate(scope), "cancel", preview_sha256, purge_id
+            )
+            with self._database.transaction() as conn:
+                _lock_operation(conn, intent)
+                existing = _decision(conn, intent, preview_sha256, purge_id)
+                if existing is not None:
+                    return existing
+                proof = _proof(intent, purge_id, preview_sha256)
+                conn.execute(
+                    """
+                    INSERT INTO dungeonmind.deletion_decision
+                        (operation_id,purge_id,cancellation,fingerprint)
+                    VALUES (%s,%s,%s,%s)
+                    """,
+                    (intent.operation_id, purge_id, jsonb(proof), canonical_sha256(proof)),
+                )
+                stored = _decision(conn, intent, preview_sha256, purge_id)
+                if stored != {"status": "cancelled", "cancellation": proof}:
+                    raise PersistenceIntegrityError("cancellation failed verification")
+                return stored
+
     def confirm(
         self, *, request: Wire, purge_id: str, preview_sha256: str, confirmed: bool
     ) -> Wire:
@@ -627,9 +733,7 @@ class PostgresDeletionAuthority:
             scope = DeletionScope.model_validate(evidence)
             check_scope(intent, scope, "confirm", preview_sha256, purge_id)
             with self._database.transaction() as conn:
-                conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s), 26)", (intent.operation_id,)
-                )
+                _lock_operation(conn, intent)
                 existing = _read_receipt(conn, intent, preview_sha256, purge_id)
                 if existing is not None:
                     return existing
