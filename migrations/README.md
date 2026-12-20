@@ -78,8 +78,9 @@ the source records with the authority owner before retrying. Never discard
 a receipt to make an upgrade pass.
 
 The dedicated guard additionally owns `claim_space_identity()` and receives
-SELECT, INSERT and DELETE on `world_identity_claim`. No application login
-needs direct access to this table or function. Keep TRUNCATE and trigger
+SELECT, INSERT and DELETE on `world_identity_claim`. Ordinary writers need
+no direct access to this table or function. A deletion service verifying
+absent reservations needs SELECT on the claims only. Keep TRUNCATE and trigger
 management unavailable to writers. Space insertion and World receipt
 insertion compete on the same key even under an older transaction snapshot.
 The normal purge deletes the live row and inserts the retirement receipt

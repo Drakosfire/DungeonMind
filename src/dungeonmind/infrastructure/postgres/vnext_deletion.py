@@ -287,9 +287,67 @@ def _inventory(
     )
 
 
+@dataclass(frozen=True)
+class _AbsentWorld:
+    preview: Wire
+    allocation_key: None = None
+    artifact_key: None = None
+
+
+def _check_retirement(conn: Connection[Any], space: str, *, committed: bool) -> None:
+    # Require the 0028 storage boundary even before a first receipt. A bare
+    # absence check cannot exclude a creator with a prior snapshot.
+    row = conn.execute("""
+        SELECT count(*) AS claims, count(*) FILTER (WHERE retired) AS retired,
+               (SELECT count(*) FROM pg_trigger
+                WHERE tgrelid IN ('dungeonmind.worlds'::regclass,
+                                  'dungeonmind.knowledge_spaces'::regclass,
+                                  'dungeonmind.knowledge_deletion_receipts'::regclass)
+                  AND tgname='space_identity' AND tgenabled IN ('O','A')
+                  AND tgfoid='dungeonmind.claim_space_identity()'::regprocedure) AS guards
+        FROM dungeonmind.world_identity_claim WHERE space_key=%s
+    """, (sha256_text(space),)).fetchone()
+    if row is None or row["guards"] != 3:
+        raise PersistenceIntegrityError("missing space retirement guard")
+    if committed:
+        if row["retired"] != 2:
+            raise PersistenceIntegrityError("missing World retirement claim")
+    elif row["claims"]:
+        raise DeletionRefused("unavailable")
+
+
+def _absent_world(conn: Connection[Any], request: DeletionRequest) -> _AbsentWorld:
+    space = request.space_id
+    _check_ownership(conn, space)
+    _check_retirement(conn, space, committed=False)
+    key = sha256_text(space)
+    if conn.execute("""
+        SELECT 1 FROM dungeonmind.knowledge_deletion_receipts
+        WHERE space_key=%s OR receipt->>'space_key'=%s LIMIT 1
+    """, (key, key)).fetchone():
+        raise DeletionRefused("unavailable")
+    rows, state, _ = _inventory(conn, space, None)
+    if any(rows.values()):
+        raise DeletionRefused("unavailable")
+    empty = DeletionCounts.model_validate(dict.fromkeys(DeletionCounts.model_fields, 0))
+    preview: Wire = {
+        "schema_version": "dm_deletion_preview_v1",
+        "request": request.wire(),
+        "protected_shared": empty.model_dump(mode="json"),
+        "counts": empty.model_dump(mode="json"),
+        "state_sha256": state,
+    }
+    preview["preview_sha256"] = canonical_sha256(preview)
+    return _AbsentWorld(preview)
+
+
 def _plan(
     conn: Connection[Any], request: DeletionRequest, *, lock: bool, host_blockers: dict[str, int]
-) -> _Plan:
+) -> _Plan | _AbsentWorld:
+    if request.absent_provisioning_id is not None:
+        return _absent_world(conn, request)
+    if request.expected_revision_id is None:
+        raise DeletionRefused("unavailable")
     space = request.space_id
     world = request.target_kind == "world"
     pdf = request.target_kind == "pdf_revision"
@@ -529,6 +587,8 @@ def _read_receipt(
         or row["target_key"] != sha256_text(request.target_id)
     ):
         raise PersistenceIntegrityError("deletion receipt identity drift")
+    if request.absent_provisioning_id is not None:
+        _check_retirement(conn, request.space_id, committed=True)
     return receipt.model_dump(mode="json")
 
 
@@ -579,15 +639,19 @@ class PostgresDeletionAuthority:
                 if plan.preview["preview_sha256"] != preview_sha256:
                     raise DeletionRefused("stale_preview")
                 result = None
-                if intent.target_kind == "world":
-                    _purge(conn, plan, world=True)
-                elif intent.target_kind == "pdf_revision":
-                    delete_pdf(conn, intent)
-                    if _inventory(conn, intent.space_id, None)[1] != plan.protected_digest:
-                        raise PersistenceIntegrityError("PDF protected inventory changed")
-                    result = intent.expected_revision_id
-                else:
-                    result = _publish_survivors(conn, intent, plan)
+                # For an absent reservation the receipt INSERT alone acquires
+                # the permanent claim. Never initialize a space or delete content.
+                if isinstance(plan, _Plan):
+                    if intent.target_kind == "world":
+                        _purge(conn, plan, world=True)
+                    elif intent.target_kind == "pdf_revision":
+                        delete_pdf(conn, intent)
+                        remaining = _inventory(conn, intent.space_id, None)
+                        if remaining[1] != plan.protected_digest:
+                            raise PersistenceIntegrityError("PDF protected inventory changed")
+                        result = intent.expected_revision_id
+                    else:
+                        result = _publish_survivors(conn, intent, plan)
                 receipt = DeletionReceipt(
                     request_sha256=canonical_sha256(intent.wire()),
                     preview_sha256=preview_sha256,

@@ -24,7 +24,8 @@ class DeletionRequest(DungeonMindModel):
     catalog_revision: int = Field(gt=0)
     binding_version: int = Field(gt=0)
     inventory_sha256: Sha256Hex
-    expected_revision_id: NonBlankId
+    expected_revision_id: NonBlankId | None = None
+    absent_provisioning_id: NonBlankId | None = None
     target_kind: Literal["world", "entity", "assertion", "pdf_revision"]
     target_id: NonBlankId
     content_sha256: Sha256Hex | None = None
@@ -40,10 +41,17 @@ class DeletionRequest(DungeonMindModel):
         return value
 
     @field_validator(
-        "owner_subject", "managed_world_id", "space_id", "expected_revision_id", "target_id"
+        "owner_subject",
+        "managed_world_id",
+        "space_id",
+        "target_id",
+        "expected_revision_id",
+        "absent_provisioning_id",
     )
     @classmethod
-    def _exact(cls, value: str) -> str:
+    def _exact(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         if value.strip() != value or any(ord(c) < 32 for c in value):
             raise ValueError("exact identifier required")
         return value
@@ -57,6 +65,11 @@ class DeletionRequest(DungeonMindModel):
 
     @model_validator(mode="after")
     def _world(self) -> Self:
+        reserved = self.absent_provisioning_id is not None
+        if reserved != (self.expected_revision_id is None) or (
+            reserved and self.target_kind != "world"
+        ):
+            raise ValueError("expected an exact revision or an absent World reservation")
         if (self.target_kind == "pdf_revision") != (self.content_sha256 is not None):
             raise ValueError("only PDF revisions require a content digest")
         if self.target_kind == "world" and self.target_id != self.space_id:
@@ -82,6 +95,7 @@ class DeletionScope(DungeonMindModel):
     catalog_revision: int = Field(gt=0)
     binding_version: int = Field(gt=0)
     inventory_sha256: Sha256Hex
+    absent_provisioning_id: NonBlankId | None = None
     dependent_citations: int | None = Field(default=None, ge=0)
     dependent_publications: int | None = Field(default=None, ge=0)
     shared_byte_references: int | None = Field(default=None, ge=0)

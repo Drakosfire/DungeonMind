@@ -34,6 +34,7 @@ def check_scope(
         request.catalog_revision != scope.catalog_revision
         or request.binding_version != scope.binding_version
         or request.inventory_sha256 != scope.inventory_sha256
+        or request.absent_provisioning_id != scope.absent_provisioning_id
     ):
         raise DeletionRefused("stale_binding")
     if scope.mode == "recovery" and action == "preview":

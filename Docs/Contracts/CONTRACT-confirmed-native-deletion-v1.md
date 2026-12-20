@@ -24,8 +24,9 @@ parameters cannot authorize a purge.
 The request wire is `DeletionRequest.wire()`. Required fields are a stable
 canonical UUID `operation_id`, `owner_subject`, `managed_world_id`, `space_id`,
 positive integer `catalog_revision` and `binding_version`, `inventory_sha256`,
-`expected_revision_id` from the current native head, `target_kind` and
-`target_id`. Only PDFs include `content_sha256`. Keep the request, both
+`target_kind`, `target_id` and exactly one revision or reservation field.
+Use `expected_revision_id` from the current native head except for a proven
+absent reservation (below). Only PDFs include `content_sha256`. Keep the request, both
 previews and confirmation privately. The host must reauthenticate the actor,
 check exact ownership, resolve one exclusive binding, lock local dependencies,
 and compare the local inventory on every active attempt. Reject ambiguous,
@@ -130,5 +131,27 @@ Schema 0028 enforces one live or permanently retired claim per World
 identity. Even a first publication with a snapshot older than retirement
 must lose a conflicting insert. If the creator wins, the competing
 retirement must roll back. Recheck the original receipt after interruption.
-The public v1 World operation still requires the exact existing head.
-A missing head never authorizes deletion of a reserved space.
+An active World still requires the exact existing head.
+
+### Uninitialized World reservation
+
+For a never-initialized World use `target_kind="world"` and the exact
+reserved space as both `target_id` and `space_id`. Send the host's
+`absent_provisioning_id` instead of `expected_revision_id`. The trusted
+guard must resolve that same reservation ID independently and exclude
+first publication through confirmation. Never infer a reservation from
+a missing head or substitute a native allocation ID. Reject any prior
+native evidence or conflicting authority. A partially initialized World
+requires separate proof of origin and a fresh review.
+
+All native impact and protected counts are zero. Include actual Buddy
+dependencies and counts in the owner review. Confirmation writes the
+receipt and acquires the 0028 retirement claim atomically. It never
+creates or purges graph rows. If a competing creation wins, the receipt
+cannot commit. Recovery verifies the original receipt and retired claim.
+Preserve the host fence until authoritative settlement.
+
+The dedicated deletion connection requires SELECT on
+`dungeonmind.world_identity_claim` to verify retirement. Never grant it
+direct claim writes. Keep the ordinary runtime isolated. Do not enable
+this path until the matching WorldKeeper and Buddy contracts are deployed.
