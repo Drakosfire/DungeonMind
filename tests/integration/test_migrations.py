@@ -36,6 +36,7 @@ EXPECTED_TABLES = {
     "reviewed_world_initializations",
     "knowledge_spaces",
     "knowledge_deletion_receipts",
+    "world_identity_claim",
     "knowledge_revisions",
     "selective_read_activations",
     "selective_read_proofs",
@@ -89,7 +90,7 @@ def test_vector_extension_and_schema_tables(db) -> None:
 
         version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
         assert version is not None
-        assert version["version_num"] == "0027_deletion_guard_owner"
+        assert version["version_num"] == "0028_world_identity_claim"
 
         constraints = conn.execute(
             """
@@ -279,7 +280,7 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
         database = PostgresDatabase(target)
         with database.connect() as conn:
             version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
-            assert version["version_num"] == "0027_deletion_guard_owner"
+            assert version["version_num"] == "0028_world_identity_claim"
             tables = conn.execute(
                 """
                 SELECT COUNT(*) AS n
@@ -294,6 +295,53 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
         graph = PostgresWorldGraphRepository(database)
         envelope = graph.publish_revision(make_publish(world_id="world:mig-smoke"))
         assert graph.get_head("world:mig-smoke").head_revision_id == envelope.revision_id  # type: ignore[union-attr]
+
+        # Upgrade the last supported writer schema with both kinds of identities.
+        from tests.integration.test_world_identity_claim import _insert, _key, _state
+
+        def migrate(*args):
+            return subprocess.run(
+                [sys.executable, "-m", "alembic", *args],
+                cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+            )
+
+        result = migrate("downgrade", "0027_deletion_guard_owner")
+        assert result.returncode == 0, result.stderr
+        with database.connect() as conn:
+            _insert(conn, "live", False)
+            _insert(conn, "retired", True)
+            _insert(conn, "conflict", False)
+            _insert(conn, "conflict", True)
+        result = migrate("upgrade", "head")
+        assert result.returncode != 0 and "world_identity_claim_pkey" in result.stderr
+        with database.connect() as conn:
+            assert conn.execute("""
+                SELECT version_num, to_regclass('dungeonmind.world_identity_claim') AS claims
+                FROM dungeonmind.alembic_version
+            """).fetchone() == dict(version_num="0027_deletion_guard_owner", claims=None)
+            conn.execute("DELETE FROM dungeonmind.knowledge_spaces WHERE space_id='conflict'")
+            conn.execute("INSERT INTO dungeonmind.worlds VALUES ('conflict', now())")
+        result = migrate("upgrade", "head")
+        assert result.returncode != 0 and "world_identity_claim_pkey" in result.stderr
+        with database.connect() as conn:
+            conn.execute("DELETE FROM dungeonmind.worlds WHERE world_id='conflict'")
+        result = migrate("upgrade", "head")
+        assert result.returncode == 0, result.stderr
+        with database.connect() as conn:
+            assert conn.execute("""
+                SELECT legacy, retired FROM dungeonmind.world_identity_claim
+                WHERE space_key=%s
+            """, (_key("world:mig-smoke"),)).fetchall() == [dict(legacy=True, retired=False)]
+            assert conn.execute("""
+                SELECT legacy, retired FROM dungeonmind.world_identity_claim
+                WHERE space_key=%s ORDER BY legacy
+            """, (_key("retired"),)).fetchall() == [
+                dict(legacy=False, retired=True), dict(legacy=True, retired=True),
+            ]
+            assert _state(conn, "live") == dict(live=True, retired=False, claim=False)
+            assert _state(conn, "retired") == dict(live=False, retired=True, claim=True)
+        result = migrate("downgrade", "0027_deletion_guard_owner")
+        assert result.returncode != 0 and "cannot downgrade permanent deletion" in result.stderr
     finally:
         with psycopg.connect(admin, autocommit=True) as conn:
             conn.execute(

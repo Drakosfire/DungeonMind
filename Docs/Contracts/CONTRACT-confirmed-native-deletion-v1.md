@@ -123,3 +123,12 @@ isolated disposable database. Run `tests/integration/test_worldkeeper_confirmed_
 with the matching WorldKeeper source checkout on `PYTHONPATH` to exercise the
 real adapter and recovery after a lost commit response. Without that checkout
 the optional consumer tests skip.
+
+### Space identity exclusion
+
+Schema 0028 enforces one live or permanently retired claim per World
+identity. Even a first publication with a snapshot older than retirement
+must lose a conflicting insert. If the creator wins, the competing
+retirement must roll back. Recheck the original receipt after interruption.
+The public v1 World operation still requires the exact existing head.
+A missing head never authorizes deletion of a reserved space.
