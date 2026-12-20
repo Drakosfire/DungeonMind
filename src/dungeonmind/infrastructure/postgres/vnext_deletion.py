@@ -592,7 +592,12 @@ def _decision(
     ).fetchall()
     guard = conn.execute("""
         SELECT count(*) AS enabled FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
-        WHERE t.tgenabled IN ('O','A') AND t.tgqual IS NULL AND (
+        WHERE current_setting('session_replication_role') <> 'replica'
+          AND t.tgenabled IN ('O','A') AND t.tgqual IS NULL AND (
+            (t.tgrelid='dungeonmind.knowledge_deletion_receipts'::regclass
+             AND t.tgname='protect_deletion_receipt' AND t.tgtype=27
+             AND t.tgfoid='dungeonmind.protect_deletion_receipt()'::regprocedure)
+            OR
             (t.tgrelid='dungeonmind.knowledge_deletion_receipts'::regclass
              AND t.tgname='commit_deletion_decision' AND t.tgtype=5
              AND t.tgfoid='dungeonmind.commit_deletion_decision()'::regprocedure
@@ -601,7 +606,7 @@ def _decision(
              AND t.tgname='protect_deletion_decision' AND t.tgtype=27
              AND t.tgfoid='dungeonmind.protect_deletion_receipt()'::regprocedure))
     """).fetchone()
-    if not guard or guard["enabled"] != 2:
+    if not guard or guard["enabled"] != 3:
         raise PersistenceIntegrityError("deletion decision guards unavailable")
     if not rows:
         return None

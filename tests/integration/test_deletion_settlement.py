@@ -5,6 +5,7 @@ from threading import Event
 from uuid import uuid4
 
 import pytest
+from psycopg import sql
 
 from dungeonmind.application.vnext.deletion import DeletionRefused
 from dungeonmind.domain.canonical import canonical_sha256
@@ -153,3 +154,36 @@ def test_disabled_guard_or_damaged_proof_refuses_settlement(pg):
     for action in (host.api.decision, host.api.cancel):
         with pytest.raises(PersistenceIntegrityError, match="cancellation integrity"):
             action(**args)
+
+
+@pytest.mark.parametrize(
+    ("table", "trigger"),
+    [
+        ("knowledge_deletion_receipts", "protect_deletion_receipt"),
+        ("knowledge_deletion_receipts", "commit_deletion_decision"),
+        ("deletion_decision", "protect_deletion_decision"),
+    ],
+)
+def test_incomplete_restore_cannot_settle(pg, table, trigger):
+    host, intent = _reservation(pg)
+    args = host.fence(host.api.preview(request=intent))
+    host.scope.update(cancellation_authorized=True)
+    host.api.confirm(**args, confirmed=True)
+    relation, guard = sql.Identifier("dungeonmind", table), sql.Identifier(trigger)
+    with pg.database.transaction() as conn:
+        conn.execute(sql.SQL("ALTER TABLE {} DISABLE TRIGGER {}").format(relation, guard))
+    try:
+        for action in (host.api.decision, host.api.cancel):
+            with pytest.raises(PersistenceIntegrityError, match="guards unavailable"):
+                action(**args)
+    finally:
+        with pg.database.transaction() as conn:
+            if trigger.startswith("protect_"):
+                conn.execute(sql.SQL("DELETE FROM {}").format(relation))
+            conn.execute(sql.SQL("ALTER TABLE {} ENABLE TRIGGER {}").format(relation, guard))
+    if trigger.startswith("protect_"):
+        before = snapshot(pg)
+        for action in (host.api.decision, host.api.cancel):
+            with pytest.raises(PersistenceIntegrityError, match="identity drift"):
+                action(**args)
+        assert snapshot(pg) == before
