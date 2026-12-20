@@ -91,3 +91,25 @@ the exact set of (space_key, legacy, retired) tuples against the three original 
 before starting writers. An owner-stripped restore cannot serve writes.
 Downgrade is for isolated empty-ledger testing only. This migration does
 not authorize a reservation purge or a deployment.
+
+## Deletion decision exclusion in 0029
+
+Apply only after 0028 and coordinated writer cutover. Keep cancellation
+disabled until the host and both providers support the same decision
+contract. Stop deletion writers during migration and restore. The migration
+locks the receipt table, backfills one committed marker per existing
+receipt and installs an AFTER INSERT trigger. An older receipt writer
+that collides with either key rolls back even under an earlier snapshot.
+
+The dedicated guard only inserts operation_id, purge_id and committed.
+No runtime grants are added. Keep ordinary writers isolated. The separate
+deletion authority needs SELECT and, only for cancellation, column INSERT
+on operation_id, purge_id, cancellation and fingerprint. Never grant that
+service INSERT on committed or UPDATE, DELETE or TRUNCATE on decisions.
+Do not downgrade a populated decision table.
+
+Restore receipts and decisions together. Verify each committed marker
+joins exactly one original receipt on both IDs, each receipt has that
+marker and no cancelled operation shares either key with a receipt.
+Check trigger ownership, enabled state and grants before admitting writes.
+A missing or mismatched decision cannot authorize release of a host claim.

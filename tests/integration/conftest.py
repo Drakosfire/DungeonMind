@@ -27,6 +27,7 @@ TRUNCATE_SQL = """
 TRUNCATE TABLE
     dungeonmind.knowledge_deletion_receipts,
     dungeonmind.world_identity_claim,
+    dungeonmind.deletion_decision,
     dungeonmind.knowledge_operator_source_attestations,
     dungeonmind.knowledge_operator_source_artifacts,
     dungeonmind.knowledge_operator_source_preparations,
