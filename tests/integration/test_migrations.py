@@ -297,7 +297,7 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
         assert graph.get_head("world:mig-smoke").head_revision_id == envelope.revision_id  # type: ignore[union-attr]
 
         # Upgrade the last supported writer schema with both kinds of identities.
-        from tests.integration.test_world_identity_claim import _insert, _state
+        from tests.integration.test_world_identity_claim import _insert, _key, _state
 
         def migrate(*args):
             return subprocess.run(
@@ -320,9 +320,24 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
                 FROM dungeonmind.alembic_version
             """).fetchone() == dict(version_num="0027_deletion_guard_owner", claims=None)
             conn.execute("DELETE FROM dungeonmind.knowledge_spaces WHERE space_id='conflict'")
+            conn.execute("INSERT INTO dungeonmind.worlds VALUES ('conflict', now())")
+        result = migrate("upgrade", "head")
+        assert result.returncode != 0 and "world_identity_claim_pkey" in result.stderr
+        with database.connect() as conn:
+            conn.execute("DELETE FROM dungeonmind.worlds WHERE world_id='conflict'")
         result = migrate("upgrade", "head")
         assert result.returncode == 0, result.stderr
         with database.connect() as conn:
+            assert conn.execute("""
+                SELECT legacy, retired FROM dungeonmind.world_identity_claim
+                WHERE space_key=%s
+            """, (_key("world:mig-smoke"),)).fetchall() == [dict(legacy=True, retired=False)]
+            assert conn.execute("""
+                SELECT legacy, retired FROM dungeonmind.world_identity_claim
+                WHERE space_key=%s ORDER BY legacy
+            """, (_key("retired"),)).fetchall() == [
+                dict(legacy=False, retired=True), dict(legacy=True, retired=True),
+            ]
             assert _state(conn, "live") == dict(live=True, retired=False, claim=False)
             assert _state(conn, "retired") == dict(live=False, retired=True, claim=True)
         result = migrate("downgrade", "0027_deletion_guard_owner")
