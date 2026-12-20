@@ -55,7 +55,7 @@ def test_absent_retirement_replays_after_restart_and_blocks_delayed_publication(
     assert repo.get_head(other.space_id) == sibling
     with pg.database.transaction() as conn:
         assert _state(conn, SPACE) == dict(live=False, retired=True, claim=True)
-        conn.execute("DELETE FROM dungeonmind.world_identity_claim WHERE retired")
+        conn.execute("DELETE FROM dungeonmind.world_identity_claim WHERE retired AND legacy")
     with pytest.raises(PersistenceIntegrityError, match="retirement claim"):
         reopened.api.receipt(**args)
 
@@ -102,10 +102,11 @@ def test_only_an_exact_owner_reservation_can_authorize_absence(pg):
         assert _state(conn, SPACE) == dict(live=False, retired=False, claim=None)
 
 
-def test_missing_storage_guard_stops_retirement(pg):
+@pytest.mark.parametrize("name", ["worlds", "knowledge_spaces", "knowledge_deletion_receipts"])
+def test_missing_storage_guard_stops_retirement(pg, name):
     host, intent = _reservation(pg)
     args = host.fence(host.api.preview(request=intent))
-    table = "dungeonmind.knowledge_spaces"
+    table = "dungeonmind." + name
     with pg.database.transaction() as conn:
         conn.execute(f"ALTER TABLE {table} DISABLE TRIGGER space_identity")
     try:
@@ -117,7 +118,8 @@ def test_missing_storage_guard_stops_retirement(pg):
             conn.execute(f"ALTER TABLE {table} ENABLE TRIGGER space_identity")
 
 
-def test_creation_after_last_inventory_check_wins_without_losing_graph(pg, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_creation_after_last_inventory_check_wins_without_losing_graph(pg, monkeypatch, legacy):
     from dungeonmind.infrastructure.postgres import vnext_deletion
 
     host, intent = _reservation(pg)
@@ -127,16 +129,26 @@ def test_creation_after_last_inventory_check_wins_without_losing_graph(pg, monke
 
     def race(conn, request):
         plan = original(conn, request)
-        repo.publish_revision(genesis_command())
+        if legacy:
+            with pg.database.transaction() as writer:
+                writer.execute("INSERT INTO dungeonmind.worlds VALUES (%s, now())", (SPACE,))
+        else:
+            repo.publish_revision(genesis_command())
         return plan
 
     monkeypatch.setattr(vnext_deletion, "_absent_world", race)
     with pytest.raises(PersistenceIntegrityError, match="world_identity_claim_pkey"):
         host.api.confirm(**args, confirmed=True)
     assert host.api.receipt(**args) is None
-    assert repo.get_head(SPACE) is not None
     with pg.database.transaction() as conn:
-        assert _state(conn, SPACE) == dict(live=True, retired=False, claim=False)
+        assert not conn.execute("SELECT 1 FROM dungeonmind.knowledge_deletion_receipts").fetchone()
+        if legacy:
+            assert conn.execute(
+                "SELECT 1 FROM dungeonmind.worlds WHERE world_id=%s", (SPACE,)
+            ).fetchone()
+        else:
+            assert repo.get_head(SPACE) is not None
+            assert _state(conn, SPACE) == dict(live=True, retired=False, claim=False)
 
 
 def test_external_world_excludes_reservation(pg):

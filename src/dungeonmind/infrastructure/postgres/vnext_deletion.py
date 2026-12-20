@@ -298,27 +298,28 @@ def _check_retirement(conn: Connection[Any], space: str, *, committed: bool) -> 
     # Require the 0028 storage boundary even before a first receipt. A bare
     # absence check cannot exclude a creator with a prior snapshot.
     row = conn.execute("""
-        SELECT (SELECT retired FROM dungeonmind.world_identity_claim
-                WHERE space_key=%s) AS retired,
+        SELECT count(*) AS claims, count(*) FILTER (WHERE retired) AS retired,
                (SELECT count(*) FROM pg_trigger
-                WHERE tgrelid IN ('dungeonmind.knowledge_spaces'::regclass,
+                WHERE tgrelid IN ('dungeonmind.worlds'::regclass,
+                                  'dungeonmind.knowledge_spaces'::regclass,
                                   'dungeonmind.knowledge_deletion_receipts'::regclass)
                   AND tgname='space_identity' AND tgenabled IN ('O','A')
                   AND tgfoid='dungeonmind.claim_space_identity()'::regprocedure) AS guards
+        FROM dungeonmind.world_identity_claim WHERE space_key=%s
     """, (sha256_text(space),)).fetchone()
-    if row is None or row["guards"] != 2:
+    if row is None or row["guards"] != 3:
         raise PersistenceIntegrityError("missing space retirement guard")
     if committed:
-        if row["retired"] is not True:
+        if row["retired"] != 2:
             raise PersistenceIntegrityError("missing World retirement claim")
-    elif row["retired"] is not None:
+    elif row["claims"]:
         raise DeletionRefused("unavailable")
 
 
 def _absent_world(conn: Connection[Any], request: DeletionRequest) -> _AbsentWorld:
     space = request.space_id
-    _check_retirement(conn, space, committed=False)
     _check_ownership(conn, space)
+    _check_retirement(conn, space, committed=False)
     key = sha256_text(space)
     if conn.execute("""
         SELECT 1 FROM dungeonmind.knowledge_deletion_receipts
