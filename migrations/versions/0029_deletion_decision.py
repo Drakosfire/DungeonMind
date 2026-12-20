@@ -11,6 +11,11 @@ depends_on = None
 def upgrade() -> None:
     op.execute("""
         LOCK TABLE dungeonmind.knowledge_deletion_receipts IN SHARE ROW EXCLUSIVE MODE;
+        ALTER TABLE dungeonmind.knowledge_deletion_receipts
+            ADD CONSTRAINT receipt_purge_identity CHECK (
+                jsonb_typeof(receipt #> '{receipt,purge_id}') IS NOT DISTINCT FROM 'string'
+                AND purge_id IS NOT DISTINCT FROM (receipt #>> '{receipt,purge_id}')
+            );
         CREATE TABLE dungeonmind.deletion_decision (
             operation_id uuid PRIMARY KEY,
             purge_id text NOT NULL UNIQUE,
@@ -103,4 +108,5 @@ def downgrade() -> None:
         ALTER FUNCTION dungeonmind.commit_deletion_decision() OWNER TO CURRENT_USER;
         DROP FUNCTION dungeonmind.commit_deletion_decision();
         DROP TABLE dungeonmind.deletion_decision;
+        ALTER TABLE dungeonmind.knowledge_deletion_receipts DROP CONSTRAINT receipt_purge_identity;
     """)

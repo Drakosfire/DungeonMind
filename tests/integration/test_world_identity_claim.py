@@ -24,7 +24,8 @@ def _insert(conn, space, retire, **overrides):
         )
         return
     key = _key(space)
-    record = dict(space_key=key, target_key=key, target_kind="world")
+    record = dict(space_key=key, target_key=key, target_kind="world",
+                  receipt=dict(purge_id="test:" + key))
     record.update(overrides)
     conn.execute(
         """

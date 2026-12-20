@@ -7,7 +7,7 @@ from psycopg import errors
 from psycopg.types.json import Jsonb
 
 from dungeonmind.domain.canonical import canonical_sha256
-from tests.integration.test_world_identity_claim import _key, _state
+from tests.integration.test_world_identity_claim import _insert, _key, _state
 
 pytestmark = pytest.mark.integration
 
@@ -29,7 +29,8 @@ def _cancel(conn, operation, purge):
 
 def _legacy_commit(conn, operation, purge):
     key = _key("reserved")
-    record = dict(space_key=key, target_key=key, target_kind="world")
+    record = dict(space_key=key, target_key=key, target_kind="world",
+                  receipt=dict(purge_id=purge))
     conn.execute(
         """INSERT INTO dungeonmind.knowledge_deletion_receipts
             (operation_id,purge_id,space_key,target_kind,target_key,receipt,fingerprint)
@@ -87,3 +88,15 @@ def test_proof_cannot_be_replaced_or_mistaken_for_success(pg):
             )
             _legacy_commit(conn, uuid4(), "purge:" + "b" * 64)
         assert not conn.execute("SELECT FROM dungeonmind.knowledge_deletion_receipts").fetchall()
+
+
+@pytest.mark.parametrize("receipt", [{}, {"purge_id": None}, {"purge_id": "wrong"}])
+def test_lookup_mismatch_cannot_retire_world(pg, receipt):
+    with pg.database.connect() as conn:
+        with (
+            pytest.raises(errors.CheckViolation, match="receipt_purge_identity"),
+            conn.transaction(),
+        ):
+            _insert(conn, "reserved", True, receipt=receipt)
+        assert not conn.execute("SELECT FROM dungeonmind.deletion_decision").fetchall()
+        assert _state(conn, "reserved") == dict(live=False, retired=False, claim=None)
