@@ -596,7 +596,7 @@ def test_durable_receipt_refuses_downgrade_and_detects_corruption(pg):
         check=False,
     )
     assert downgrade.returncode != 0
-    assert "cannot downgrade permanent deletion authority" in downgrade.stderr
+    assert "cannot downgrade permanent deletion decisions" in downgrade.stderr
     assert host.api.receipt(**args) == result
     with (
         pytest.raises(PersistenceIntegrityError, match="append-only"),
