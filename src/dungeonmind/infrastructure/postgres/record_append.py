@@ -38,6 +38,13 @@ class RecordAppend:
 def _header(
     conn: Connection[Any], space: str, rid: str
 ) -> tuple[KnowledgeRevision | RecordRevision, int]:
+    return _publication_header(conn, space, rid, retired=False)
+
+
+def _publication_header(
+    conn: Connection[Any], space: str, rid: str, *, retired: bool
+) -> tuple[KnowledgeRevision | RecordRevision, int]:
+    """Select exactly one visibility state. Only retirement audits request retired links."""
     row = conn.execute(
         """
         SELECT r.parent_revision_id, r.created_at, r.graph_schema, r.schema_version,
@@ -50,15 +57,15 @@ def _header(
         JOIN dungeonmind.knowledge_head_events tip
           ON tip.space_id=h.space_id AND tip.target_revision_id=h.head_revision_id
         WHERE tip.event_kind='publish' AND tip.event_id >= e.event_id
-          AND r.space_id=%s AND r.revision_id=%s AND r.retired_payload_sha256 IS NULL
+          AND r.space_id=%s AND r.revision_id=%s AND (r.retired_payload_sha256 IS NOT NULL)=%s
           AND e.event_kind='publish'
         """,
-        (space, rid),
+        (space, rid, retired),
     ).fetchone()
     if row is None or row["parent_revision_id"] != row["previous_revision_id"]:
         raise PersistenceIntegrityError("missing or inconsistent record publication event")
     if row["schema_version"] == "dm_knowledge_revision_v1":
-        parent = _read_revision_header(conn, space, rid)
+        parent = _read_revision_header(conn, space, rid, retired_only=retired)
         if parent is None:
             raise PersistenceIntegrityError("missing snapshot parent")
         return parent, row["event_id"]
@@ -114,6 +121,22 @@ class RecordTransition:
     revision: RecordRevision
     opened: RecordVersions
     closed: RecordVersions
+
+
+def _append_receipt(
+    intent: RecordPublicationIntent, child: RecordRevision
+) -> KnowledgePublicationReceiptV2:
+    return KnowledgePublicationReceiptV2(
+        schema_version="dm_knowledge_publication_receipt_v2",
+        space_id=intent.space_id,
+        publication_id=intent.publication_id,
+        command_sha256=intent.command_sha256,
+        expected_parent_revision_id=child.parent_revision_id,
+        published_revision_id=child.revision_id,
+        header_sha256=intent.header_sha256,
+        change_sha256=child.change_sha256,
+        status="published",
+    )
 
 
 def _verify_transition(
@@ -263,17 +286,7 @@ def commit_record_append(
                     for kind, identity, body in append.rows
                 ],
             )
-        receipt = KnowledgePublicationReceiptV2(
-            schema_version="dm_knowledge_publication_receipt_v2",
-            space_id=space,
-            publication_id=intent.publication_id,
-            command_sha256=intent.command_sha256,
-            expected_parent_revision_id=expected_parent_revision_id,
-            published_revision_id=rid,
-            header_sha256=intent.header_sha256,
-            change_sha256=child.change_sha256,
-            status="published",
-        )
+        receipt = _append_receipt(intent, child)
         conn.execute(
             """
             INSERT INTO dungeonmind.knowledge_publication_receipts
