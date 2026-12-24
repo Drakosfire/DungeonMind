@@ -212,3 +212,24 @@ including a check for unexpected extra spans. It contains no source body or
 proof payload. Allow for an index build that blocks writes to the span table
 during upgrade. Downgrade removes only the index. No activation, application
 privilege or stored receipt changes are required.
+
+## Full-digest record checkpoints in 0034
+
+Core can reuse the original v1 revision identity for a retained import or a
+permanent deletion child. Its full graph digest and envelope fingerprint
+remain intact. With record storage, the graph itself can be reconstructed
+from intervals without a JSONB copy. A retired v2 append can retain the
+digest of the surviving rows separately from its immutable change proof.
+Retired IDs must remain unavailable to readers.
+
+The validated activation constraint still requires a v1 revision **and**
+a non-null snapshot body. The upgrade validates the replacement constraints
+under an exclusive revision table lock. It does not remove any body, retire
+a revision, grant access or change the deletion trigger. Keep this constraint
+in place. A future authority switch must protect converted Worlds against
+incompatible readers, old writers and staged invalidation.
+
+Verify an ordinary snapshot upgrade, downgrade to 0033 and re-upgrade with
+the original data and guard grants. Downgrade refuses any revision without
+a snapshot body. Never supply a placeholder body to satisfy the old schema.
+Use a verified restore or forward recovery after record publication.
