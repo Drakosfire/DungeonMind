@@ -32,15 +32,19 @@ present from its first publication position up to, but excluding, the position
 that replaces or removes it. Opening a new interval only for differing records
 avoids copying unchanged values. Historical out-of-order arrays get explicit
 positions to preserve their canonical export. An insertion into a sorted array
-does not renumber the rest. A retired revision is an unservable gap. Core
-checks its ancestry header and residual digest, closes open intervals and
-resumes with a fresh set at the next retained revision.
+does not renumber the rest.
 
-The counts compare all retained snapshot records with staged record versions.
-They do not measure storage bytes or online write latency. The two temporary
-tables disappear on commit or rollback. The rehearsal does not switch authority,
-test live concurrency, migrate residuals or prove access-policy and receipt
-parity for a future writer. No permanent schema or service configuration changes.
+A retired revision remains unavailable by ID. Its surviving rows can include
+data absent from every retained revision. A later deletion still needs to
+find those rows. Verify their separate residual digest, stage only the
+surviving values and compare them again after all intervals are closed.
+Unchanged values may span a retirement. A position lookup alone is never
+permission to serve a revision. Check its header and retirement status first.
+
+The report separates retained snapshot occurrences from residual occurrences.
+The version count includes both. These counts do not measure storage bytes
+or online latency. The two temporary tables disappear on commit or rollback.
+The rehearsal preserves the current writer, authority and deletion rules.
 
 ## Verify a change separately from a full export
 
@@ -101,7 +105,8 @@ transaction. Both functions are in dungeonmind.infrastructure.postgres.record_im
    entire conversion. Budget for both temporary and logged storage.
 2. Call `verify_record_import` with the same arguments on a fresh connection.
    Compare both reports. This read-only audit checks every stored export
-   against its original, including gaps at retired revisions. An empty graph
+   against its original and every retired position against the separately
+   authenticated residual. An empty graph
    has no rows to import. The audit alone cannot distinguish it from an
    unstaged empty space or certify minimal intervals.
 3. If commit acknowledgement was lost, repeat the import with the same pins.
@@ -109,6 +114,10 @@ transaction. Both functions are in dungeonmind.infrastructure.postgres.record_im
    changed head or conflicting interval stops the operation. Preserve the
    failed copy for investigation and use a fresh restore for another attempt.
    Keep the original snapshots, retired residuals and receipts intact.
+   Copies made with an importer that skipped residuals may have different
+   intervals. Rehearse on a fresh restore instead of repairing such rows
+   in place. The existing deletion trigger still discards staged intervals
+   on the next confirmed purge. Repeat import and audit after that purge.
 
 These operations do not grant read authority, switch writers or remove the
 original snapshots. A later snapshot edit can make staged records stale.

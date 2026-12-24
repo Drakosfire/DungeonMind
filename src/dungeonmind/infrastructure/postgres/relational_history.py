@@ -34,6 +34,7 @@ class HistoryRehearsal:
     retired_revisions: int
     snapshot_records: int
     record_versions: int
+    residual_records: int = 0
 
 
 def _lineage(conn: Connection[Any], space_id: str) -> list[tuple[int, str]]:
@@ -249,22 +250,22 @@ def _rehearse(conn: Connection[Any], space_id: str) -> HistoryRehearsal:
     positions = _lineage(conn, space_id)
     _create_tables(conn)
     retired: set[int] = set()
-    total = 0
+    total = residual_records = 0
     previous: _Versions | None = {}
     proofs: dict[int, _ChangeProof] = {}
     for step, rid in positions:
         stored = _read_revision(conn, space_id, rid)
         if stored is None:
-            if step == positions[-1][0] or not _read_revision_header(
-                conn, space_id, rid, retired_only=True
-            ):
+            header = _read_revision_header(conn, space_id, rid, retired_only=True)
+            if step == positions[-1][0] or header is None:
                 raise PersistenceIntegrityError("unavailable revision or retired head")
-            _load_graph(conn, space_id, rid)  # Verify the residual digest only.
+            # Only the residual survives deletion. It has its own digest and
+            # must never be authenticated as the original revision content.
+            residual = _load_graph(conn, space_id, rid)
+            decode_native_graph_payload(residual, graph_schema=header.graph_schema)
+            residual_records += len(_stage(conn, step, residual))
             retired.add(step)
             previous = None
-            conn.execute(
-                "UPDATE pg_temp.dm_versions SET end_at=%s WHERE end_at IS NULL", (step,)
-            )
             continue
         payload = stored.graph_payload
         build_parsed_knowledge_revision(
@@ -287,8 +288,9 @@ def _rehearse(conn: Connection[Any], space_id: str) -> HistoryRehearsal:
     # head as we import would miss damage to closed intervals.
     for step, rid in positions:
         if step in retired:
-            if any(_export(conn, step).values()):
-                raise PersistenceIntegrityError("record interval spans retired history")
+            residual = _load_graph(conn, space_id, rid)
+            if canonical_json(_export(conn, step)) != canonical_json(residual):
+                raise PersistenceIntegrityError("historical residual mismatch")
             continue
         original = _read_revision(conn, space_id, rid)
         if original is None:
@@ -300,4 +302,6 @@ def _rehearse(conn: Connection[Any], space_id: str) -> HistoryRehearsal:
     counts = conn.execute("SELECT count(*) AS n FROM pg_temp.dm_versions").fetchone()
     if counts is None:
         raise PersistenceIntegrityError("missing history version count")
-    return HistoryRehearsal(len(positions) - len(retired), len(retired), total, counts["n"])
+    return HistoryRehearsal(
+        len(positions) - len(retired), len(retired), total, counts["n"], residual_records
+    )
