@@ -1,5 +1,7 @@
 # Agent operating policy
 
+DungeonMind is a personal project under active development. We have the freedom to replace foundational decisions when we discover better ones.
+
 ## Start here
 
 Read [the library boundary and development guide](README.md), then identify the
