@@ -8,6 +8,7 @@ from typing import Any
 
 from psycopg import Connection
 
+from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.application.vnext.materialization import GovernedPublicationIdentity
 from dungeonmind.application.vnext.record_add import (
     AddDependencies,
@@ -81,6 +82,83 @@ def _dependencies(
     )
 
 
+def _verified_source(
+    conn: Connection[Any], space: str, source: RecordSourceCommand, intent: RecordPublicationIntent
+) -> RecordTransition:
+    if intent.space_id != space:
+        raise PersistenceIntegrityError("foreign source admission")
+    request = source._pinned_request(intent)
+    source._check(conn, request)
+    transition = _verify_transition(conn, intent)
+    if transition is None or _read_source(conn, intent, request, transition) is None:
+        raise PermissionError("source evidence unavailable")
+    return transition
+
+
+@dataclass(frozen=True, slots=True)
+class RecordPreparation:
+    """Selected current dependencies and their exact parent. No graph digest or write grant."""
+
+    parent: RecordRevision
+    source_intent: RecordPublicationIntent
+    dependencies: AddDependencies
+
+
+def read_record_preparation(
+    database: PostgresDatabase,
+    *,
+    space_id: str,
+    expected_parent_revision_id: str,
+    entity_ids: frozenset[str],
+    evidence_ref_ids: frozenset[str],
+    source: RecordSourceCommand,
+    source_intent: RecordPublicationIntent,
+    authorize: Callable[[Connection[Any], AddLookup], bool],
+) -> RecordPreparation:
+    """Read only the named endpoints and evidence of one authorized native Add.
+
+    A trusted caller must check access to the exact lookup in this snapshot.
+    Missing IDs remain absent. The writer repeats access and dependency checks
+    under lock, including collision checks for identities allocated by Core.
+    """
+    lookup = AddLookup(
+        space_id,
+        expected_parent_revision_id,
+        frozenset(entity_ids),
+        frozenset(),
+        frozenset(evidence_ref_ids),
+    )
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if authorize(conn, lookup) is not True:
+            raise PermissionError("record preparation denied")
+        transition = _verified_source(conn, space_id, source, source_intent)
+        head = _read_head(conn, space_id)
+        if head is None or head.head_revision_id != expected_parent_revision_id:
+            raise KnowledgeStaleParentRevisionError(
+                space_id=space_id,
+                expected_parent_revision_id=expected_parent_revision_id,
+                actual_head_revision_id=head.head_revision_id if head else None,
+            )
+        parent, step = _header(conn, space_id, head.head_revision_id)
+        if (
+            not isinstance(parent, RecordRevision)
+            or parent.created_at != head.updated_at
+            or not conn.execute(
+                """SELECT 1 FROM dungeonmind.knowledge_graph_storage g
+                   WHERE g.space_id=%s AND g.record_backed AND NOT EXISTS (
+                       SELECT FROM dungeonmind.knowledge_head_events e
+                       WHERE e.space_id=g.space_id AND e.event_id>%s
+                   )""",
+                (space_id, step),
+            ).fetchone()
+        ):
+            raise PersistenceIntegrityError("invalid current record parent")
+        return RecordPreparation(
+            parent, source_intent, _dependencies(conn, lookup, transition, None)
+        )
+
+
 def _result(plan: RecordAdd, publication_id: str) -> KnowledgeProspectivePublicationResult:
     return KnowledgeProspectivePublicationResult(
         space_id=plan.revision.space_id,
@@ -110,13 +188,7 @@ class RecordAddCommand:
         if self.authorize(conn, contribution.model_copy(deep=True)) is not True:
             raise PermissionError("record creation denied")
         space = contribution.space_id
-        if self.source_intent.space_id != space:
-            raise PersistenceIntegrityError("foreign source admission")
-        request = self.source._pinned_request(self.source_intent)
-        self.source._check(conn, request)
-        source = _verify_transition(conn, self.source_intent)
-        if source is None or _read_source(conn, self.source_intent, request, source) is None:
-            raise PermissionError("source evidence unavailable")
+        source = _verified_source(conn, space, self.source, self.source_intent)
         rid = self.publication.expected_parent_revision_id
         parent, step = _header(conn, space, rid)
         head = _read_head(conn, space)
