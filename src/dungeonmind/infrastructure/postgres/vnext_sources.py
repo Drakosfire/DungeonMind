@@ -11,11 +11,18 @@ from typing import Any
 from psycopg import Connection, sql
 from psycopg.types.json import Jsonb
 
+from dungeonmind.application.vnext.materialization import decode_native_graph_payload
 from dungeonmind.application.vnext.native_source_admission import (
     build_native_pdf_source_records,
     native_source_command_sha256,
     validate_native_pdf_body,
     validate_native_source_write,
+)
+from dungeonmind.application.vnext.native_source_purge import (
+    NativePdfSourcePurgeBlockedError,
+    NativePdfSourcePurgeIdempotencyConflictError,
+    NativePdfSourcePurgeNotFoundError,
+    NativePdfSourcePurgeVersionConflictError,
 )
 from dungeonmind.application.vnext.ports import (
     NativeSpanTransferReservation,
@@ -54,6 +61,11 @@ from dungeonmind.contracts.vnext.native_source import (
     NativeTextSourceOriginV1,
     NativeTextSpanPin,
     NativeUtf8SpanProofV1,
+)
+from dungeonmind.contracts.vnext.native_source_purge import (
+    NativePdfSourcePurgeCommandV1,
+    NativePdfSourcePurgePreviewV1,
+    NativePdfSourcePurgeReceiptV1,
 )
 from dungeonmind.contracts.vnext.native_source_publication import (
     GovernedNativeSourcePublicationReceiptV1,
@@ -322,6 +334,151 @@ class _ExtensionLockedView:
     ) -> KnowledgePublicationReceipt | None:
         return _read_receipt(self.conn, space, operation)
 
+    def preview_native_pdf_source_purge(
+        self,
+        space_id: str,
+        source_revision_id: str,
+    ) -> NativePdfSourcePurgePreviewV1 | None:
+        """Preview one exact public retained PDF revision without loading its bytes."""
+        with self._database.transaction() as conn:
+            return _native_pdf_purge_preview(conn, space_id, source_revision_id)
+
+    def purge_native_pdf_source(
+        self,
+        command: NativePdfSourcePurgeCommandV1,
+    ) -> NativePdfSourcePurgeReceiptV1:
+        """Physically remove one reviewed PDF revision when no durable dependency remains."""
+        command_sha256 = _native_pdf_purge_command_sha256(command)
+        with self._database.transaction() as conn:
+            _lock_native_epoch(conn)
+            space = conn.execute(
+                """
+                SELECT space_id FROM dungeonmind.knowledge_spaces
+                WHERE space_id = %s FOR UPDATE
+                """,
+                (command.space_id,),
+            ).fetchone()
+            if space is None:
+                raise NativePdfSourcePurgeNotFoundError("native PDF purge World is missing")
+
+            existing = _read_native_pdf_purge_receipt(
+                conn, command.space_id, command.purge_id
+            )
+            if existing is not None:
+                prior_sha, receipt = existing
+                if prior_sha != command_sha256:
+                    raise NativePdfSourcePurgeIdempotencyConflictError(
+                        "purge ID is already bound to different meaning"
+                    )
+                return receipt
+
+            prior_for_source = conn.execute(
+                """
+                SELECT purge_id FROM dungeonmind.knowledge_native_pdf_purges
+                WHERE space_id = %s AND source_revision_id = %s
+                """,
+                (command.space_id, command.source_revision_id),
+            ).fetchone()
+            if prior_for_source is not None:
+                raise NativePdfSourcePurgeIdempotencyConflictError(
+                    "source revision is already bound to a different purge"
+                )
+
+            preview = _native_pdf_purge_preview(
+                conn,
+                command.space_id,
+                command.source_revision_id,
+                lock_target=True,
+            )
+            if preview is None:
+                raise NativePdfSourcePurgeNotFoundError(
+                    "native PDF source revision is absent or not purge-eligible"
+                )
+            if (
+                preview.authority_version != command.expected_authority_version
+                or preview.content_sha256 != command.expected_content_sha256
+            ):
+                raise NativePdfSourcePurgeVersionConflictError(
+                    "native PDF purge preview changed before commit"
+                )
+            if preview.blocked:
+                raise NativePdfSourcePurgeBlockedError(preview)
+
+            epoch = conn.execute(
+                """
+                UPDATE dungeonmind.knowledge_native_source_authority
+                SET epoch = epoch + 1
+                WHERE singleton_id = 1
+                RETURNING epoch
+                """
+            ).fetchone()
+            if epoch is None:
+                raise PersistenceIntegrityError(
+                    "native source authority epoch row missing during purge"
+                )
+            deleted = conn.execute(
+                """
+                DELETE FROM dungeonmind.knowledge_native_pdf_sources
+                WHERE space_id = %s AND source_revision_id = %s
+                  AND source_revision ->> 'content_sha256' = %s
+                RETURNING admission_id
+                """,
+                (
+                    command.space_id,
+                    command.source_revision_id,
+                    command.expected_content_sha256,
+                ),
+            ).fetchone()
+            if deleted is None:
+                raise PersistenceIntegrityError(
+                    "native PDF purge target disappeared while locked"
+                )
+            receipt = NativePdfSourcePurgeReceiptV1(
+                purge_id=command.purge_id,
+                space_id=command.space_id,
+                source_artifact_id=preview.source_artifact_id,
+                source_revision_id=command.source_revision_id,
+                content_sha256=preview.content_sha256,
+                authority_version_before=preview.authority_version,
+                source_authority_epoch_after=epoch["epoch"],
+                deleted_source_bytes=preview.source_bytes,
+                protected_shared_revision_count=preview.shared_revision_count,
+                protected_shared_source_bytes=preview.shared_source_bytes,
+                confirmed_by=command.confirmed_by,
+            )
+            payload = receipt.model_dump(mode="json")
+            conn.execute(
+                """
+                INSERT INTO dungeonmind.knowledge_native_pdf_purges
+                    (space_id, purge_id, source_artifact_id, source_revision_id,
+                     authority_version_before, command_sha256,
+                     source_authority_epoch_after, receipt_payload, record_fingerprint)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    receipt.space_id,
+                    receipt.purge_id,
+                    receipt.source_artifact_id,
+                    receipt.source_revision_id,
+                    receipt.authority_version_before,
+                    command_sha256,
+                    receipt.source_authority_epoch_after,
+                    Jsonb(payload),
+                    canonical_sha256(payload),
+                ),
+            )
+            return receipt
+
+    def recover_native_pdf_source_purge(
+        self,
+        space_id: str,
+        purge_id: str,
+    ) -> NativePdfSourcePurgeReceiptV1 | None:
+        """Recover one durable PDF purge receipt without mutating authority."""
+        with self._database.transaction() as conn:
+            result = _read_native_pdf_purge_receipt(conn, space_id, purge_id)
+            return None if result is None else result[1]
+
     def get_native_source_admission_receipt(
         self, space: str, operation: str
     ) -> NativeSourceAdmissionReceiptV1 | None:
@@ -387,6 +544,196 @@ def _lock_native_epoch(conn: Connection[Any]) -> None:
     ).fetchone()
     if row is None:
         raise PersistenceIntegrityError("native source authority epoch row missing")
+
+
+def _native_pdf_purge_command_sha256(command: NativePdfSourcePurgeCommandV1) -> str:
+    return canonical_sha256(command.model_dump(mode="json"))
+
+
+def _read_native_pdf_purge_receipt(
+    conn: Connection[Any],
+    space_id: str,
+    purge_id: str,
+) -> tuple[str, NativePdfSourcePurgeReceiptV1] | None:
+    row = conn.execute(
+        """
+        SELECT command_sha256, receipt_payload, record_fingerprint
+        FROM dungeonmind.knowledge_native_pdf_purges
+        WHERE space_id = %s AND purge_id = %s
+        """,
+        (space_id, purge_id),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        receipt = NativePdfSourcePurgeReceiptV1.model_validate(row["receipt_payload"])
+    except Exception as exc:
+        raise PersistenceIntegrityError("native PDF purge receipt reconstruction failed") from exc
+    if (
+        receipt.space_id != space_id
+        or receipt.purge_id != purge_id
+        or canonical_sha256(receipt.model_dump(mode="json")) != row["record_fingerprint"]
+    ):
+        raise PersistenceIntegrityError("native PDF purge receipt identity drift")
+    return row["command_sha256"], receipt
+
+
+def _native_pdf_dependency_counts(
+    conn: Connection[Any],
+    space_id: str,
+    source_revision_id: str,
+) -> tuple[int, int, int, tuple[str, ...]]:
+    evidence_ids: set[str] = set()
+    citation_refs: set[tuple[str, str, str]] = set()
+    dependent_revisions: set[str] = set()
+    rows = conn.execute(
+        """
+        SELECT revision_id, graph_schema, graph_payload
+        FROM dungeonmind.knowledge_revisions
+        WHERE space_id = %s
+        """,
+        (space_id,),
+    ).fetchall()
+    for row in rows:
+        content = decode_native_graph_payload(
+            row["graph_payload"],
+            graph_schema=row["graph_schema"],
+        )
+        target_ids = {
+            evidence.evidence_ref_id
+            for evidence in content.evidence
+            if evidence.source_revision_id == source_revision_id
+        }
+        if not target_ids:
+            continue
+        dependent_revisions.add(row["revision_id"])
+        evidence_ids.update(target_ids)
+        for assertion in content.assertions:
+            for evidence_id in assertion.metadata.evidence_ref_ids:
+                if evidence_id in target_ids:
+                    citation_refs.add(
+                        (row["revision_id"], assertion.assertion_id, evidence_id)
+                    )
+        for alias in content.aliases:
+            for evidence_id in alias.evidence_ref_ids:
+                if evidence_id in target_ids:
+                    citation_refs.add((row["revision_id"], alias.alias_id, evidence_id))
+    publication_count = 0
+    if dependent_revisions:
+        publication_count = conn.execute(
+            """
+            SELECT COUNT(DISTINCT publication_id) AS count
+            FROM dungeonmind.knowledge_publication_receipts
+            WHERE space_id = %s AND published_revision_id = ANY(%s)
+            """,
+            (space_id, list(dependent_revisions)),
+        ).fetchone()["count"]
+    return (
+        len(evidence_ids),
+        len(citation_refs),
+        publication_count,
+        tuple(sorted(dependent_revisions)),
+    )
+
+
+def _native_pdf_purge_preview(
+    conn: Connection[Any],
+    space_id: str,
+    source_revision_id: str,
+    *,
+    lock_target: bool = False,
+) -> NativePdfSourcePurgePreviewV1 | None:
+    lock_sql = " FOR UPDATE" if lock_target else ""
+    row = conn.execute(
+        """
+        SELECT source_artifact, source_revision, source_authority_epoch,
+               octet_length(body_bytes) AS source_bytes
+        FROM dungeonmind.knowledge_native_pdf_sources AS p
+        WHERE p.space_id = %s AND p.source_revision_id = %s
+          AND p.source_artifact ->> 'status' = 'active'
+          AND p.source_artifact -> 'visibility' ->> 'kind' = 'public'
+          AND NOT EXISTS (
+              SELECT 1 FROM dungeonmind.knowledge_native_source_withdrawals AS w
+              WHERE w.space_id = p.space_id
+                AND w.source_artifact_id = p.source_artifact ->> 'source_artifact_id'
+                AND w.source_revision_id = p.source_revision_id
+          )
+        """ + lock_sql,
+        (space_id, source_revision_id),
+    ).fetchone()
+    if row is None:
+        return None
+    artifact = SourceArtifactV3.model_validate(row["source_artifact"])
+    revision = SourceRevisionV2.model_validate(row["source_revision"])
+    if (
+        revision.source_revision_id != source_revision_id
+        or revision.source_artifact_id != artifact.source_artifact_id
+        or artifact.current_revision_id != source_revision_id
+    ):
+        raise PersistenceIntegrityError("native PDF purge target identity drift")
+    epoch_row = conn.execute(
+        """
+        SELECT epoch FROM dungeonmind.knowledge_native_source_authority
+        WHERE singleton_id = 1
+        """
+    ).fetchone()
+    if epoch_row is None:
+        raise PersistenceIntegrityError("native source authority epoch row missing")
+    head = conn.execute(
+        """
+        SELECT head_revision_id FROM dungeonmind.knowledge_heads
+        WHERE space_id = %s
+        """,
+        (space_id,),
+    ).fetchone()
+    if head is None:
+        raise PersistenceIntegrityError("native PDF purge World head is missing")
+    evidence_count, citation_count, publication_count, dependent_revisions = (
+        _native_pdf_dependency_counts(conn, space_id, source_revision_id)
+    )
+    shared = conn.execute(
+        """
+        SELECT COUNT(*) AS revision_count,
+               COALESCE(SUM(octet_length(body_bytes)), 0) AS source_bytes
+        FROM dungeonmind.knowledge_native_pdf_sources
+        WHERE source_revision_id <> %s
+          AND source_revision ->> 'content_sha256' = %s
+        """,
+        (source_revision_id, revision.content_sha256),
+    ).fetchone()
+    version_payload = {
+        "schema": "dm_native_pdf_source_purge_authority_v1",
+        "space_id": space_id,
+        "source_artifact_id": artifact.source_artifact_id,
+        "source_revision_id": source_revision_id,
+        "content_sha256": revision.content_sha256,
+        "source_authority_epoch": epoch_row["epoch"],
+        "target_source_authority_epoch": row["source_authority_epoch"],
+        "head_revision_id": head["head_revision_id"],
+        "source_bytes": row["source_bytes"],
+        "shared_revision_count": shared["revision_count"],
+        "shared_source_bytes": shared["source_bytes"],
+        "dependent_graph_evidence_count": evidence_count,
+        "dependent_citation_count": citation_count,
+        "dependent_revision_ids": list(dependent_revisions),
+        "dependent_publication_count": publication_count,
+    }
+    return NativePdfSourcePurgePreviewV1(
+        space_id=space_id,
+        source_artifact_id=artifact.source_artifact_id,
+        source_revision_id=source_revision_id,
+        content_sha256=revision.content_sha256,
+        source_authority_epoch=epoch_row["epoch"],
+        head_revision_id=head["head_revision_id"],
+        authority_version=canonical_sha256(version_payload),
+        source_bytes=row["source_bytes"],
+        shared_revision_count=shared["revision_count"],
+        shared_source_bytes=shared["source_bytes"],
+        dependent_graph_evidence_count=evidence_count,
+        dependent_citation_count=citation_count,
+        dependent_revision_count=len(dependent_revisions),
+        dependent_publication_count=publication_count,
+    )
 
 
 def _reject_cross_format_admission(
