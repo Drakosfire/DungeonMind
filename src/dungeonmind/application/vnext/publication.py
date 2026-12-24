@@ -139,6 +139,20 @@ def _verify_receipt(
     publication_id: str,
     repository: KnowledgeRevisionRepository,
 ) -> KnowledgePublicationReceipt:
+    _verified_receipt_revision(
+        receipt, command, publication_id=publication_id, repository=repository,
+    )
+    return receipt
+
+
+def _verified_receipt_revision(
+    receipt: KnowledgePublicationReceipt,
+    command: PublishKnowledgeRevisionCommand,
+    *,
+    publication_id: str,
+    repository: KnowledgeRevisionRepository,
+) -> StoredKnowledgeRevision:
+    """Return the exact revision read and reconstructed for this receipt."""
     if receipt.space_id != command.space_id:
         raise PersistenceIntegrityError("publication receipt space drift")
     if receipt.publication_id != publication_id:
@@ -157,7 +171,7 @@ def _verify_receipt(
         raise PersistenceIntegrityError("publication receipt payload digest mismatch")
     if stored.revision.revision_id != receipt.published_revision_id:
         raise PersistenceIntegrityError("publication receipt revision mismatch")
-    return receipt
+    return stored
 
 
 def get_publication_receipt(
