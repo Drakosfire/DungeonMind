@@ -146,3 +146,83 @@ def test_failure_during_reconstruction_cannot_publish_partial_state(pg, monkeypa
     )
     assert repo.get_revision(SPACE, original.revision.revision_id) == original
     assert len(repo.head_events(SPACE)) == 1
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "DELETE FROM pg_temp.dm_versions WHERE start_at=1",
+        "UPDATE pg_temp.dm_versions SET end_at=NULL WHERE end_at=1 AND kind='entities'",
+        "UPDATE pg_temp.dm_versions SET body='{}' WHERE start_at=1",
+        "UPDATE pg_temp.dm_versions SET position_override=7 WHERE end_at=1 AND kind='entities'",
+        "UPDATE pg_temp.dm_versions SET end_at=1 WHERE kind='evidence'",
+        """INSERT INTO pg_temp.dm_versions (kind, record_id, start_at, body)
+           VALUES ('entities', 'extra', 1, '{"entity_id":"extra"}')""",
+    ],
+)
+def test_bounded_proof_rejects_missing_extra_or_changed_endpoints(pg, damage):
+    repo = PostgresKnowledgeRevisionRepository(pg.database)
+    graph = genesis_command().graph_payload
+    graph["entities"].append({"schema_version": "dm_entity_v1", "entity_id": "ent:bob"})
+    original = _publish(repo, graph)
+    graph["entities"].pop()
+    graph["assertions"][0]["value"]["value"] = "Scout"
+    child = _publish(repo, graph)
+    with pg.database.transaction() as conn:
+        history._create_tables(conn)
+        before = history._stage(conn, 0, original.graph_payload)
+        after = history._stage(conn, 1, child.graph_payload)
+        expected = history._expected(child.revision, before, after)
+        assert (expected.opened, expected.closed) == (1, 2)
+        history._verify_change(conn, 1, child.revision, expected)
+        assert conn.execute(damage).rowcount == 1
+        with pytest.raises(PersistenceIntegrityError, match="change proof mismatch"):
+            history._verify_change(conn, 1, child.revision, expected)
+
+
+def test_proof_binds_exact_publication_even_with_no_record_changes(pg):
+    repo = PostgresKnowledgeRevisionRepository(pg.database)
+    graph = genesis_command().graph_payload
+    first = _publish(repo, graph)
+    second = _publish(repo, graph)
+    with pg.database.transaction() as conn:
+        history._create_tables(conn)
+        before = history._stage(conn, 0, first.graph_payload)
+        after = history._stage(conn, 1, second.graph_payload)
+        proof = history._expected(second.revision, before, after)
+        assert proof.opened == proof.closed == 0
+        history._verify_change(conn, 1, second.revision, proof)
+        for field, wrong in [
+            ("space_id", "another-space"),
+            ("revision_id", "another-child"),
+            ("parent_revision_id", None),
+            ("operation_ids", ["another-operation"]),
+        ]:
+            altered = second.revision.model_copy(update={field: wrong})
+            with pytest.raises(PersistenceIntegrityError, match="change proof mismatch"):
+                history._verify_change(conn, 1, altered, proof)
+
+
+def test_indexed_change_read_retrieves_only_one_new_record(pg):
+    repo = PostgresKnowledgeRevisionRepository(pg.database)
+    graph = genesis_command().graph_payload
+    graph["entities"].extend(
+        {"schema_version": "dm_entity_v1", "entity_id": f"ent:n{i:05d}"} for i in range(10000)
+    )
+    first = _publish(repo, graph)
+    graph["entities"].insert(0, {"schema_version": "dm_entity_v1", "entity_id": "ent:00"})
+    second = _publish(repo, graph)
+    with pg.database.transaction() as conn:
+        history._create_tables(conn)
+        before = history._stage(conn, 0, first.graph_payload)
+        after = history._stage(conn, 1, second.graph_payload)
+        proof = history._expected(second.revision, before, after)
+        assert (proof.opened, proof.closed) == (1, 0)
+        conn.execute("ANALYZE pg_temp.dm_versions")
+        history._verify_change(conn, 1, second.revision, proof)
+        plan = conn.execute(
+            "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) " + history._ENDPOINTS, (1, 2, 1, 1)
+        )
+        print("\n".join(row["QUERY PLAN"] for row in plan))
+        rows = conn.execute(history._ENDPOINTS, (1, 2, 1, 1)).fetchall()
+        assert [(row["opened"], row["record_id"]) for row in rows] == [(True, "ent:00")]

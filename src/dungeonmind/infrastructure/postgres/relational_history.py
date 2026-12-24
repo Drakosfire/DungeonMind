@@ -13,7 +13,8 @@ from psycopg import Connection
 
 from ...application.vnext.builder import build_parsed_knowledge_revision
 from ...application.vnext.materialization import decode_native_graph_payload
-from ...domain.canonical import canonical_json
+from ...contracts.vnext.knowledge import KnowledgeRevision
+from ...domain.canonical import canonical_json, canonical_sha256, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .vnext_deletion import _load_graph
@@ -89,6 +90,8 @@ def _create_tables(conn: Connection[Any]) -> None:
     conn.execute("""
         CREATE UNIQUE INDEX dm_current ON dm_versions (kind, record_id) WHERE end_at IS NULL
     """)
+    conn.execute("CREATE INDEX dm_opened ON dm_versions (start_at)")
+    conn.execute("CREATE INDEX dm_closed ON dm_versions (end_at) WHERE end_at IS NOT NULL")
     conn.execute("""
         CREATE TEMP TABLE dm_incoming (
             kind text COLLATE "C" NOT NULL,
@@ -100,11 +103,74 @@ def _create_tables(conn: Connection[Any]) -> None:
     """)
 
 
-def _stage(conn: Connection[Any], step: int, payload: dict[str, Any]) -> int:
+# An interval endpoint is identified by collection, ID, optional historical
+# position and canonical content. Never compare jsonb numbers by value alone.
+_Versions = dict[tuple[str, str], tuple[int | None, str]]
+
+
+@dataclass(frozen=True)
+class _ChangeProof:
+    opened: int
+    closed: int
+    digest: str
+
+
+def _proof(revision: KnowledgeRevision, *, opened: _Versions, closed: _Versions) -> _ChangeProof:
+    """Bind the exact set of endpoints to a verified historical publication."""
+    digest = canonical_sha256(
+        {
+            "schema": "dm_record_change_proof_v1",
+            "space_id": revision.space_id,
+            "parent_revision_id": revision.parent_revision_id,
+            "revision_id": revision.revision_id,
+            "operation_ids": revision.operation_ids,
+            "opened": sorted(opened.items()),
+            "closed": sorted(closed.items()),
+        }
+    )
+    return _ChangeProof(len(opened), len(closed), digest)
+
+
+def _expected(revision: KnowledgeRevision, before: _Versions, after: _Versions) -> _ChangeProof:
+    # Only the offline importer sees both snapshots. A writer already knows
+    # which records it intends to open and close.
+    return _proof(
+        revision,
+        opened={k: v for k, v in after.items() if before.get(k) != v},
+        closed={k: v for k, v in before.items() if after.get(k) != v},
+    )
+
+
+_ENDPOINTS = """
+    (SELECT true AS opened, kind, record_id, position_override, body
+     FROM pg_temp.dm_versions WHERE start_at=%s LIMIT %s)
+    UNION ALL
+    (SELECT false, kind, record_id, position_override, body
+     FROM pg_temp.dm_versions WHERE end_at=%s LIMIT %s)
+"""
+
+
+def _verify_change(
+    conn: Connection[Any], step: int, revision: KnowledgeRevision, expected: _ChangeProof
+) -> None:
+    """Check both indexed endpoint sets, including one sentinel for unexpected rows."""
+    opened: _Versions = {}
+    closed: _Versions = {}
+    for row in conn.execute(_ENDPOINTS, (step, expected.opened + 1, step, expected.closed + 1)):
+        versions = opened if row["opened"] else closed
+        key = (row["kind"], row["record_id"])
+        if key in versions:
+            raise PersistenceIntegrityError("duplicate record endpoint")
+        versions[key] = (row["position_override"], canonical_sha256(row["body"]))
+    if _proof(revision, opened=opened, closed=closed) != expected:
+        raise PersistenceIntegrityError("record change proof mismatch")
+
+
+def _stage(conn: Connection[Any], step: int, payload: dict[str, Any]) -> _Versions:
     if payload.keys() != _KEYS.keys():
         raise PersistenceIntegrityError("unrecognized native graph fields")
     conn.execute("TRUNCATE pg_temp.dm_incoming")
-    total = 0
+    versions: _Versions = {}
     with conn.cursor().copy("COPY pg_temp.dm_incoming FROM STDIN") as stream:
         for kind, key in _KEYS.items():
             records = payload[kind]
@@ -113,8 +179,10 @@ def _stage(conn: Connection[Any], step: int, payload: dict[str, Any]) -> int:
             ids = [r[key] for r in records]
             ordered = ids == sorted(ids)
             for i, record in enumerate(records):
-                stream.write_row((kind, ids[i], None if ordered else i, canonical_json(record)))
-            total += len(ids)
+                position = None if ordered else i
+                body = canonical_json(record)
+                stream.write_row((kind, ids[i], position, body))
+                versions[kind, ids[i]] = (position, sha256_text(body))
     # jsonb equality merges 1 with 1.0, but their canonical fingerprints differ.
     conn.execute(
         """
@@ -140,7 +208,7 @@ def _stage(conn: Connection[Any], step: int, payload: dict[str, Any]) -> int:
         """,
         (step,),
     )
-    return total
+    return versions
 
 
 def _export(conn: Connection[Any], step: int) -> dict[str, list[Any]]:
@@ -168,6 +236,8 @@ def rehearse_history(database: PostgresDatabase, *, space_id: str) -> HistoryReh
         _create_tables(conn)
         retired: set[int] = set()
         total = 0
+        previous: _Versions = {}
+        proofs: dict[int, _ChangeProof] = {}
         for step, rid in enumerate(ids):
             stored = _read_revision(conn, space_id, rid)
             if stored is None:
@@ -177,6 +247,7 @@ def rehearse_history(database: PostgresDatabase, *, space_id: str) -> HistoryReh
                     raise PersistenceIntegrityError("unavailable revision or retired head")
                 _load_graph(conn, space_id, rid)  # Verify the residual digest only.
                 retired.add(step)
+                previous = {}
                 conn.execute(
                     "UPDATE pg_temp.dm_versions SET end_at=%s WHERE end_at IS NULL", (step,)
                 )
@@ -188,18 +259,29 @@ def rehearse_history(database: PostgresDatabase, *, space_id: str) -> HistoryReh
                     payload, graph_schema=stored.revision.graph_schema
                 ),
             )
-            total += _stage(conn, step, payload)
+            current = _stage(conn, step, payload)
+            total += len(current)
+            # The first survivor after a gap is a fresh import. Never claim
+            # to verify a change against unavailable parent content.
+            if step - 1 not in retired:
+                proofs[step] = _expected(stored.revision, previous, current)
+            previous = current
 
+        # Autovacuum cannot collect statistics for session-local tables.
+        conn.execute("ANALYZE pg_temp.dm_versions")
         # Revisit earlier revisions after later edits. Checking only each current
         # head as we import would miss damage to closed intervals.
         for step, rid in enumerate(ids):
-            exported = _export(conn, step)
             if step in retired:
-                if any(exported.values()):
+                if any(_export(conn, step).values()):
                     raise PersistenceIntegrityError("record interval spans retired history")
                 continue
             original = _read_revision(conn, space_id, rid)
-            if original is None or canonical_json(exported) != original._payload_json:
+            if original is None:
+                raise PersistenceIntegrityError("missing retained revision")
+            if step in proofs:
+                _verify_change(conn, step, original.revision, proofs[step])
+            if canonical_json(_export(conn, step)) != original._payload_json:
                 raise PersistenceIntegrityError("historical canonical export mismatch")
         counts = conn.execute("SELECT count(*) AS n FROM pg_temp.dm_versions").fetchone()
         if counts is None:
