@@ -173,16 +173,15 @@ def test_empty_graph_still_requires_complete_snapshot_state(copy_db):
     with db.transaction() as conn:
         _restore(conn, **pin)
     assert _saved(db) == before
-    with db.transaction() as conn:
-        conn.execute(
-            "UPDATE dungeonmind.knowledge_revisions SET graph_payload=NULL WHERE revision_id=%s",
-            (first.revision.revision_id,),
-        )
-    partial = _saved(db)
     for action in (_convert, _restore):
         with (
             pytest.raises(PersistenceIntegrityError, match="unexpected snapshot state"),
             db.transaction() as conn,
         ):
+            conn.execute(
+                """UPDATE dungeonmind.knowledge_revisions SET graph_payload=NULL
+                   WHERE revision_id=%s""",
+                (first.revision.revision_id,),
+            )
             action(conn, **pin)
-    assert _saved(db) == partial
+        assert _saved(db) == before

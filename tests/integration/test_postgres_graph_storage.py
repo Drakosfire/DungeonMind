@@ -26,8 +26,8 @@ def _snapshot(space):
     return dict(space_id=space, space_key=sha256_text(space), record_backed=False)
 
 
-def _migration(conn, monkeypatch):
-    path = Path(__file__).parents[2] / "migrations" / "versions" / "0036_graph_storage.py"
+def _migration(conn, monkeypatch, name="0036_graph_storage"):
+    path = Path(__file__).parents[2] / "migrations" / "versions" / f"{name}.py"
     migration = runpy.run_path(str(path))
     monkeypatch.setattr(migration["op"], "execute", conn.execute)
     return migration
@@ -37,9 +37,12 @@ def test_backfill_and_snapshot_world_removal_preserve_other_spaces(pg, monkeypat
     _graph(pg)
     with pg.database.transaction() as conn:
         migration = _migration(conn, monkeypatch)
+        binding = _migration(conn, monkeypatch, "0037_revision_storage")
+        binding["downgrade"]()
         migration["downgrade"]()
         conn.execute("INSERT INTO dungeonmind.knowledge_spaces VALUES ('other',now())")
         migration["upgrade"]()
+        binding["upgrade"]()
         assert _registrations(conn) == [_snapshot(s) for s in sorted([SPACE, "other"])]
     host = Host(pg)
     preview = host.api.preview(request=host.request())
