@@ -1,4 +1,4 @@
-"""Read-only graph closure for permanent entity and assertion deletion."""
+"""Read-only graph and source audit for permanent deletion."""
 
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ class RetirementPlan:
     versions: tuple[tuple[str, str, int], ...]
     # A surviving payload is never readable under the retired ID.
     residuals: tuple[tuple[str, str], ...]
+    # A World purge removes headers outright, leaving no residual graphs.
+    world_revisions: tuple[str, ...] = ()
 
 
 def _matching_versions(
@@ -181,9 +183,9 @@ def plan_record_retirement(
 def _audit_impact(
     conn: Connection[Any], request: DeletionRequest, *, lock_sources: bool
 ) -> RetirementPlan:
-    # PDF removal does not retire graph rows. Authenticate the complete
-    # history before relying on the separate interval dependency query.
-    pdf = request.target_kind == "pdf_revision"
+    # PDF and World removal require the same history audit, but neither
+    # rewrites the graph to leave a residual at an affected revision.
+    partial = request.target_kind in ("entity", "assertion")
     space = request.space_id
     positions = _lineage(conn, space)
     head_id = positions[-1][1]
@@ -197,12 +199,12 @@ def _audit_impact(
             (space,),
         )
     }
-    selected = [] if pdf else _matching_versions(conn, request)
+    selected = _matching_versions(conn, request) if partial else []
     residuals: list[tuple[str, str]] = []
     seen: set[tuple[str, str, int]] = set()
     for step, rid in positions:
         graph, _ = _graph_at(conn, space, step, rid, retired)
-        if pdf:
+        if not partial:
             continue
         kept = survivors(graph, request)
         expected = {(kind, item[key]) for kind, key in _KEYS.items() for item in graph[kind]} - {
@@ -232,7 +234,11 @@ def _audit_impact(
     if len(seen) != len(selected):
         raise PersistenceIntegrityError("unaccounted retirement interval")
     return RetirementPlan(
-        space, canonical_sha256(request.wire()), tuple(sorted(seen)), tuple(residuals)
+        space,
+        canonical_sha256(request.wire()),
+        tuple(sorted(seen)),
+        tuple(residuals),
+        tuple(rid for _, rid in positions) if request.target_kind == "world" else (),
     )
 
 
@@ -248,7 +254,7 @@ def record_deletion_parent(
 ) -> RecordDeletionParent:
     """Use after scope, ownership and expected head checks under the normal deletion locks."""
     if (
-        request.target_kind not in ("entity", "assertion", "pdf_revision")
+        request.target_kind not in ("entity", "assertion", "pdf_revision", "world")
         or not request.expected_revision_id
     ):
         raise DeletionRefused("unsupported_target")
