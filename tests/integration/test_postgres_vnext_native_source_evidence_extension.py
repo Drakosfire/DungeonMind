@@ -574,7 +574,7 @@ def test_populated_extension_authority_refuses_downgrade(pg):
             conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()[
                 "version_num"
             ]
-            == "0032_record_proofs"
+            == "0033_admission_spans"
         )
 
 
