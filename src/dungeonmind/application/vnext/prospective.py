@@ -174,6 +174,32 @@ def resolve_prospective_contribution(
     parent: ParsedKnowledgeRevision,
 ) -> ResolvedProspectiveContribution:
     """Resolve prospective syntax into one ordinary canonical contribution."""
+    return _resolve_prospective_contribution(
+        prospective_contribution=prospective_contribution,
+        dispositions=dispositions,
+        publication_id=publication_id,
+        publication=publication,
+        parent=parent,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ProspectiveMembership:
+    space_id: str
+    revision_id: str
+    entities_by_id: frozenset[str]
+    assertions_by_id: frozenset[str]
+
+
+def _resolve_prospective_contribution(
+    *,
+    prospective_contribution: ProspectiveKnowledgeContribution | ProspectiveKnowledgeContributionV2,
+    dispositions: Sequence[ContributionDisposition],
+    publication_id: str,
+    publication: GovernedPublicationIdentity,
+    parent: ParsedKnowledgeRevision | _ProspectiveMembership,
+) -> ResolvedProspectiveContribution:
+    """Resolve prospective syntax into one ordinary canonical contribution."""
     if prospective_contribution.space_id != parent.space_id:
         _fail("contribution_space_mismatch")
     if publication.expected_parent_revision_id != parent.revision_id:
