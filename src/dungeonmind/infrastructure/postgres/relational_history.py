@@ -36,13 +36,14 @@ class HistoryRehearsal:
     record_versions: int
 
 
-def _lineage(conn: Connection[Any], space_id: str) -> list[str]:
+def _lineage(conn: Connection[Any], space_id: str) -> list[tuple[int, str]]:
     head = _read_head(conn, space_id)
     if head is None:
         raise PersistenceIntegrityError("no published head for history conversion")
     events = conn.execute(
         """
-        SELECT e.event_kind, e.previous_revision_id, e.target_revision_id, r.parent_revision_id
+        SELECT e.event_id, e.event_kind, e.previous_revision_id, e.target_revision_id,
+               r.parent_revision_id
         FROM dungeonmind.knowledge_head_events e
         JOIN dungeonmind.knowledge_revisions r
           ON r.space_id=e.space_id AND r.revision_id=e.target_revision_id
@@ -51,7 +52,7 @@ def _lineage(conn: Connection[Any], space_id: str) -> list[str]:
         (space_id,),
     )
     previous = None
-    ids: list[str] = []
+    positions: list[tuple[int, str]] = []
     for event in events:
         if (
             event["event_kind"] != "publish"
@@ -60,19 +61,19 @@ def _lineage(conn: Connection[Any], space_id: str) -> list[str]:
         ):
             raise PersistenceIntegrityError("nonlinear publication history")
         previous = event["target_revision_id"]
-        ids.append(previous)
+        positions.append((event["event_id"], previous))
     count = conn.execute(
         "SELECT count(*) AS n FROM dungeonmind.knowledge_revisions WHERE space_id=%s",
         (space_id,),
     ).fetchone()
     if (
         count is None
-        or len(ids) != count["n"]
-        or len(set(ids)) != len(ids)
+        or len(positions) != count["n"]
+        or len({rid for _, rid in positions}) != len(positions)
         or previous != head.head_revision_id
     ):
         raise PersistenceIntegrityError("publication history coverage or head mismatch")
-    return ids
+    return positions
 
 
 def _create_tables(conn: Connection[Any]) -> None:
@@ -232,22 +233,22 @@ def rehearse_history(database: PostgresDatabase, *, space_id: str) -> HistoryReh
     """Verify every retained export after all version intervals have been closed."""
     with database.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        ids = _lineage(conn, space_id)
+        positions = _lineage(conn, space_id)
         _create_tables(conn)
         retired: set[int] = set()
         total = 0
-        previous: _Versions = {}
+        previous: _Versions | None = {}
         proofs: dict[int, _ChangeProof] = {}
-        for step, rid in enumerate(ids):
+        for step, rid in positions:
             stored = _read_revision(conn, space_id, rid)
             if stored is None:
-                if step == len(ids) - 1 or not _read_revision_header(
+                if step == positions[-1][0] or not _read_revision_header(
                     conn, space_id, rid, retired_only=True
                 ):
                     raise PersistenceIntegrityError("unavailable revision or retired head")
                 _load_graph(conn, space_id, rid)  # Verify the residual digest only.
                 retired.add(step)
-                previous = {}
+                previous = None
                 conn.execute(
                     "UPDATE pg_temp.dm_versions SET end_at=%s WHERE end_at IS NULL", (step,)
                 )
@@ -263,7 +264,7 @@ def rehearse_history(database: PostgresDatabase, *, space_id: str) -> HistoryReh
             total += len(current)
             # The first survivor after a gap is a fresh import. Never claim
             # to verify a change against unavailable parent content.
-            if step - 1 not in retired:
+            if previous is not None:
                 proofs[step] = _expected(stored.revision, previous, current)
             previous = current
 
@@ -271,7 +272,7 @@ def rehearse_history(database: PostgresDatabase, *, space_id: str) -> HistoryReh
         conn.execute("ANALYZE pg_temp.dm_versions")
         # Revisit earlier revisions after later edits. Checking only each current
         # head as we import would miss damage to closed intervals.
-        for step, rid in enumerate(ids):
+        for step, rid in positions:
             if step in retired:
                 if any(_export(conn, step).values()):
                     raise PersistenceIntegrityError("record interval spans retired history")
@@ -286,4 +287,4 @@ def rehearse_history(database: PostgresDatabase, *, space_id: str) -> HistoryReh
         counts = conn.execute("SELECT count(*) AS n FROM pg_temp.dm_versions").fetchone()
         if counts is None:
             raise PersistenceIntegrityError("missing history version count")
-        return HistoryRehearsal(len(ids) - len(retired), len(retired), total, counts["n"])
+        return HistoryRehearsal(len(positions) - len(retired), len(retired), total, counts["n"])

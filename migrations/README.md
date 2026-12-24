@@ -5,6 +5,28 @@ owner manages PostgreSQL roles, backup, restore, and rollout under
 [ADR-0002](../Docs/Decisions/ADR-0002-persistence-lifecycle-ownership.md).
 [Local development](../README.md#development) uses a disposable cluster.
 
+## Native revision positions in 0030
+
+Use PostgreSQL 15 or later for `UNIQUE NULLS NOT DISTINCT`. The development
+cluster uses PostgreSQL 16. Schedule a writer pause for this transactional
+migration. It locks the three native publication tables for verification
+and takes an exclusive lock on the event table to create the keys.
+
+Before applying, verify a backup and rehearse the upgrade on an isolated copy.
+The check compares ordered event links, parent columns, revision coverage and
+the current head in each space. Retired ancestors retain their positions.
+Missing events, rollback events, forks and retired heads stop the upgrade.
+Investigate an inconsistent copy before proceeding. Do not renumber history.
+Downgrading to 0029 removes the three keys and leaves existing rows intact.
+
+The existing event ID orders revisions within a space. IDs can have gaps after
+a concurrent publication in another space or a rolled-back transaction. Use
+the previous revision link to resolve the parent. The new keys support exact
+lookup by revision and by space and position. They permit only one root and
+one successor per parent in that space. Existing publication code still owns
+expected-parent validation, append order, receipt creation and head advance.
+This migration stores no additional graph payloads.
+
 ## Native writer compatibility through 0027
 
 The receipt guard in 0026 runs on ordinary World creation, publication and

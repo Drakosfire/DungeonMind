@@ -88,16 +88,27 @@ def test_schema_migration_and_rollback_preserve_receipts_and_other_space(pg):
     assert repo.get_revision(SPACE, unrelated.revision.revision_id) == unrelated
 
 
-def test_retirement_cuts_history_without_erasing_survivor_or_resurrecting_content(pg):
+def test_retirement_cuts_history_without_resurrecting_content(pg, monkeypatch):
     repo = PostgresKnowledgeRevisionRepository(pg.database)
     graph = genesis_command().graph_payload
-    _publish(repo, graph)
+    first = _publish(repo, graph)
     graph["entities"].append({"schema_version": "dm_entity_v1", "entity_id": "ent:bob"})
     retired = _publish(repo, graph)
+    repo.publish_revision(genesis_command().model_copy(update={"space_id": "space:other"}))
     host = Host(pg)
     preview = host.api.preview(request=host.request("entity", "ent:bob"))
     host.api.confirm(**host.fence(preview), confirmed=True)
+    verified = []
+    verify = history._verify_change
+
+    def record(conn, step, revision, expected):
+        verified.append(revision.revision_id)
+        verify(conn, step, revision, expected)
+
+    monkeypatch.setattr(history, "_verify_change", record)
     result = history.rehearse_history(pg.database, space_id=SPACE)
+    # The next available revision has an unavailable parent despite the gap in event IDs.
+    assert verified == [first.revision.revision_id]
     assert result == history.HistoryRehearsal(2, 1, 6, 6)
     assert repo.get_revision(SPACE, retired.revision.revision_id) is None
     with pg.database.transaction() as conn:
@@ -226,3 +237,32 @@ def test_indexed_change_read_retrieves_only_one_new_record(pg):
         print("\n".join(row["QUERY PLAN"] for row in plan))
         rows = conn.execute(history._ENDPOINTS, (1, 2, 1, 1)).fetchall()
         assert [(row["opened"], row["record_id"]) for row in rows] == [(True, "ent:00")]
+
+
+def test_positions_are_scoped_unique_and_follow_real_event_order(pg):
+    from psycopg.errors import UniqueViolation
+
+    repo = PostgresKnowledgeRevisionRepository(pg.database)
+    graph = genesis_command().graph_payload
+    first = _publish(repo, graph)
+    repo.publish_revision(genesis_command().model_copy(update={"space_id": "space:other"}))
+    second = _publish(repo, graph)
+    third = _publish(repo, graph)
+    with pg.database.connect() as conn:
+        positions = history._lineage(conn, SPACE)
+        assert positions[1][0] > positions[0][0] + 1
+        assert [rid for _, rid in positions] == [
+            row.revision.revision_id for row in (first, second, third)
+        ]
+        for column, value, constraint in (
+            ("target_revision_id", first.revision.revision_id, "native_position_per_revision"),
+            ("previous_revision_id", first.revision.revision_id, "native_position_per_parent"),
+            ("previous_revision_id", None, "native_position_per_parent"),
+        ):
+            with pytest.raises(UniqueViolation) as error, conn.transaction():
+                conn.execute(
+                    f"UPDATE dungeonmind.knowledge_head_events SET {column}=%s WHERE event_id=%s",
+                    (value, positions[2][0]),
+                )
+            assert error.value.diag.constraint_name == constraint
+    assert history.rehearse_history(pg.database, space_id=SPACE).retained_revisions == 3

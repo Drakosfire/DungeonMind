@@ -91,7 +91,7 @@ def test_vector_extension_and_schema_tables(db) -> None:
 
         version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
         assert version is not None
-        assert version["version_num"] == "0029_deletion_decision"
+        assert version["version_num"] == "0030_native_revision_positions"
 
         constraints = conn.execute(
             """
@@ -281,7 +281,7 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
         database = PostgresDatabase(target)
         with database.connect() as conn:
             version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
-            assert version["version_num"] == "0029_deletion_decision"
+            assert version["version_num"] == "0030_native_revision_positions"
             tables = conn.execute(
                 """
                 SELECT COUNT(*) AS n
@@ -362,6 +362,7 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
             """).fetchone() == dict(n=2)
             assert _state(conn, "live") == dict(live=True, retired=False, claim=False)
             assert _state(conn, "retired") == dict(live=False, retired=True, claim=True)
+        _roundtrip_native_positions(database, migrate)
         result = migrate("downgrade", "0027_deletion_guard_owner")
         assert result.returncode != 0 and "cannot downgrade permanent deletion" in result.stderr
     finally:
@@ -375,3 +376,54 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
                 (dbname,),
             )
             conn.execute(f'DROP DATABASE IF EXISTS "{dbname}"')
+
+
+def _roundtrip_native_positions(database, migrate):
+    from dungeonmind.infrastructure.postgres.relational_history import _lineage, rehearse_history
+    from dungeonmind.infrastructure.postgres.vnext_knowledge import (
+        PostgresKnowledgeRevisionRepository,
+    )
+    from tests.unit.test_vnext_cas_publication import SPACE, genesis_command
+
+    result = migrate("downgrade", "0029_deletion_decision")
+    assert result.returncode == 0, result.stderr
+    repo = PostgresKnowledgeRevisionRepository(database)
+    first = repo.publish_revision(genesis_command())
+    repo.publish_revision(genesis_command().model_copy(update={"space_id": "space:other"}))
+    rid = first.revision.revision_id
+    second = repo.publish_revision(
+        genesis_command(parent_revision_id=rid, expected_parent_revision_id=rid)
+    )
+    with database.connect() as conn:
+        positions = _lineage(conn, SPACE)
+        assert positions[1][0] > positions[0][0] + 1
+        assert [item[1] for item in positions] == [rid, second.revision.revision_id]
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_head_events SET previous_revision_id=NULL "
+            "WHERE event_id=%s",
+            (positions[1][0],),
+        )
+    result = migrate("upgrade", "head")
+    assert result.returncode != 0 and "native publication history" in result.stderr
+    with database.connect() as conn:
+        assert conn.execute("""
+            SELECT version_num, to_regclass('dungeonmind.native_space_position') AS position
+            FROM dungeonmind.alembic_version
+        """).fetchone() == dict(version_num="0029_deletion_decision", position=None)
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_head_events SET previous_revision_id=%s "
+            "WHERE event_id=%s",
+            (rid, positions[1][0]),
+        )
+    for args in (
+        ("upgrade", "head"),
+        ("downgrade", "0029_deletion_decision"),
+        ("upgrade", "head"),
+    ):
+        result = migrate(*args)
+        assert result.returncode == 0, result.stderr
+        with database.connect() as conn:
+            assert _lineage(conn, SPACE) == positions
+        assert repo.get_revision(SPACE, rid) == first
+        assert repo.get_revision(SPACE, second.revision.revision_id) == second
+        assert rehearse_history(database, space_id=SPACE).retained_revisions == 2
