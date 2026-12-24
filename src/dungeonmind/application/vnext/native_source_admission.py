@@ -20,7 +20,7 @@ from dungeonmind.contracts.vnext.domain import (
     SemanticProfileDescriptorV2,
     SemanticProfileDescriptorV3,
 )
-from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
+from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision, PublishKnowledgeRevisionCommand
 from dungeonmind.contracts.vnext.native_source import (
     NATIVE_TEXT_BODY_STORAGE,
     NativeSourceAdmissionReceiptV1,
@@ -40,6 +40,7 @@ from dungeonmind.domain.errors import (
 from .authority import revision_from_command
 from .builder import (
     NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    DecodedKnowledgeContent,
     _parse_revision_identity,
     build_parsed_knowledge_revision,
 )
@@ -323,21 +324,61 @@ def build_native_source_write_parts(
     )
 
 
-def validate_native_source_write(
+@dataclass(frozen=True, slots=True)
+class NativeSourceAppend:
+    """One evidence-only change. The parent header supplies all inherited pins."""
+
+    parent: KnowledgeRevision
+    request: NativeTextSourceAdmissionV1
+    parts: NativeSourceWriteParts
+
+
+def plan_native_source_append(
     *,
+    parent: KnowledgeRevision,
     request: NativeTextSourceAdmissionV1,
-    command: PublishKnowledgeRevisionCommand,
-    command_sha256: str,
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
-    source_artifact: SourceArtifactV3,
-    source_revision: SourceRevisionV2,
-    body_bytes: bytes,
-    span_proofs: Sequence[NativeUtf8SpanProofV1],
-    parent: StoredKnowledgeRevision,
-) -> NativeSourceWriteParts:
-    """Recompute every durable binding at both application and repository edges."""
+) -> NativeSourceAppend:
+    """Resolve source bytes and evidence from a verified header, without graph access.
+
+    The writer still checks evidence ID absence, current authority and expected
+    head under its publication lock. A plan alone cannot establish any of these.
+    """
+    request = NativeTextSourceAdmissionV1.model_validate(request.model_dump(mode="json"))
+    parent = parent.model_copy(deep=True)
+    if parent.space_id != request.space_id:
+        _fail("parent_space_mismatch")
+    if parent.revision_id != request.expected_parent_revision_id:
+        _fail("parent_revision_mismatch")
+    if parent.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}:
+        _fail("graph_schema_not_native")
+    if _descriptor_refs(domain_contract, semantic_profile) != (
+        parent.domain_contract_ref, parent.semantic_profile_ref,
+    ):
+        _fail("descriptor_snapshot_mismatch")
+
     parts = build_native_source_write_parts(request=request)
+    if len({item.evidence_ref_id for item in parts.evidence}) != len(parts.evidence):
+        _fail("allocated_evidence_collision")
+    declared_source_schemas = frozenset(domain_contract.source_annotation_schemas)
+    if not _metadata_declared(parts.artifact.domain_metadata, declared=declared_source_schemas):
+        _fail("artifact_source_annotation_undeclared")
+    if not _visibility_declared(
+        parts.artifact, declared=frozenset(domain_contract.visibility_labels)
+    ):
+        _fail("artifact_visibility_undeclared")
+    for item in parts.evidence:
+        if not _metadata_declared(item.domain_metadata, declared=declared_source_schemas):
+            _fail("evidence_source_annotation_undeclared")
+
+    return NativeSourceAppend(parent=parent, request=request, parts=parts)
+
+
+def _validate_snapshot_envelope(
+    append: NativeSourceAppend, command: PublishKnowledgeRevisionCommand
+) -> None:
+    request, parent = append.request, append.parent
     if command.space_id != request.space_id:
         _fail("command_space_mismatch")
     if (
@@ -351,33 +392,36 @@ def validate_native_source_write(
         _fail("created_at_mismatch")
     if command.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}:
         _fail("graph_schema_not_native")
-    if parent.revision.space_id != request.space_id:
-        _fail("parent_space_mismatch")
-    if parent.revision.revision_id != request.expected_parent_revision_id:
-        _fail("parent_revision_mismatch")
-    if parent.revision.graph_schema != command.graph_schema:
+    if parent.graph_schema != command.graph_schema:
         _fail("parent_graph_schema_not_native")
-    domain_ref, profile_ref = _descriptor_refs(domain_contract, semantic_profile)
-    if command.domain_contract_ref != parent.revision.domain_contract_ref or (
-        command.semantic_profile_ref != parent.revision.semantic_profile_ref
+    if command.domain_contract_ref != parent.domain_contract_ref or (
+        command.semantic_profile_ref != parent.semantic_profile_ref
     ):
         _fail("child_descriptor_ref_drift")
-    if command.domain_contract_ref != domain_ref or command.semantic_profile_ref != profile_ref:
-        _fail("descriptor_snapshot_mismatch")
-    if command.migration_origin_ref != parent.revision.migration_origin_ref:
+    if command.migration_origin_ref != parent.migration_origin_ref:
         _fail("migration_origin_drift")
 
-    declared_source_schemas = frozenset(domain_contract.source_annotation_schemas)
-    if not _metadata_declared(parts.artifact.domain_metadata, declared=declared_source_schemas):
-        _fail("artifact_source_annotation_undeclared")
-    if not _visibility_declared(
-        parts.artifact, declared=frozenset(domain_contract.visibility_labels)
-    ):
-        _fail("artifact_visibility_undeclared")
-    for item in parts.evidence:
-        if not _metadata_declared(item.domain_metadata, declared=declared_source_schemas):
-            _fail("evidence_source_annotation_undeclared")
 
+def validate_native_source_write(
+    *,
+    request: NativeTextSourceAdmissionV1,
+    command: PublishKnowledgeRevisionCommand,
+    command_sha256: str,
+    domain_contract: DomainContractDescriptor,
+    semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
+    source_artifact: SourceArtifactV3,
+    source_revision: SourceRevisionV2,
+    body_bytes: bytes,
+    span_proofs: Sequence[NativeUtf8SpanProofV1],
+    parent: StoredKnowledgeRevision,
+) -> NativeSourceWriteParts:
+    """Recompute the plan and the snapshot bindings against the repository parent."""
+    append = plan_native_source_append(
+        parent=parent.revision, request=request,
+        domain_contract=domain_contract, semantic_profile=semantic_profile,
+    )
+    _validate_snapshot_envelope(append, command)
+    parts = append.parts
     if source_artifact != parts.artifact:
         _fail("source_artifact_binding_mismatch")
     if source_revision != parts.revision:
@@ -404,6 +448,15 @@ def validate_native_source_write(
         )
     except Exception:
         _fail("native_payload_invalid")
+    _validate_snapshot_change(parent_content, child_content, parts)
+    return parts
+
+
+def _validate_snapshot_change(
+    parent_content: DecodedKnowledgeContent,
+    child_content: DecodedKnowledgeContent,
+    parts: NativeSourceWriteParts,
+) -> None:
     if {item.entity_id: item for item in child_content.entities} != {
         item.entity_id: item for item in parent_content.entities
     }:
@@ -421,50 +474,40 @@ def validate_native_source_write(
     child_evidence = {item.evidence_ref_id: item for item in child_content.evidence}
     if len(parent_evidence) != len(parent_content.evidence):
         _fail("parent_evidence_duplicate")
-    if len(expected_evidence) != len(parts.evidence):
-        _fail("allocated_evidence_collision")
     if set(parent_evidence) & set(expected_evidence):
         _fail("allocated_evidence_present_in_parent")
     if child_evidence != parent_evidence | expected_evidence:
         _fail("child_evidence_membership_mismatch")
-    return parts
 
 
-def _build_command(
-    *,
-    request: NativeTextSourceAdmissionV1,
-    parent: StoredKnowledgeRevision,
-    parts: NativeSourceWriteParts,
-    domain_contract: DomainContractDescriptor,
-    semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
+def _snapshot_command(
+    append: NativeSourceAppend, parent_content: DecodedKnowledgeContent
 ) -> PublishKnowledgeRevisionCommand:
-    parent_content = decode_native_graph_payload(
-        parent.graph_payload, graph_schema=parent.revision.graph_schema,
-    )
+    """Project an evidence append into the existing full-snapshot wire format."""
+    request, parent = append.request, append.parent
     entities = {item.entity_id: item for item in parent_content.entities}
     assertions = {item.assertion_id: item for item in parent_content.assertions}
     aliases = {item.alias_id: item for item in parent_content.aliases}
     evidence = {item.evidence_ref_id: item for item in parent_content.evidence}
-    for item in parts.evidence:
+    for item in append.parts.evidence:
         if item.evidence_ref_id in evidence:
             _fail("allocated_evidence_present_in_parent")
         evidence[item.evidence_ref_id] = item
-    domain_ref, profile_ref = _descriptor_refs(domain_contract, semantic_profile)
     return PublishKnowledgeRevisionCommand(
         space_id=request.space_id,
         parent_revision_id=request.expected_parent_revision_id,
         expected_parent_revision_id=request.expected_parent_revision_id,
         operation_ids=[request.admission_id],
-        graph_schema=parent.revision.graph_schema,
+        graph_schema=parent.graph_schema,
         graph_payload=encode_native_graph_payload(
             entities=entities,
             assertions=assertions,
             aliases=aliases,
             evidence=evidence,
         ),
-        domain_contract_ref=domain_ref,
-        semantic_profile_ref=profile_ref,
-        migration_origin_ref=parent.revision.migration_origin_ref,
+        domain_contract_ref=parent.domain_contract_ref,
+        semantic_profile_ref=parent.semantic_profile_ref,
+        migration_origin_ref=parent.migration_origin_ref,
         created_at=request.created_at,
     )
 
@@ -569,25 +612,43 @@ def publish_native_text_source_evidence(
     if parent is None:
         raise NativeTextSourceAdmissionIntegrityError("expected_parent_missing")
 
-    parts = build_native_source_write_parts(request=request)
-    command = _build_command(
-        request=request,
-        parent=parent,
-        parts=parts,
-        domain_contract=domain_snapshot,
-        semantic_profile=profile_snapshot,
+    try:
+        append = plan_native_source_append(
+            parent=parent.revision,
+            request=request,
+            domain_contract=domain_snapshot,
+            semantic_profile=profile_snapshot,
+        )
+    except NativeTextSourceAdmissionIntegrityError as exc:
+        # Before planning was separated these checks followed the receipt
+        # lookup. An already-bound ID with different pins or declarations
+        # remains a conflict, including after later publications.
+        if exc.reason in {
+            "descriptor_snapshot_mismatch",
+            "artifact_visibility_undeclared",
+            "artifact_source_annotation_undeclared",
+            "evidence_source_annotation_undeclared",
+        } and repository.get_native_source_admission_receipt(
+            request.space_id, request.admission_id
+        ) is not None:
+            raise KnowledgePublicationIdempotencyConflictError(
+                space_id=request.space_id, publication_id=request.admission_id
+            ) from exc
+        raise
+    parts = append.parts
+    parent_content = decode_native_graph_payload(
+        parent.graph_payload, graph_schema=parent.revision.graph_schema,
+    )
+    command = _snapshot_command(append, parent_content)
+    _validate_snapshot_envelope(append, command)
+    child_content = decode_native_graph_payload(
+        command.graph_payload, graph_schema=command.graph_schema,
     )
     parsed_parent = build_parsed_knowledge_revision(
-        revision=parent.revision,
-        decoded_content=decode_native_graph_payload(
-            parent.graph_payload, graph_schema=parent.revision.graph_schema,
-        ),
+        revision=parent.revision, decoded_content=parent_content,
     )
     parsed_child = build_parsed_knowledge_revision(
-        revision=revision_from_command(command),
-        decoded_content=decode_native_graph_payload(
-            command.graph_payload, graph_schema=command.graph_schema,
-        ),
+        revision=revision_from_command(command), decoded_content=child_content,
     )
     if (
         parsed_child.entities_by_id != parsed_parent.entities_by_id
@@ -595,6 +656,10 @@ def publish_native_text_source_evidence(
         or parsed_child.aliases_by_id != parsed_parent.aliases_by_id
     ):
         raise NativeTextSourceAdmissionIntegrityError("child_changed_non_evidence_content")
+    # Both snapshots belong to this invocation. The repository independently
+    # reconstructs the plan and checks its own locked parent.
+    _validate_snapshot_change(parent_content, child_content, parts)
+    del parsed_parent, parent_content, child_content
     command_sha = native_source_command_sha256(
         request=request,
         command=command,
@@ -631,18 +696,6 @@ def publish_native_text_source_evidence(
             expected_parent_revision_id=request.expected_parent_revision_id,
             actual_head_revision_id=actual_head_id,
         )
-    validate_native_source_write(
-        request=request,
-        command=command,
-        command_sha256=command_sha,
-        domain_contract=domain_snapshot,
-        semantic_profile=profile_snapshot,
-        source_artifact=parts.artifact,
-        source_revision=parts.revision,
-        body_bytes=parts.body_bytes,
-        span_proofs=parts.span_proofs,
-        parent=parent,
-    )
     try:
         receipt = repository.publish_native_text_source_evidence(
             request=request,
