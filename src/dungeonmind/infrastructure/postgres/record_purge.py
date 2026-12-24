@@ -29,21 +29,26 @@ def _retired(conn: Connection[Any], space: str) -> dict[str, str]:
     }
 
 
-def _require_guards(conn: Connection[Any]) -> None:
-    row = conn.execute("""
+def require_receipt_guards(conn: Connection[Any], *, pdf: bool) -> None:
+    guard = "check_record_pdf_receipt" if pdf else "check_checkpoint_receipt"
+    kind = "PDF" if pdf else "checkpoint"
+    row = conn.execute(
+        """
         SELECT count(*) AS enabled FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
         WHERE t.tgrelid='dungeonmind.knowledge_deletion_receipts'::regclass
           AND t.tgtype=5 AND t.tgenabled IN ('O','A') AND t.tgqual IS NOT NULL
           AND current_setting('session_replication_role')<>'replica' AND (
-            (t.tgname='check_checkpoint_receipt' AND NOT p.prosecdef
-             AND t.tgfoid='dungeonmind.check_checkpoint_receipt()'::regprocedure
+            (t.tgname=%s AND NOT p.prosecdef
+             AND t.tgfoid=to_regprocedure(%s)
              AND has_function_privilege(current_user,p.oid,'EXECUTE'))
             OR (t.tgname='discard_record_import' AND p.prosecdef
              AND p.proowner='dungeonmind_deletion_guard'::regrole
              AND t.tgfoid='dungeonmind.discard_record_import()'::regprocedure))
-    """).fetchone()
+    """,
+        (guard, f"dungeonmind.{guard}()"),
+    ).fetchone()
     if not row or row["enabled"] != 2:
-        raise PersistenceIntegrityError("checkpoint receipt guards unavailable")
+        raise PersistenceIntegrityError(f"{kind} receipt guards unavailable")
 
 
 def publish_checkpoint(
@@ -53,7 +58,7 @@ def publish_checkpoint(
     pending: DeletionReceipt,
 ) -> StoredKnowledgeRevision:
     """The host has authorized and replanned under the epoch and space locks."""
-    _require_guards(conn)
+    require_receipt_guards(conn, pdf=False)
     impact = parent.impact
     space = request.space_id
     if (
