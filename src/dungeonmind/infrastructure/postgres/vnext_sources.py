@@ -12,6 +12,7 @@ from psycopg import Connection, sql
 from psycopg.types.json import Jsonb
 
 from dungeonmind.application.vnext.native_source_admission import (
+    NativeSourceWriteParts,
     build_native_pdf_source_records,
     native_source_command_sha256,
     validate_native_pdf_body,
@@ -47,6 +48,7 @@ from dungeonmind.contracts.vnext.native_source import (
     MAX_NATIVE_TEXT_PASSAGE_WAVES,
     GovernedNativeSourceEvidenceExtensionReceiptV1,
     NativeSourceAdmissionReceiptV1,
+    NativeSourceAdmissionReceiptV2,
     NativeSourceEvidenceExtensionReceiptV1,
     NativeSourceEvidenceExtensionV1,
     NativeTextSourceAdmissionBindingV1,
@@ -102,7 +104,7 @@ def _record_fingerprint(
     body_sha256: str,
     proofs: Sequence[NativeUtf8SpanProofV1],
     origin: NativeTextSourceOriginV1 | None,
-    receipt: NativeSourceAdmissionReceiptV1,
+    receipt: NativeSourceAdmissionReceiptV1 | NativeSourceAdmissionReceiptV2,
 ) -> str:
     return canonical_sha256(
         {
@@ -433,6 +435,34 @@ def _read_native_record(
         return None
     span_rows = _read_native_span_rows(conn, space_id, admission_id)
     return _verify_native_record(row, span_rows, space_id, admission_id, include_body=include_body)
+
+
+def _store_admission_spans(
+    conn: Connection[Any], request: NativeTextSourceAdmissionV1, parts: NativeSourceWriteParts
+) -> None:
+    for proof in parts.span_proofs:
+        conn.execute(
+            sql.SQL(
+                """
+                INSERT INTO {}.knowledge_native_source_spans (
+                    span_id, evidence_ref_id, space_id, admission_id, proof
+                ) VALUES (%s, %s, %s, %s, %s)
+                """
+            ).format(sql.Identifier(SCHEMA)),
+            (
+                proof.span_id,
+                proof.evidence_ref_id,
+                request.space_id,
+                request.admission_id,
+                jsonb(proof.model_dump(mode="json")),
+            ),
+        )
+    store_native_span_terms(
+        conn, space_id=request.space_id, admission_id=request.admission_id,
+        artifact_id=parts.artifact.source_artifact_id,
+        content_sha256=parts.revision.content_sha256,
+        body=parts.body_bytes, proofs=parts.span_proofs,
+    )
 
 
 def _read_native_span_rows(
@@ -911,29 +941,7 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
             )
             if self._after_native_source_insert is not None:
                 self._after_native_source_insert()
-            for proof in parts.span_proofs:
-                conn.execute(
-                    sql.SQL(
-                        """
-                        INSERT INTO {}.knowledge_native_source_spans (
-                            span_id, evidence_ref_id, space_id, admission_id, proof
-                        ) VALUES (%s, %s, %s, %s, %s)
-                        """
-                    ).format(sql.Identifier(SCHEMA)),
-                    (
-                        proof.span_id,
-                        proof.evidence_ref_id,
-                        request.space_id,
-                        request.admission_id,
-                        jsonb(proof.model_dump(mode="json")),
-                    ),
-                )
-            store_native_span_terms(
-                conn, space_id=request.space_id, admission_id=request.admission_id,
-                artifact_id=parts.artifact.source_artifact_id,
-                content_sha256=parts.revision.content_sha256,
-                body=parts.body_bytes, proofs=parts.span_proofs,
-            )
+            _store_admission_spans(conn, request, parts)
             if self._after_native_receipt_insert is not None:
                 self._after_native_receipt_insert()
 
