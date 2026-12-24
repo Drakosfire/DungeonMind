@@ -376,6 +376,22 @@ def plan_native_source_append(
     return NativeSourceAppend(parent=parent, request=request, parts=parts)
 
 
+def source_record_command_sha256(
+    request: NativeTextSourceAdmissionV1, parts: NativeSourceWriteParts
+) -> str:
+    """Bind the typed request and deterministic source proof to one record command."""
+    return canonical_sha256(
+        {
+            "schema": "dm_native_source_record_command_v1",
+            "request": request.model_dump(mode="json"),
+            "artifact": parts.artifact.model_dump(mode="json"),
+            "revision": parts.revision.model_dump(mode="json"),
+            "spans": [proof.model_dump(mode="json") for proof in parts.span_proofs],
+            "body_sha256": hashlib.sha256(parts.body_bytes).hexdigest(),
+        }
+    )
+
+
 def plan_source_record_revision(
     *,
     parent: KnowledgeRevision | RecordRevision,
@@ -395,16 +411,6 @@ def plan_source_record_revision(
     }
     if len(opened) != len(request.spans) or len(opened) != len(parts.evidence):
         _fail("allocated_evidence_collision")
-    command = canonical_sha256(
-        {
-            "schema": "dm_native_source_record_command_v1",
-            "request": request.model_dump(mode="json"),
-            "artifact": parts.artifact.model_dump(mode="json"),
-            "revision": parts.revision.model_dump(mode="json"),
-            "spans": [proof.model_dump(mode="json") for proof in parts.span_proofs],
-            "body_sha256": hashlib.sha256(parts.body_bytes).hexdigest(),
-        }
-    )
     return append, RecordRevision(
         space_id=parent.space_id,
         parent_revision_id=parent.revision_id,
@@ -418,7 +424,7 @@ def plan_source_record_revision(
             if parent.migration_origin_ref
             else None
         ),
-        command_sha256=command,
+        command_sha256=source_record_command_sha256(request, parts),
         change_sha256=change_digest(opened=opened, closed={}),
         opened=len(opened),
         closed=0,

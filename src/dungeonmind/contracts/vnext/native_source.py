@@ -22,7 +22,7 @@ from .prospective import (
     ProspectiveKnowledgeContributionV2,
     ProspectiveResultBinding,
 )
-from .publication import KnowledgePublicationReceipt
+from .publication import KnowledgePublicationReceipt, KnowledgePublicationReceiptV2
 
 MAX_NATIVE_TEXT_BYTES = 1_048_576
 MAX_NATIVE_TEXT_SPANS = 64
@@ -190,13 +190,36 @@ class NativeSourceAdmissionReceiptV1(DungeonMindModel):
             raise ValueError("publication receipt identity mismatch")
         if receipt.published_revision_id != self.published_revision_id:
             raise ValueError("publication receipt revision mismatch")
-        if len({item.client_ref for item in self.bindings}) != len(self.bindings):
-            raise ValueError("binding client_ref values must be unique")
-        if len({item.span_id for item in self.bindings}) != len(self.bindings):
-            raise ValueError("binding span IDs must be unique")
-        if len({item.evidence_ref_id for item in self.bindings}) != len(self.bindings):
-            raise ValueError("binding evidence IDs must be unique")
+        _check_admission_bindings(self.bindings)
         return self
+
+
+class NativeSourceAdmissionReceiptV2(DungeonMindModel):
+    """Exact text-source companion. The nested record receipt owns publication identity."""
+
+    schema_version: Literal["dm_native_source_admission_receipt_v2"]
+    publication_receipt: KnowledgePublicationReceiptV2
+    source_authority_epoch: int = Field(ge=1, strict=True)
+    source_artifact_id: NonBlankId
+    source_revision_id: NonBlankId
+    origin: NativeTextSourceOriginV1 | None
+    bindings: list[NativeTextSourceAdmissionBindingV1] = Field(
+        min_length=1, max_length=MAX_NATIVE_TEXT_SPANS
+    )
+
+    @model_validator(mode="after")
+    def _unique_bindings(self) -> NativeSourceAdmissionReceiptV2:
+        _check_admission_bindings(self.bindings)
+        return self
+
+
+def _check_admission_bindings(bindings: list[NativeTextSourceAdmissionBindingV1]) -> None:
+    if len({item.client_ref for item in bindings}) != len(bindings):
+        raise ValueError("binding client_ref values must be unique")
+    if len({item.span_id for item in bindings}) != len(bindings):
+        raise ValueError("binding span IDs must be unique")
+    if len({item.evidence_ref_id for item in bindings}) != len(bindings):
+        raise ValueError("binding evidence IDs must be unique")
 
 
 class NativeTextSourceAccessV1(DungeonMindModel):
