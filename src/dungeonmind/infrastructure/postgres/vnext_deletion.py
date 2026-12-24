@@ -547,7 +547,7 @@ def _purge(conn: Connection[Any], plan: _Plan, *, world: bool) -> None:
 
 def _publish_survivors(conn: Connection[Any], request: DeletionRequest, plan: _Plan) -> str:
     if not isinstance(plan.parent, StoredKnowledgeRevision):
-        raise DeletionRefused("unsupported_target")
+        raise PersistenceIntegrityError("snapshot deletion requires a snapshot parent")
     parent = plan.parent.revision
     space = request.space_id
     command = PublishKnowledgeRevisionCommand(
@@ -725,6 +725,7 @@ def _decision(
     if (
         str(row["operation_id"]) != request.operation_id
         or row["purge_id"] != purge_id
+        or row.get("checkpoint_parent_revision_id") not in (None, request.expected_revision_id)
         or row["target_kind"] != request.target_kind
         or row["space_key"] != sha256_text(request.space_id)
         or row["target_key"] != sha256_text(request.target_id)
@@ -814,6 +815,15 @@ class PostgresDeletionAuthority:
                 plan = _plan(conn, intent, lock=True, host_blockers={})
                 if plan.preview["preview_sha256"] != preview_sha256:
                     raise DeletionRefused("stale_preview")
+                pending = DeletionReceipt(
+                    request_sha256=canonical_sha256(intent.wire()),
+                    preview_sha256=preview_sha256,
+                    protected_shared=plan.preview["protected_shared"],
+                    purge_id=purge_id,
+                    counts=plan.preview["counts"],
+                    result_revision_id=None,
+                )
+                checkpoint = None
                 result = None
                 # For an absent reservation the receipt INSERT alone acquires
                 # the permanent claim. Never initialize a space or delete content.
@@ -826,16 +836,17 @@ class PostgresDeletionAuthority:
                         if remaining[1] != plan.protected_digest:
                             raise PersistenceIntegrityError("PDF protected inventory changed")
                         result = intent.expected_revision_id
-                    else:
+                    elif isinstance(plan.parent, StoredKnowledgeRevision):
                         result = _publish_survivors(conn, intent, plan)
-                receipt = DeletionReceipt(
-                    request_sha256=canonical_sha256(intent.wire()),
-                    preview_sha256=preview_sha256,
-                    protected_shared=plan.preview["protected_shared"],
-                    purge_id=purge_id,
-                    counts=plan.preview["counts"],
-                    result_revision_id=result,
-                ).model_dump(mode="json")
+                    else:
+                        from .record_purge import publish_checkpoint
+
+                        checkpoint = publish_checkpoint(conn, intent, plan.parent, pending)
+                        _purge(conn, plan, world=False)
+                        result = checkpoint.revision.revision_id
+                receipt = pending.model_copy(update={"result_revision_id": result}).model_dump(
+                    mode="json"
+                )
                 # Bind all delayed-write fences independently of the lookup columns.
                 record = {
                     "receipt": receipt,
@@ -845,23 +856,24 @@ class PostgresDeletionAuthority:
                     "allocation_key": plan.allocation_key,
                     "artifact_key": plan.artifact_key,
                 }
+                # Older snapshot databases have no checkpoint column.
+                values: Wire = {
+                    **record,
+                    "operation_id": intent.operation_id,
+                    "purge_id": purge_id,
+                    "receipt": jsonb(record),
+                    "fingerprint": canonical_sha256(record),
+                }
+                if checkpoint is not None:
+                    values["checkpoint_parent_revision_id"] = intent.expected_revision_id
                 conn.execute(
-                    """
-                    INSERT INTO dungeonmind.knowledge_deletion_receipts
-                    (operation_id, purge_id, space_key, target_kind, target_key, allocation_key,
-                     artifact_key, receipt, fingerprint) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                """,
-                    (
-                        intent.operation_id,
-                        purge_id,
-                        record["space_key"],
-                        record["target_kind"],
-                        record["target_key"],
-                        plan.allocation_key,
-                        plan.artifact_key,
-                        jsonb(record),
-                        canonical_sha256(record),
+                    sql.SQL(
+                        "INSERT INTO dungeonmind.knowledge_deletion_receipts ({}) VALUES ({})"
+                    ).format(
+                        sql.SQL(",").join(map(sql.Identifier, values)),
+                        sql.SQL(",").join(sql.Placeholder() for _ in values),
                     ),
+                    tuple(values.values()),
                 )
                 stored = _read_receipt(
                     conn,
@@ -872,4 +884,11 @@ class PostgresDeletionAuthority:
                 )
                 if stored != receipt:
                     raise PersistenceIntegrityError("deletion receipt failed verification")
+                if checkpoint is not None and isinstance(plan, _Plan):
+                    from .record_purge import verify_purge
+
+                    verify_purge(conn, intent, checkpoint)
+                    protected = _inventory(conn, intent.space_id, None, _PROTECTED)[2]
+                    if protected != plan.protected_digest:
+                        raise PersistenceIntegrityError("record purge protected inventory drift")
                 return receipt
