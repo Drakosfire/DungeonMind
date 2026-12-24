@@ -125,6 +125,7 @@ def test_stale_receipt_and_downgrade_preserve_converted_rows(staged, monkeypatch
             _receipt(old)
         old.rollback()
     with db.connect() as conn, pytest.raises(errors.RaiseException, match="record-backed"):
+        _migration(conn, monkeypatch, "0039_checkpoint_receipt")["downgrade"]()
         _migration(conn, monkeypatch, "0038_receipt_storage")["downgrade"]()
     assert _saved(db) == before
 
@@ -134,6 +135,7 @@ def test_reinstall_rejects_unsafe_guard(staged, monkeypatch, damage):
     db, _, size = staged
     with db.connect() as conn, conn.transaction(force_rollback=True):
         migration = _migration(conn, monkeypatch, "0038_receipt_storage")
+        _migration(conn, monkeypatch, "0039_checkpoint_receipt")["downgrade"]()
         migration["downgrade"]()
         if damage == "owner":
             conn.execute("ALTER FUNCTION dungeonmind.discard_record_import() OWNER TO CURRENT_USER")

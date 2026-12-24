@@ -24,7 +24,7 @@ def checkpoint():
     return args["request"], _proof(args, child)
 
 
-def _insert(conn, proof, damage=None):
+def _insert(conn, proof, damage=None, *, checkpoint=False):
     receipt = proof["receipt"].model_dump(mode="json")
     record = dict(
         receipt=receipt,
@@ -49,7 +49,8 @@ def _insert(conn, proof, damage=None):
     conn.execute(
         """INSERT INTO dungeonmind.knowledge_deletion_receipts
            (operation_id,purge_id,space_key,target_kind,target_key,allocation_key,artifact_key,
-            receipt,fingerprint) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            receipt,fingerprint,checkpoint_parent_revision_id)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (
             proof["operation_id"],
             receipt["purge_id"],
@@ -60,6 +61,7 @@ def _insert(conn, proof, damage=None):
             record["artifact_key"],
             Jsonb(record),
             "0" * 64 if damage == "fingerprint" else canonical_sha256(record),
+            proof["parent"].revision_id if checkpoint else None,
         ),
     )
 
