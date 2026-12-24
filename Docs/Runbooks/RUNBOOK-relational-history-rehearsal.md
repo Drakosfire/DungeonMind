@@ -67,3 +67,20 @@ It verifies the records changed at one step. It cannot detect unrelated damage
 to an interval with neither endpoint at that step. Full historical export
 verification remains in place. The digest is an in-memory comparison against
 the old authority and does not replace any durable publication receipt.
+
+## Native child identity rehearsal
+
+A proposed record child derives its ID from a versioned header. The header
+binds the space, exact parent ID, ordered operations, timestamp, graph schema,
+domain, profile, migration origin, command digest, counts and change digest.
+A source command covers the validated request, exact source artifact and
+revision, body digest and span proofs. A record change covers both the opened
+and closed versions. Physical event positions are local to the database.
+Existing snapshot IDs and graph digests keep their original meaning.
+
+The PostgreSQL record revision tests stage two successive evidence appends.
+Readback first compares the header against an independently pinned ID before
+trusting its counts, then verifies only the changed endpoints. A separate
+export checks both graphs against the snapshot publisher. This assumes a
+verified parent and position mapping. It does not authorize a command, verify
+source storage or publish a revision. The live writer still uses snapshots.
