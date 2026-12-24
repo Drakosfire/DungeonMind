@@ -22,12 +22,10 @@ __all__ = ["admitted", "isolated"]
 pytestmark = pytest.mark.integration
 
 
-def _plan(db, request, protected=()):
+def _plan(db, request):
     with db.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        return retirement.plan_record_retirement(
-            conn, request, protected_revisions=frozenset(protected)
-        )
+        return retirement.plan_record_retirement(conn, request, lock_sources=False)
 
 
 def _import(pg, head):
@@ -85,7 +83,7 @@ def test_only_matching_intervals_removed_and_residuals_match_two_confirmed_purge
 
 
 @pytest.mark.parametrize("kind", ["entity", "assertion"])
-def test_record_suffix_targets_exact_version_keys_and_leaves_evidence(admitted, kind):
+def test_record_suffix_targets_exact_version_keys_and_leaves_evidence(admitted, kind, monkeypatch):
     db, receipt, make = admitted
     source = receipt.publication_receipt.published_revision_id
     person = _publish(db, make("person", source))
@@ -95,11 +93,13 @@ def test_record_suffix_targets_exact_version_keys_and_leaves_evidence(admitted, 
     stale = DeletionRequest(**host.request(kind, target))
     link = _publish(db, make("link", person.published_revision_id, ids["entity-op"]))
     with pytest.raises(DeletionRefused, match="stale_revision"):
-        _plan(db, stale, [source])
+        _plan(db, stale)
     request = DeletionRequest(**host.request(kind, target))
-    with pytest.raises(PersistenceIntegrityError, match="source proof inventory"):
-        _plan(db, request)
-    plan = _plan(db, request, [source])
+    with monkeypatch.context() as patch:
+        patch.setattr(retirement, "_source_proofs", lambda *a, **k: set())
+        with pytest.raises(PersistenceIntegrityError, match="source proof inventory"):
+            _plan(db, request)
+    plan = _plan(db, request)
     expected = {*ids.values(), link.results[0].durable_id} if kind == "entity" else {target}
     assert {key for _, key, _ in plan.versions} == expected
     pins = (person.published_revision_id, link.published_revision_id)
@@ -123,7 +123,7 @@ def test_record_suffix_targets_exact_version_keys_and_leaves_evidence(admitted, 
     assert _export(db, source) is not None
     protected = DeletionRequest(**host.request("entity", "ent:alice"))
     with pytest.raises(DeletionRefused, match="shared_source_proof"):
-        _plan(db, protected, [source])
+        _plan(db, protected)
 
 
 def test_incomplete_sql_selection_and_absent_target_refused(pg, monkeypatch):
@@ -156,4 +156,4 @@ def test_corrupt_source_transition_blocks_later_record_retirement(admitted):
             == 1
         )
     with pytest.raises(PersistenceIntegrityError, match="receipt drift"):
-        _plan(db, request, [source])
+        _plan(db, request)

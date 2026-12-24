@@ -17,6 +17,7 @@ from .record_append import _header
 from .record_export import _record_graph, _verify_suffix
 from .record_import import _export_import, _read_imported_revision
 from .relational_history import _KEYS, _lineage
+from .vnext_deletion import _source_proofs
 from .vnext_knowledge import _read_revision_header
 
 
@@ -91,7 +92,7 @@ def _graph_at(
 def _check_protected(
     conn: Connection[Any], space: str, protected_revisions: frozenset[str]
 ) -> None:
-    # The caller supplies authenticated source proofs. Independently check
+    # Independently check the authenticated source inventory for complete
     # coverage so that forgetting one source family cannot permit retirement.
     rows = conn.execute(
         """
@@ -117,11 +118,11 @@ def plan_record_retirement(
     conn: Connection[Any],
     request: DeletionRequest,
     *,
-    protected_revisions: frozenset[str],
+    lock_sources: bool,
 ) -> RetirementPlan:
     """Compare interval selection with typed closure in one consistent read.
 
-    The caller owns scope, locks, source proof verification and inventory.
+    The caller owns scope, epoch and space locks, and the remaining inventory.
     This computes only the graph portion. Never use a plan as confirmation.
     """
     if request.target_kind not in ("entity", "assertion"):
@@ -131,6 +132,7 @@ def plan_record_retirement(
     head_id = positions[-1][1]
     if head_id != request.expected_revision_id:
         raise DeletionRefused("stale_revision")
+    protected_revisions = frozenset(_source_proofs(conn, space, lock=lock_sources))
     _check_protected(conn, space, protected_revisions)
     head, _ = _header(conn, space, head_id)
     if isinstance(head, RecordRevision):

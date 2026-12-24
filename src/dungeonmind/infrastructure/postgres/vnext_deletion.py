@@ -27,6 +27,7 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from ._pdf_deletion import check_pdf, delete_pdf
 from .database import SCHEMA, PostgresDatabase, jsonb
+from .record_source_audit import audit_record_publication
 from .vnext_knowledge import (
     _advance_head,
     _insert_revision,
@@ -144,22 +145,26 @@ def _source_proofs(conn: Connection[Any], space: str, *, lock: bool) -> set[str]
     admissions too, including against term writers outside publication.
     """
     suffix = " FOR UPDATE" if lock else ""
-    publications = {
-        row["publication_id"]: _verify_publication_receipt_row(row)
-        for row in conn.execute(
-            """
-            SELECT schema_version, space_id, publication_id, command_sha256,
-                   expected_parent_revision_id, published_revision_id,
-                   graph_payload_sha256, status, record_fingerprint
-            FROM dungeonmind.knowledge_publication_receipts WHERE space_id=%s
-            """
-            + suffix,
-            (space,),
-        ).fetchall()
-    }
+    publications = {}
+    record_children = {}
+    for row in conn.execute(
+        """
+        SELECT schema_version, space_id, publication_id, command_sha256,
+               expected_parent_revision_id, published_revision_id,
+               graph_payload_sha256, status, record_fingerprint
+        FROM dungeonmind.knowledge_publication_receipts WHERE space_id=%s
+        """
+        + suffix,
+        (space,),
+    ).fetchall():
+        key = row["publication_id"]
+        if row["schema_version"] == "dm_knowledge_publication_receipt_v2":
+            record_children[key] = row["published_revision_id"]
+        else:
+            publications[key] = _verify_publication_receipt_row(row)
     rows = conn.execute(
         """
-        SELECT space_id, admission_id, command_sha256, source_authority_epoch,
+        SELECT schema_version, space_id, admission_id, command_sha256, source_authority_epoch,
                source_artifact_id, source_revision_id, published_revision_id,
                source_artifact, source_revision, origin, span_proofs,
                receipt_payload, record_fingerprint
@@ -168,9 +173,24 @@ def _source_proofs(conn: Connection[Any], space: str, *, lock: bool) -> set[str]
         + suffix,
         (space,),
     ).fetchall()
-    protected: set[str] = set()
+    # Acquire the requested publication and admission locks before any
+    # record source readback. Every evidence introduction needs a companion.
+    record_sources = {
+        key: rid
+        for key, rid in record_children.items()
+        if audit_record_publication(conn, space, key, rid)
+    }
+    record_admissions = {
+        row["admission_id"]: row["published_revision_id"]
+        for row in rows
+        if row["schema_version"] == "dm_native_source_admission_receipt_v2"
+    }
+    if record_sources != record_admissions:
+        raise PersistenceIntegrityError("record source publication coverage mismatch")
+    protected = set(record_sources.values())
     roots = {}
-    for record in _verified_native_metadata(conn, space, rows):
+    legacy = [row for row in rows if row["admission_id"] not in record_admissions]
+    for record in _verified_native_metadata(conn, space, legacy):
         root = record["receipt"]
         if publications.get(root.admission_id) != root.publication_receipt:
             raise PersistenceIntegrityError("native source publication drift")
