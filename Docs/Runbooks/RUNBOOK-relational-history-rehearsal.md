@@ -84,3 +84,48 @@ trusting its counts, then verifies only the changed endpoints. A separate
 export checks both graphs against the snapshot publisher. This assumes a
 verified parent and position mapping. It does not authorize a command, verify
 source storage or publish a revision. The live writer still uses snapshots.
+
+## Persist and audit a conversion on a disposable copy
+
+Follow the [0031 storage prerequisites](../../migrations/README.md) first.
+Use an isolated, owner-preserving restore with writers stopped. Record the
+expected space and current revision ID independently. Keep these pins and
+all data private. Use a dedicated PostgresDatabase outside any ambient
+transaction. Both functions are in dungeonmind.infrastructure.postgres.record_import.
+
+1. Call `import_record_history(database, space_id=space, expected_head_revision_id=head)`.
+   The offline importer locks the existing space, validates the pin and runs
+   the complete historical rehearsal. It stores the final intervals together
+   and compares their keys, boundaries, positions and exact JSONB text before
+   commit. A failure rolls the transaction back. The lock lasts for the
+   entire conversion. Budget for both temporary and logged storage.
+2. Call `verify_record_import` with the same arguments on a fresh connection.
+   Compare both reports. This read-only audit checks every stored export
+   against its original, including gaps at retired revisions. An empty graph
+   has no rows to import. The audit alone cannot distinguish it from an
+   unstaged empty space or certify minimal intervals.
+3. If commit acknowledgement was lost, repeat the import with the same pins.
+   Existing intervals are compared in place. A nonempty partial import,
+   changed head or conflicting interval stops the operation. Preserve the
+   failed copy for investigation and use a fresh restore for another attempt.
+   Keep the original snapshots, retired residuals and receipts intact.
+
+These operations do not grant read authority, switch writers or remove the
+original snapshots. A later snapshot edit can make staged records stale.
+Complete the audit on the pinned copy before allowing any other work there.
+
+## Prove a retained revision is readable without the old snapshot column
+
+On the isolated import, call `read_imported_revision(database, space_id=space,
+revision_id=revision)` from the record_import module. The read-only transaction
+selects the exact retained header and publication event, reconstructs records
+at that position, then verifies the original revision ID, canonical graph hash
+and envelope fingerprint. Missing or retired revisions return no result.
+An invalid event or conflicting payload raises an integrity error. There is
+no fallback to the old snapshot or to a different revision.
+
+The full audit also compares this result against the original snapshot.
+The integration test exercises reconstruction with SELECT on the snapshot
+column denied. The test role is temporary. Do not grant staging access to
+runtime roles. This full export performs work proportional to graph size
+and does not provide a scoped interaction read.
