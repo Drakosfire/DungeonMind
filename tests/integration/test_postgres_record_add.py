@@ -9,10 +9,11 @@ from psycopg.types.json import Jsonb
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.contracts.vnext.domain import LiteralValue
 from dungeonmind.contracts.vnext.prospective import DurableEntityRef
-from dungeonmind.domain.canonical import canonical_sha256, sha256_text
+from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres import record_add as adapter
+from dungeonmind.infrastructure.postgres.record_import import import_record_history
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.conftest import TRUNCATE_SQL
 from tests.integration.test_postgres_record_append import isolated
@@ -32,35 +33,23 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def admitted(isolated):
+def admitted(isolated, request):
     db = isolated
     with db.transaction() as conn:
         conn.execute(TRUNCATE_SQL)
     repo = PostgresNativeSourceEvidenceRepository(db)
-    parent = repo.publish_revision(genesis_command())
-    # The tiny genesis has exactly one row in each populated collection.
-    with db.transaction() as conn:
-        for kind, field in (
-            ("entities", "entity_id"),
-            ("assertions", "assertion_id"),
-            ("evidence", "evidence_ref_id"),
-        ):
-            (body,) = parent.graph_payload[kind]
-            conn.execute(
-                """
-                INSERT INTO dungeonmind.knowledge_record_versions
-                   (space_id,space_key,kind,record_id,start_at,body)
-                SELECT space_id,%s,%s,%s,event_id,%s FROM dungeonmind.knowledge_head_events
-                WHERE space_id=%s
-            """,
-                (sha256_text(SPACE), kind, body[field], Jsonb(body), SPACE),
-            )
+    graph = genesis_command().graph_payload
+    if getattr(request, "param", None) == "unsorted":
+        graph["entities"].append({"schema_version": "dm_entity_v1", "entity_id": "ent:00"})
+    parent = repo.publish_revision(genesis_command(payload=graph))
+    import_record_history(db, space_id=SPACE, expected_head_revision_id=parent.revision.revision_id)
     domain, profile = _lab_descriptors()
     request = _request(space_id=SPACE, parent_revision_id=parent.revision.revision_id)
     source = RecordSourceCommand(request, domain, profile, lambda *_: True)
     intent = source.prepare(db)
     source.dispatch(db, intent)
     receipt = source.read(db, intent)
+    assert receipt is not None
     evidence = receipt.bindings[0].evidence_ref_id
 
     def make(key, rid, subject=None, ref=evidence):
@@ -155,9 +144,9 @@ def test_withdrawal_or_denial_between_prepare_and_dispatch_prevents_write(admitt
     )
     with pytest.raises(PermissionError, match="unavailable"):
         command.dispatch(db, pin)
-    assert (
-        repo.get_head(SPACE).head_revision_id == receipt.publication_receipt.published_revision_id
-    )
+    head = repo.get_head(SPACE)
+    assert head is not None
+    assert head.head_revision_id == receipt.publication_receipt.published_revision_id
 
 
 def test_source_must_prove_the_actual_evidence_and_result_binding(admitted):

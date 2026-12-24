@@ -114,9 +114,18 @@ def _person(admitted):
     return source, person.published_revision_id, ids
 
 
+@pytest.mark.parametrize("admitted", ["original", "unsorted"], indirect=True)
 def test_replan_across_two_checkpoints_and_a_new_relationship(admitted):
     db, _, make = admitted
     source, person, ids = _person(admitted)
+    with db.transaction() as conn:
+        header, _ = _header(conn, SPACE, source)
+        root = header.parent_revision_id
+        expected = conn.execute(
+            """SELECT graph_payload FROM dungeonmind.knowledge_revisions
+               WHERE space_id=%s AND revision_id=%s""",
+            (SPACE, root),
+        ).fetchone()
     original = _export(db, source)
     first = _fixture_checkpoint(db, _args(db, person, "assertion", ids["Scout"]))
     checkpoint = first.revision.revision_id
@@ -128,6 +137,7 @@ def test_replan_across_two_checkpoints_and_a_new_relationship(admitted):
     )
     latest = second.revision.revision_id
     assert _export(db, latest) == _export(db, source) == original
+    assert _export(db, root) == canonical_json(expected["graph_payload"]).encode()
     for rid in (person, checkpoint, link.published_revision_id):
         assert _export(db, rid) is None
     protected = _args(db, latest, "entity", "ent:alice")
@@ -149,6 +159,8 @@ def test_resealed_decision_blocks_second_plan(admitted, damage):
     db, _, _ = admitted
     _, person, ids = _person(admitted)
     stored = _fixture_checkpoint(db, _args(db, person, "assertion", ids["Scout"]), damage=damage)
+    with pytest.raises(PersistenceIntegrityError, match="checkpoint link"):
+        _export(db, stored.revision.revision_id)
     args = _prepare(stored.revision, stored.graph_payload, "entity", ids["entity-op"], (person,))
     with pytest.raises(PersistenceIntegrityError, match="checkpoint link"):
         _plan(db, args["request"])
