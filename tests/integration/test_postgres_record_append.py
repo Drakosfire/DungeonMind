@@ -6,6 +6,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import psycopg
@@ -27,6 +28,7 @@ from dungeonmind.infrastructure.postgres.record_append import (
     read_record_append,
 )
 from tests.integration.conftest import TRUNCATE_SQL
+from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_migrations import _admin_url, _replace_db
 from tests.integration.test_postgres_vnext_native_source_admission import _init
 from tests.unit.test_vnext_native_source_admission import _request
@@ -54,6 +56,8 @@ def isolated(database_url):
                 conn.execute("""
                     ALTER TABLE dungeonmind.knowledge_revisions
                         DROP CONSTRAINT native_record_activation_pending;
+                    ALTER TABLE dungeonmind.knowledge_graph_storage
+                        DROP CONSTRAINT graph_storage_activation_pending;
                     CREATE TABLE companion (
                         space_id text, publication_id text, child text, writer integer,
                         PRIMARY KEY (space_id, publication_id)
@@ -64,15 +68,23 @@ def isolated(database_url):
             admin.execute(f'DROP DATABASE "{name}"')
 
 
-@pytest.fixture
-def seed(isolated):
+def _snapshot_seed(isolated):
     with isolated.transaction() as conn:
         conn.execute(TRUNCATE_SQL)
         conn.execute("TRUNCATE companion")
     repo = PostgresNativeSourceEvidenceRepository(isolated)
     domain, profile, initial = _init(repo)
     parent = repo.get_revision(initial.space_id, initial.published_revision_id)
-    return isolated, parent.revision, dict(domain_contract=domain, semantic_profile=profile)
+    assert parent is not None
+    pins: dict[str, Any] = dict(domain_contract=domain, semantic_profile=profile)
+    return isolated, parent.revision, pins
+
+
+@pytest.fixture
+def seed(isolated):
+    db, parent, pins = _snapshot_seed(isolated)
+    convert_fixture(db, parent)
+    return db, parent, pins
 
 
 def _store(conn, receipt):
@@ -155,7 +167,7 @@ def test_recover_after_descendant_without_repeating_plan(seed):
                 "SELECT count(*) AS n FROM dungeonmind.knowledge_revisions "
                 "WHERE graph_payload IS NULL"
             ).fetchone()["n"]
-            == 2
+            == 3  # Converted genesis and both appends.
         )
         assert (
             conn.execute(
@@ -229,11 +241,12 @@ def test_racing_appends_share_one_parent(seed, duplicate):
     [
         "DELETE FROM companion",
         "UPDATE dungeonmind.knowledge_heads SET head_revision_id="
-        "(SELECT revision_id FROM dungeonmind.knowledge_revisions WHERE graph_payload IS NOT NULL)",
+        "(SELECT revision_id FROM dungeonmind.knowledge_revisions "
+        "WHERE parent_revision_id IS NULL)",
         "UPDATE dungeonmind.knowledge_publication_receipts SET record_fingerprint='bad' "
         "WHERE header_sha256 IS NOT NULL",
         "UPDATE dungeonmind.knowledge_revisions SET created_at=created_at+interval '1 second' "
-        "WHERE graph_payload IS NULL",
+        "WHERE parent_revision_id IS NOT NULL",
         "DELETE FROM dungeonmind.knowledge_record_versions",
         "UPDATE dungeonmind.knowledge_head_events SET occurred_at=occurred_at+interval '1 second'",
     ],

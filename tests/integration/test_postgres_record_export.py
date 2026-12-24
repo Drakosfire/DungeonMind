@@ -13,9 +13,9 @@ from dungeonmind.domain.canonical import canonical_json
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres.record_export import export_record_graph
-from dungeonmind.infrastructure.postgres.record_import import import_record_history
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.conftest import TRUNCATE_SQL
+from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated
 from tests.unit.test_vnext_cas_publication import SPACE, genesis_command
@@ -39,7 +39,7 @@ def test_preserve_original_order_and_encode_record_child_as_native_snapshot(isol
     graph["entities"].append({"schema_version": "dm_entity_v1", "entity_id": "ent:00"})
     assert graph["entities"][0]["entity_id"] > "ent:00"
     parent = repo.publish_revision(genesis_command(payload=graph)).revision
-    import_record_history(db, space_id=SPACE, expected_head_revision_id=parent.revision_id)
+    convert_fixture(db, parent)
     domain, profile = _lab_descriptors()
     request = _request(space_id=SPACE, parent_revision_id=parent.revision_id)
     plan = plan_native_source_append(

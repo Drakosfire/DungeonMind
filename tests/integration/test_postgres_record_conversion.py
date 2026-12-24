@@ -4,21 +4,17 @@ import re
 from types import SimpleNamespace
 
 import pytest
-from psycopg.types.json import Jsonb
 
 from dungeonmind.domain.canonical import canonical_json
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres.record_import import (
-    _check_intervals,
-    _require_head,
     import_record_history,
     verify_record_import,
 )
-from dungeonmind.infrastructure.postgres.record_retirement import _graph_at
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
-from dungeonmind.infrastructure.postgres.relational_history import _lineage, _rehearse
 from dungeonmind.infrastructure.postgres.vnext_knowledge import PostgresKnowledgeRevisionRepository
 from tests.integration.conftest import TRUNCATE_SQL
+from tests.integration.record_conversion import _convert, _restore
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_export import _export
 from tests.integration.test_postgres_record_import import _pin, _retired_history
@@ -40,70 +36,12 @@ def copy_db(isolated):
     return isolated
 
 
-def _lock_history(conn, space, expected, *, restoring):
-    if not re.fullmatch("append_[a-f0-9]{32}", conn.info.dbname):
-        raise RuntimeError("expected disposable database")
-    conn.execute(
-        "SELECT 1 FROM dungeonmind.knowledge_spaces WHERE space_id=%s FOR UPDATE", (space,)
-    )
-    _require_head(conn, space, expected)
-    positions = _lineage(conn, space)
-    rows = conn.execute(
-        """SELECT revision_id, schema_version, graph_payload IS NULL AS missing,
-                  retired_payload_sha256 AS residual
-           FROM dungeonmind.knowledge_revisions WHERE space_id=%s FOR UPDATE""",
-        (space,),
-    ).fetchall()
-    if any(r["schema_version"] != "dm_knowledge_revision_v1" for r in rows):
-        raise PersistenceIntegrityError("cannot reverse a record append")
-    if any(r["missing"] != restoring for r in rows):
-        raise PersistenceIntegrityError("unexpected snapshot state")
-    retired = {r["revision_id"]: r["residual"] for r in rows if r["residual"] is not None}
-    if expected in retired:
-        raise PersistenceIntegrityError("retired head")
-    return positions, retired
-
-
-def _convert(conn, *, space_id, expected_head_revision_id):
-    positions, retired = _lock_history(conn, space_id, expected_head_revision_id, restoring=False)
-    # Recreate intervals independently from the locked originals before removal.
-    report = _rehearse(conn, space_id)
-    _check_intervals(conn, space_id)
-    changed = conn.execute(
-        """UPDATE dungeonmind.knowledge_revisions SET graph_payload=NULL
-           WHERE space_id=%s AND graph_payload IS NOT NULL""",
-        (space_id,),
-    )
-    if changed.rowcount != len(positions):
-        raise PersistenceIntegrityError("incomplete conversion")
-    for step, rid in positions:
-        _graph_at(conn, space_id, step, rid, retired)
-    _require_head(conn, space_id, expected_head_revision_id)
-    return report
-
-
-def _restore(conn, *, space_id, expected_head_revision_id):
-    positions, retired = _lock_history(conn, space_id, expected_head_revision_id, restoring=True)
-    for step, rid in positions:
-        graph, _ = _graph_at(conn, space_id, step, rid, retired)
-        changed = conn.execute(
-            """UPDATE dungeonmind.knowledge_revisions SET graph_payload=%s
-               WHERE space_id=%s AND revision_id=%s AND graph_payload IS NULL""",
-            (Jsonb(graph), space_id, rid),
-        )
-        if changed.rowcount != 1:
-            raise PersistenceIntegrityError("incomplete recovery")
-    report = _rehearse(conn, space_id)
-    _check_intervals(conn, space_id)
-    _require_head(conn, space_id, expected_head_revision_id)
-    return report
-
-
 def _saved(db):
     with db.transaction() as conn:
         return [
             conn.execute(f"SELECT t::text AS row FROM dungeonmind.{table} t ORDER BY 1").fetchall()
             for table in (
+                "knowledge_graph_storage",
                 "knowledge_revisions",
                 "knowledge_heads",
                 "knowledge_head_events",

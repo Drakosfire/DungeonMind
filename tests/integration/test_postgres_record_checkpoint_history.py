@@ -19,7 +19,7 @@ from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_decision import _insert
 from tests.integration.test_postgres_record_export import _export, _publish
 from tests.integration.test_postgres_record_retirement import _plan
-from tests.unit.test_vnext_cas_publication import SPACE
+from tests.unit.test_vnext_cas_publication import SPACE, genesis_command
 from tests.unit.test_vnext_record_checkpoint import _prepare, _proof
 
 __all__ = ["admitted", "isolated"]
@@ -114,18 +114,21 @@ def _person(admitted):
     return source, person.published_revision_id, ids
 
 
-@pytest.mark.parametrize("admitted", ["original", "unsorted"], indirect=True)
-def test_replan_across_two_checkpoints_and_a_new_relationship(admitted):
+@pytest.mark.parametrize(
+    "admitted,unsorted", [("original", False), ("unsorted", True)], indirect=["admitted"]
+)
+def test_replan_across_two_checkpoints_and_a_new_relationship(admitted, unsorted):
     db, _, make = admitted
     source, person, ids = _person(admitted)
     with db.transaction() as conn:
         header, _ = _header(conn, SPACE, source)
         root = header.parent_revision_id
-        expected = conn.execute(
-            """SELECT graph_payload FROM dungeonmind.knowledge_revisions
-               WHERE space_id=%s AND revision_id=%s""",
-            (SPACE, root),
+        assert not conn.execute(
+            "SELECT 1 FROM dungeonmind.knowledge_revisions WHERE graph_payload IS NOT NULL"
         ).fetchone()
+    expected = genesis_command().graph_payload
+    if unsorted:
+        expected["entities"].append({"schema_version": "dm_entity_v1", "entity_id": "ent:00"})
     original = _export(db, source)
     first = _fixture_checkpoint(db, _args(db, person, "assertion", ids["Scout"]))
     checkpoint = first.revision.revision_id
@@ -137,7 +140,7 @@ def test_replan_across_two_checkpoints_and_a_new_relationship(admitted):
     )
     latest = second.revision.revision_id
     assert _export(db, latest) == _export(db, source) == original
-    assert _export(db, root) == canonical_json(expected["graph_payload"]).encode()
+    assert _export(db, root) == canonical_json(expected).encode()
     for rid in (person, checkpoint, link.published_revision_id):
         assert _export(db, rid) is None
     protected = _args(db, latest, "entity", "ent:alice")
