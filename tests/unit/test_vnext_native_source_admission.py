@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from dungeonmind.application.vnext import native_source_admission as admission
 from dungeonmind.application.vnext.audience_migration import publish_audience_graph_migration
 from dungeonmind.application.vnext.authority import revision_from_command
 from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
@@ -42,6 +44,7 @@ from dungeonmind.contracts.vnext.native_source import (
     NativeUtf8SpanProofV1,
 )
 from dungeonmind.domain.canonical import canonical_sha256
+from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.memory.vnext_sources import (
     InMemoryNativeSourceEvidenceRepository,
 )
@@ -410,6 +413,85 @@ def test_exact_replay_returns_original_receipt_and_changed_body_conflicts():
             domain_contract=domain,
             semantic_profile=profile,
         )
+
+
+@pytest.mark.parametrize("lose_response", [False, True])
+def test_admission_reads_child_once_and_reuses_only_this_calls_parse(monkeypatch, lose_response):
+    repository, domain, profile, genesis = _initialized()
+    request = _request(parent_revision_id=genesis.published_revision_id)
+    read = repository.get_revision
+    build = admission.build_parsed_knowledge_revision
+    publish = repository.publish_native_text_source_evidence
+    reads, builds = [], []
+
+    def counted_read(space_id, revision_id):
+        reads.append(revision_id)
+        return read(space_id, revision_id)
+
+    def counted_build(**kwargs):
+        builds.append(kwargs["revision"].revision_id)
+        return build(**kwargs)
+
+    def commit(**kwargs):
+        result = publish(**kwargs)
+        if lose_response:
+            raise TimeoutError("lost source receipt after commit")
+        return result
+
+    monkeypatch.setattr(repository, "get_revision", counted_read)
+    monkeypatch.setattr(admission, "build_parsed_knowledge_revision", counted_build)
+    monkeypatch.setattr(repository, "publish_native_text_source_evidence", commit)
+    receipts = []
+    for _ in range(2):
+        reads.clear()
+        builds.clear()
+        receipt = publish_native_text_source_evidence(
+            repository=repository,
+            request=request,
+            domain_contract=domain,
+            semantic_profile=profile,
+        )
+        receipts.append(receipt)
+        assert reads == builds == [genesis.published_revision_id, receipt.published_revision_id]
+    assert receipts[0] == receipts[1]
+    assert len(repository.head_events(request.space_id)) == 2
+
+
+@pytest.mark.parametrize("fault", ["missing", "payload", "envelope", "source"])
+def test_admission_replay_still_verifies_child_and_live_source(monkeypatch, fault):
+    repository, domain, profile, genesis = _initialized()
+    request = _request(parent_revision_id=genesis.published_revision_id)
+
+    def admit():
+        return publish_native_text_source_evidence(
+            repository=repository,
+            request=request,
+            domain_contract=domain,
+            semantic_profile=profile,
+        )
+
+    receipt = admit()
+    read = repository.get_revision
+
+    def faulty_read(space_id, revision_id):
+        stored = read(space_id, revision_id)
+        if revision_id != receipt.published_revision_id:
+            return stored
+        if fault == "missing":
+            return None
+        if fault == "payload":
+            return replace(stored, _payload_json="{}")
+        if fault == "envelope":
+            revision = stored.revision.model_copy(update={"graph_payload_sha256": "0" * 64})
+            return replace(stored, revision=revision)
+        return stored
+
+    monkeypatch.setattr(repository, "get_revision", faulty_read)
+    if fault == "source":
+        del repository._native_records[request.space_id, receipt.source_artifact_id]
+    with pytest.raises(PersistenceIntegrityError):
+        admit()
+    assert len(repository.head_events(request.space_id)) == 2
 
 
 def test_concurrent_same_admission_is_one_exact_replay():

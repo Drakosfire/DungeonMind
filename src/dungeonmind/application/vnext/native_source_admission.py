@@ -38,7 +38,11 @@ from dungeonmind.domain.errors import (
 )
 
 from .authority import revision_from_command
-from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
+from .builder import (
+    NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    _parse_revision_identity,
+    build_parsed_knowledge_revision,
+)
 from .errors import (
     KnowledgePublicationIdempotencyConflictError,
     KnowledgePublicationIntegrityError,
@@ -51,8 +55,9 @@ from .materialization import (
     decode_native_graph_payload,
     encode_native_graph_payload,
 )
+from .model import ParsedKnowledgeRevision
 from .ports import NativeSourceEvidenceRepository
-from .publication import _verify_receipt
+from .publication import _verified_receipt_revision
 from .records import StoredKnowledgeRevision
 
 _IDENTITY_SCHEMA = "dm_native_source_identity_v1"
@@ -467,6 +472,7 @@ def _build_command(
 def _verify_admission_receipt(
     *,
     receipt: NativeSourceAdmissionReceiptV1,
+    parsed_child: ParsedKnowledgeRevision,
     request: NativeTextSourceAdmissionV1,
     command: PublishKnowledgeRevisionCommand,
     command_sha256: str,
@@ -495,26 +501,25 @@ def _verify_admission_receipt(
         for span, proof in zip(request.spans, parts.span_proofs, strict=True)
     ]:
         raise PersistenceIntegrityError("native source span receipt drift")
-    _verify_receipt(
+    child = _verified_receipt_revision(
         receipt.publication_receipt,
         command,
         publication_id=request.admission_id,
         repository=repository,
     )
-    child = repository.get_revision(request.space_id, receipt.published_revision_id)
-    if child is None:
-        raise PersistenceIntegrityError("native source receipt references missing child")
-    parsed = build_parsed_knowledge_revision(
-        revision=child.revision,
-        decoded_content=decode_native_graph_payload(
-            child.graph_payload, graph_schema=child.revision.graph_schema,
-        ),
-    )
+    # Only reuse the immutable parse from this call after independently reading
+    # and authenticating the stored command. Still open the current source view.
+    if (
+        child.revision.revision_id != receipt.published_revision_id
+        or child.graph_payload_sha256 != parsed_child.graph_payload_sha256
+        or _parse_revision_identity(child.revision) != parsed_child.identity
+    ):
+        raise PersistenceIntegrityError("native source receipt child identity drift")
     view = repository.open_native_source_view(request.space_id)
     if receipt.source_authority_epoch > view.epoch:
         raise PersistenceIntegrityError("native source receipt epoch is ahead of the store")
     for proof in parts.span_proofs:
-        evidence = parsed.get_evidence(proof.evidence_ref_id)
+        evidence = parsed_child.get_evidence(proof.evidence_ref_id)
         if evidence is None or evidence.source_artifact_id != receipt.source_artifact_id:
             raise PersistenceIntegrityError("native source receipt evidence membership drift")
         source = view.get_native_text_source(
@@ -604,6 +609,7 @@ def publish_native_text_source_evidence(
                 publication_id=request.admission_id,
             )
         return _verify_admission_receipt(
+            parsed_child=parsed_child,
             receipt=prior,
             request=request,
             command=command,
@@ -680,6 +686,7 @@ def publish_native_text_source_evidence(
                 reason=f"publish={type(exc).__name__}; receipt=missing",
             ) from exc
         return _verify_admission_receipt(
+            parsed_child=parsed_child,
             receipt=recovered,
             request=request,
             command=command,
@@ -688,6 +695,7 @@ def publish_native_text_source_evidence(
             repository=repository,
         )
     return _verify_admission_receipt(
+        parsed_child=parsed_child,
         receipt=receipt,
         request=request,
         command=command,
