@@ -1,0 +1,134 @@
+"""Canonical exports over an imported snapshot and record-only descendants."""
+
+import json
+
+import pytest
+
+from dungeonmind.application.vnext.materialization import decode_native_graph_payload
+from dungeonmind.application.vnext.native_source_admission import (
+    _snapshot_command,
+    plan_native_source_append,
+)
+from dungeonmind.domain.canonical import canonical_json
+from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres.record_export import export_record_graph
+from dungeonmind.infrastructure.postgres.record_import import import_record_history
+from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
+from tests.integration.conftest import TRUNCATE_SQL
+from tests.integration.test_postgres_record_add import admitted
+from tests.integration.test_postgres_record_append import isolated
+from tests.unit.test_vnext_cas_publication import SPACE, genesis_command
+from tests.unit.test_vnext_governed_materialization import _lab_descriptors
+from tests.unit.test_vnext_native_source_admission import _request
+
+__all__ = ["admitted", "isolated"]
+pytestmark = pytest.mark.integration
+
+
+def _export(db, rid):
+    return export_record_graph(db, space_id=SPACE, revision_id=rid)
+
+
+def test_preserve_original_order_and_encode_record_child_as_native_snapshot(isolated):
+    db = isolated
+    with db.transaction() as conn:
+        conn.execute(TRUNCATE_SQL)
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    graph = genesis_command().graph_payload
+    graph["entities"].append({"schema_version": "dm_entity_v1", "entity_id": "ent:00"})
+    assert graph["entities"][0]["entity_id"] > "ent:00"
+    parent = repo.publish_revision(genesis_command(payload=graph)).revision
+    import_record_history(db, space_id=SPACE, expected_head_revision_id=parent.revision_id)
+    domain, profile = _lab_descriptors()
+    request = _request(space_id=SPACE, parent_revision_id=parent.revision_id)
+    plan = plan_native_source_append(
+        parent=parent, request=request, domain_contract=domain, semantic_profile=profile
+    )
+    expected = _snapshot_command(plan, decode_native_graph_payload(graph)).graph_payload
+    command = RecordSourceCommand(request, domain, profile, lambda *_: True)
+    pin = command.prepare(db)
+    command.dispatch(db, pin)
+    child = command.read(db, pin).publication_receipt.published_revision_id
+    assert _export(db, parent.revision_id) == canonical_json(graph).encode()
+    assert _export(db, child) == canonical_json(expected).encode()
+    assert _export(db, "unknown") is None
+    assert export_record_graph(db, space_id="other", revision_id=child) is None
+
+
+def _publish(db, command):
+    pin = command.prepare(db)
+    command.dispatch(db, pin)
+    return command.read(db, pin)
+
+
+def test_pin_source_person_and_link_independently(admitted):
+    db, receipt, make = admitted
+    source = receipt.publication_receipt.published_revision_id
+    before = _export(db, source)
+    person = _publish(db, make("person", source))
+    ids = {item.client_op_id: item.durable_id for item in person.results}
+    after = _export(db, person.published_revision_id)
+    link = _publish(db, make("link", person.published_revision_id, ids["entity-op"]))
+    assert _export(db, source) == before
+    assert _export(db, person.published_revision_id) == after
+    assert len(json.loads(before)["entities"]) == 1
+    assert ids["entity-op"] in {e["entity_id"] for e in json.loads(after)["entities"]}
+    previous = {a["assertion_id"] for a in json.loads(after)["assertions"]}
+    assert {ids["Scout"], ids["Guide"]} <= previous
+    current = json.loads(_export(db, link.published_revision_id))
+    assert {a["assertion_id"] for a in current["assertions"]} == previous | {
+        link.results[0].durable_id
+    }
+
+
+# Replace a row in the isolated fixture. The staging guard rejects UPDATE.
+_replace_evidence = """
+    WITH saved AS (
+        DELETE FROM dungeonmind.knowledge_record_versions
+        WHERE kind='evidence' AND start_at IN (
+            SELECT event_id FROM dungeonmind.knowledge_head_events
+            WHERE previous_revision_id IS NOT NULL
+        ) RETURNING *
+    ) INSERT INTO dungeonmind.knowledge_record_versions
+        (space_id, space_key, kind, record_id, start_at, end_at, position_override, body)
+    SELECT space_id, space_key, kind, record_id, start_at, {}, {}, body FROM saved
+"""
+
+
+@pytest.mark.parametrize(
+    ("damage", "error"),
+    [
+        (
+            """DELETE FROM dungeonmind.knowledge_record_versions WHERE kind='assertions'
+            AND start_at=(SELECT min(event_id) FROM dungeonmind.knowledge_head_events)""",
+            "record_fingerprint",
+        ),
+        (_replace_evidence.format("end_at", "2"), "change mismatch"),
+        (
+            """UPDATE dungeonmind.knowledge_publication_receipts
+            SET record_fingerprint=repeat('1',64) WHERE publication_id <> 'person'""",
+            "receipt drift",
+        ),
+        (
+            """UPDATE dungeonmind.knowledge_head_events
+            SET occurred_at=occurred_at + interval '1 second'
+            WHERE previous_revision_id IS NOT NULL AND target_revision_id <>
+            (SELECT head_revision_id FROM dungeonmind.knowledge_heads)""",
+            "event drift",
+        ),
+        (
+            _replace_evidence.format(
+                "(SELECT max(event_id) FROM dungeonmind.knowledge_head_events)", "position_override"
+            ),
+            "change mismatch",
+        ),
+    ],
+)
+def test_damaged_ancestor_or_extra_close_invalidates_export(admitted, damage, error):
+    db, receipt, make = admitted
+    person = _publish(db, make("person", receipt.publication_receipt.published_revision_id))
+    with db.transaction() as conn:
+        assert conn.execute(damage).rowcount
+    with pytest.raises(PersistenceIntegrityError, match=error):
+        _export(db, person.published_revision_id)
