@@ -41,3 +41,29 @@ They do not measure storage bytes or online write latency. The two temporary
 tables disappear on commit or rollback. The rehearsal does not switch authority,
 test live concurrency, migrate residuals or prove access-policy and receipt
 parity for a future writer. No permanent schema or service configuration changes.
+
+## Verify a change separately from a full export
+
+For an available parent and child, the importer computes the expected records
+that opened or closed by comparing their canonical snapshots. It also verifies
+the initial import against an empty set. The first available revision after
+a retired gap has no comparable parent and gets full export verification only.
+
+A versioned digest binds these two sets to the space, parent, child and ordered
+operation IDs. Each entry includes collection, ID, optional position and
+canonical body digest. For readback, PostgreSQL looks up the start and end
+positions separately. Each query asks for at most the expected count plus one
+so extra rows fail verification, even when no changes were expected. The two
+indexes support this lookup independently of the number of unrelated records.
+
+Run the integration test with `-s -k indexed_change_read` to inspect the actual
+execution plan. The synthetic fixture inserts one entity ahead of 10,000
+unrelated entities. Inspect the two index scans, rows returned and buffer hits.
+The plan measures one query after staging, excluding application verification
+and publication. Planner choices depend on the data and statistics.
+
+This check assumes a verified mapping from publication position to revision.
+It verifies the records changed at one step. It cannot detect unrelated damage
+to an interval with neither endpoint at that step. Full historical export
+verification remains in place. The digest is an in-memory comparison against
+the old authority and does not replace any durable publication receipt.
