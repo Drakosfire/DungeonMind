@@ -175,6 +175,15 @@ def plan_record_retirement(
     """
     if request.target_kind not in ("entity", "assertion"):
         raise DeletionRefused("unsupported_target")
+    return _audit_impact(conn, request, lock_sources=lock_sources)
+
+
+def _audit_impact(
+    conn: Connection[Any], request: DeletionRequest, *, lock_sources: bool
+) -> RetirementPlan:
+    # PDF removal does not retire graph rows. Authenticate the complete
+    # history before relying on the separate interval dependency query.
+    pdf = request.target_kind == "pdf_revision"
     space = request.space_id
     positions = _lineage(conn, space)
     head_id = positions[-1][1]
@@ -188,11 +197,13 @@ def plan_record_retirement(
             (space,),
         )
     }
-    selected = _matching_versions(conn, request)
+    selected = [] if pdf else _matching_versions(conn, request)
     residuals: list[tuple[str, str]] = []
     seen: set[tuple[str, str, int]] = set()
     for step, rid in positions:
         graph, _ = _graph_at(conn, space, step, rid, retired)
+        if pdf:
+            continue
         kept = survivors(graph, request)
         expected = {(kind, item[key]) for kind, key in _KEYS.items() for item in graph[kind]} - {
             (kind, item[key]) for kind, key in _KEYS.items() for item in kept[kind]
@@ -236,7 +247,10 @@ def record_deletion_parent(
     conn: Connection[Any], request: DeletionRequest, *, lock: bool
 ) -> RecordDeletionParent:
     """Use after scope, ownership and expected head checks under the normal deletion locks."""
-    if request.target_kind not in ("entity", "assertion") or not request.expected_revision_id:
+    if (
+        request.target_kind not in ("entity", "assertion", "pdf_revision")
+        or not request.expected_revision_id
+    ):
         raise DeletionRefused("unsupported_target")
     space = request.space_id
     if not conn.execute(
@@ -257,7 +271,7 @@ def record_deletion_parent(
             "WHERE space_id=%s ORDER BY kind, record_id, start_at FOR UPDATE",
             (space,),
         )
-    impact = plan_record_retirement(conn, request, lock_sources=lock)
+    impact = _audit_impact(conn, request, lock_sources=lock)
     header, step = _header(conn, space, request.expected_revision_id)
     graph, _ = _graph_at(conn, space, step, header.revision_id, {})
     validate_record_graph(

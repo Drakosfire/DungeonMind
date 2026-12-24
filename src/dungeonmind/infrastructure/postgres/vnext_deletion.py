@@ -433,7 +433,9 @@ def _plan(
     artifact_key = None
     pdf_size = 0
     if pdf:
-        artifact, pdf_size = check_pdf(conn, request, lock=lock, host_blockers=host_blockers)
+        artifact, pdf_size = check_pdf(
+            conn, request, lock=lock, host_blockers=host_blockers, record_backed=bool(record_mode)
+        )
         artifact_key = sha256_text(artifact)
     graph = parent.graph_payload
     if set(graph) != {"entities", "aliases", "evidence", "assertions"}:
@@ -445,7 +447,7 @@ def _plan(
                 graph, graph_schema=parent.revision.graph_schema
             ),
         )
-    if request.expected_revision_id not in affected:
+    if not pdf and request.expected_revision_id not in affected:
         raise DeletionRefused("unavailable")
     allocation_key = None
     if world:
@@ -475,7 +477,9 @@ def _plan(
         conn, space, None if world or pdf else affected, tables
     )
     if pdf:
-        _, protected_digest, _ = _inventory(conn, space, None, exclude_pdf=request.target_id)
+        _, protected_digest, _ = _inventory(
+            conn, space, None, tables, exclude_pdf=request.target_id
+        )
         affected = []
     kept = {} if world else graph if pdf else survivors(graph, request)
     delta = {key: len(graph[key]) - len(kept.get(key, [])) for key in graph}
@@ -831,6 +835,8 @@ class PostgresDeletionAuthority:
                     if intent.target_kind == "world":
                         _purge(conn, plan, world=True)
                     elif intent.target_kind == "pdf_revision":
+                        if not isinstance(plan.parent, StoredKnowledgeRevision):
+                            raise DeletionRefused("unsupported_target")
                         delete_pdf(conn, intent)
                         remaining = _inventory(conn, intent.space_id, None)
                         if remaining[1] != plan.protected_digest:
