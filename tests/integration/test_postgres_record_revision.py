@@ -6,13 +6,27 @@ from dungeonmind.application.vnext.native_source_admission import (
     plan_source_record_revision,
     publish_native_text_source_evidence,
 )
+from dungeonmind.application.vnext.record_publication import RecordPublicationIntent
+from dungeonmind.application.vnext.record_revision import RecordRevision
+from dungeonmind.contracts.vnext.publication import KnowledgePublicationReceiptV2
 from dungeonmind.domain.canonical import canonical_json
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import relational_history as history
 from tests.integration.test_postgres_vnext_native_source_admission import _init, _repository
 from tests.unit.test_vnext_native_source_admission import _request
+from tests.unit.test_vnext_record_publication import _receipt
 
 pytestmark = pytest.mark.integration
+
+
+def _verify(conn, step, intent, receipt, revision):
+    intent.verify(
+        receipt=receipt,
+        revision=revision,
+        read_change=lambda opening, closing: history._read_change(
+            conn, step, opening=opening, closing=closing
+        ),
+    )
 
 
 def _stage_append(conn, step, plan):
@@ -33,7 +47,13 @@ def test_two_record_steps_match_independent_snapshot_exports(pg):
     with pg.database.transaction() as conn:
         history._create_tables(conn)
         parent = history._read_revision_header(conn, space, snapshot_id)
+        conn.execute("""
+            CREATE TEMP TABLE published (
+                step bigint PRIMARY KEY, receipt jsonb NOT NULL, header jsonb NOT NULL
+            ) ON COMMIT DROP
+        """)
         snapshots = []
+        intents = []
         for step in (1, 2):
             args = dict(space_id=space, admission_id=f"admit:{step}", body=f"source {step}")
             plan, child = plan_source_record_revision(
@@ -42,8 +62,16 @@ def test_two_record_steps_match_independent_snapshot_exports(pg):
                 **pins,
             )
             expected_id = child.revision_id
+            intents.append(RecordPublicationIntent.from_plan(args["admission_id"], child))
             _stage_append(conn, step, plan)
-            history._verify_record_revision(conn, step, child, expected_id=expected_id)
+            conn.execute(
+                "INSERT INTO pg_temp.published VALUES (%s,%s::jsonb,%s::jsonb)",
+                (
+                    step,
+                    _receipt(intents[-1], child).model_dump_json(),
+                    child.model_dump_json(),
+                ),
+            )
             receipt = publish_native_text_source_evidence(
                 repository=repo, request=_request(parent_revision_id=snapshot_id, **args), **pins
             )
@@ -52,6 +80,16 @@ def test_two_record_steps_match_independent_snapshot_exports(pg):
             snapshots.append(repo.get_revision(space, snapshot_id).graph_payload)
             parent = child
         for step, payload in enumerate(snapshots, 1):
+            row = conn.execute(
+                "SELECT receipt, header FROM pg_temp.published WHERE step=%s", (step,)
+            ).fetchone()
+            _verify(
+                conn,
+                step,
+                intents[step - 1],
+                KnowledgePublicationReceiptV2.model_validate(row["receipt"]),
+                RecordRevision.model_validate(row["header"]),
+            )
             assert canonical_json(history._export(conn, step)) == canonical_json(payload)
 
 
@@ -83,12 +121,13 @@ def test_readback_rejects_wrong_header_or_any_endpoint_drift(pg, corruption, mon
             )
             _stage_append(conn, step, plan)
             parent = child
-        expected_id = child.revision_id
+        intent = RecordPublicationIntent.from_plan(request.admission_id, child)
+        receipt = _receipt(intent, child)
         with monkeypatch.context() as patch:
             patch.setattr(history, "_read_change", lambda *a, **k: pytest.fail("untrusted count"))
             forged = child.model_copy(update={"opened": 10**10})
-            with pytest.raises(PersistenceIntegrityError, match="identity"):
-                history._verify_record_revision(conn, 2, forged, expected_id=expected_id)
+            with pytest.raises(PersistenceIntegrityError, match="header"):
+                _verify(conn, 2, intent, receipt, forged)
         conn.execute(corruption)
         with pytest.raises(PersistenceIntegrityError, match="change mismatch"):
-            history._verify_record_revision(conn, 2, child, expected_id=expected_id)
+            _verify(conn, 2, intent, receipt, child)
