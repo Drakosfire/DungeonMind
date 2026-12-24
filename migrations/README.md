@@ -171,3 +171,34 @@ Downgrade refuses populated intervals. On an empty table it removes the
 triggers, functions and table and leaves the shared btree_gist extension
 installed. Rehearse upgrade, rollback and re-upgrade on a disposable backup
 and compare original heads, events, receipts and revision fingerprints.
+
+## Record publication proofs in 0032
+
+This migration prepares the existing revision, publication receipt and text
+admission tables for two distinct proof formats. It leaves snapshot writers
+active. The validated native_record_activation_pending check rejects record
+revisions, including writes outside Core. The receipt and source foreign keys
+then prevent their dependent v2 rows. Keep this fence in place. Conversion
+requires a separate migration that protects authoritative rows from staged
+invalidation and handles retirement, recovery and incompatible writers.
+
+Schedule an exclusive migration window. PostgreSQL validates the existing
+rows and builds two unique indexes to support the composite foreign keys.
+An unknown revision or receipt format, or an admission linked to the wrong
+child, aborts the transaction. Investigate the original data before retrying.
+No application grants, deletion trigger changes or backfill are included.
+
+The revision_schema and publication_schema columns default to the snapshot
+formats. These relational discriminators are outside the canonical receipt.
+Snapshot revisions still require the graph and its digest, including after
+retirement. A record child instead carries a versioned header with a parent
+and no graph payload or graph hash. Its receipt carries the header and
+change digests. PostgreSQL checks the format, digest shape, ID prefix and
+reference identities. Core must verify the full canonical digests, expected
+parent, source proofs and actual record endpoints in a consistent snapshot.
+
+Verify the activation check and both foreign keys after restore. Compare
+the original receipt fields, admission rows, event positions, heads, revision
+fingerprints and guard ownership against the backup. Exclude only the new
+columns in that comparison and check their snapshot defaults separately.
+Downgrade to 0031 restores the old constraints and refuses record revisions.

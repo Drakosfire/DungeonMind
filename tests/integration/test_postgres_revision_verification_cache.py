@@ -42,7 +42,9 @@ def _setup(dsn, payload=None):
         "graph_payload",
     ],
 )
-def test_every_mutable_source_field_rechecked_before_cached_return(migrated_database, pg, column):
+def test_every_mutable_source_field_rechecked_before_cached_return(
+    migrated_database, pg, column, monkeypatch
+):
     del pg
     db, ordinary, cached, cache, stored = _setup(migrated_database)
     value = {
@@ -55,14 +57,21 @@ def test_every_mutable_source_field_rechecked_before_cached_return(migrated_data
         "revision_payload": jsonb({**stored.revision.model_dump(mode="json"), "unknown": True}),
         "graph_payload": jsonb({"changed": True}),
     }[column]
-    with db.transaction() as conn:
-        conn.execute(
-            sql.SQL(
-                "UPDATE dungeonmind.knowledge_revisions SET {}=%s "
-                "WHERE space_id=%s AND revision_id=%s"
-            ).format(sql.Identifier(column)),
-            (value, SPACE, stored.revision.revision_id),
-        )
+    if column == "schema_version":
+        # 0032 rejects this corruption at write time. Still exercise both
+        # verifiers with a forged column returned by the database.
+        for name in ("_REVISION_SELECT", "_RAW_REVISION_SELECT"):
+            projection = getattr(k, name).replace("schema_version,", "'forged' AS schema_version,")
+            monkeypatch.setattr(k, name, projection)
+    else:
+        with db.transaction() as conn:
+            conn.execute(
+                sql.SQL(
+                    "UPDATE dungeonmind.knowledge_revisions SET {}=%s "
+                    "WHERE space_id=%s AND revision_id=%s"
+                ).format(sql.Identifier(column)),
+                (value, SPACE, stored.revision.revision_id),
+            )
     previous_bytes = cache.retained_bytes
     with pytest.raises(PersistenceIntegrityError) as expected:
         ordinary.get_revision(SPACE, stored.revision.revision_id)
