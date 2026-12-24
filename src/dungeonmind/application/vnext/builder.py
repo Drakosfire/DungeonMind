@@ -7,7 +7,7 @@ without performing scope/visibility/domain admission or introducing domain/TTRPG
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass
 
 from dungeonmind.contracts.vnext.common import (
@@ -200,6 +200,21 @@ def _decode_records(
         aliases_dict[al_id] = _parse_alias(al)
 
     # --- 4. Assertions ---
+    assertions_dict = _parse_assertion_rows(
+        raw_assertions, entities_dict, evidence_dict, audience_schema=audience_schema
+    )
+    identity = _parse_revision_identity(revision)
+    return identity, entities_dict, assertions_dict, aliases_dict, evidence_dict
+
+
+def _parse_assertion_rows(
+    raw_assertions: Sequence[Assertion | AssertionV2],
+    entities_dict: Container[str],
+    evidence_dict: Mapping[str, ParsedEvidenceRef],
+    *,
+    audience_schema: bool,
+) -> dict[str, ParsedAssertion]:
+    """Validate assertion rows against the supplied entity and evidence dependencies."""
     assertions_dict: dict[str, ParsedAssertion] = {}
     for a in raw_assertions:
         aid = str(a.assertion_id)
@@ -263,10 +278,7 @@ def _decode_records(
             metadata=parsed_metadata,
         )
 
-    # --- 5. Identity ---
-    identity = _parse_revision_identity(revision)
-
-    return identity, entities_dict, assertions_dict, aliases_dict, evidence_dict
+    return assertions_dict
 
 
 def _build_graph_overview(
