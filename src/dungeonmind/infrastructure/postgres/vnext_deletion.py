@@ -137,7 +137,13 @@ def _history(conn: Connection[Any], request: DeletionRequest, *, lock: bool) -> 
     return affected
 
 
-def _source_proofs(conn: Connection[Any], space: str, *, lock: bool) -> set[str]:
+def _source_proofs(
+    conn: Connection[Any],
+    space: str,
+    *,
+    lock: bool,
+    audited_records: dict[str, bool] | None = None,
+) -> set[str]:
     """Verify all scoped links before using any of them to rule out a dependency.
 
     Filtering by origin, publication or mode first would miss damaged rows.
@@ -175,6 +181,14 @@ def _source_proofs(conn: Connection[Any], space: str, *, lock: bool) -> set[str]
     ).fetchall()
     # Acquire the requested publication and admission locks before any
     # record source readback. Every evidence introduction needs a companion.
+    if audited_records is not None:
+        # One receipt per v2 header, including retired creations. Only the
+        # record planner can attest to a complete, checkpoint-verified history.
+        if sorted(record_children.values()) != sorted(audited_records):
+            raise PersistenceIntegrityError("record publication coverage mismatch")
+        record_children = {
+            key: rid for key, rid in record_children.items() if not audited_records[rid]
+        }
     record_sources = {
         key: rid
         for key, rid in record_children.items()
