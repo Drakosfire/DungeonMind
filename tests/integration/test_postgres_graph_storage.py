@@ -41,6 +41,8 @@ def test_backfill_and_snapshot_world_removal_preserve_other_spaces(pg, monkeypat
         receipt = _migration(conn, monkeypatch, "0038_receipt_storage")
         checkpoint = _migration(conn, monkeypatch, "0039_checkpoint_receipt")
         pdf = _migration(conn, monkeypatch, "0040_record_pdf_receipt")
+        release = _migration(conn, monkeypatch, "0041_record_world_release")
+        release["downgrade"]()
         pdf["downgrade"]()
         checkpoint["downgrade"]()
         receipt["downgrade"]()
@@ -52,6 +54,7 @@ def test_backfill_and_snapshot_world_removal_preserve_other_spaces(pg, monkeypat
         receipt["upgrade"]()
         checkpoint["upgrade"]()
         pdf["upgrade"]()
+        release["upgrade"]()
         assert _registrations(conn) == [_snapshot(s) for s in sorted([SPACE, "other"])]
     host = Host(pg)
     preview = host.api.preview(request=host.request())
