@@ -202,3 +202,13 @@ the original receipt fields, admission rows, event positions, heads, revision
 fingerprints and guard ownership against the backup. Exclude only the new
 columns in that comparison and check their snapshot defaults separately.
 Downgrade to 0031 restores the old constraints and refuses record revisions.
+
+## Native admission span lookup in 0033
+
+The existing span and evidence ID keys support individual reads. To check a
+complete stored admission, Core also reads all its indexed proofs by space
+and admission ID. The new B-tree supports this pair for both proof versions,
+including a check for unexpected extra spans. It contains no source body or
+proof payload. Allow for an index build that blocks writes to the span table
+during upgrade. Downgrade removes only the index. No activation, application
+privilege or stored receipt changes are required.
