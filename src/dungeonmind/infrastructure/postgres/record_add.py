@@ -182,6 +182,9 @@ class RecordAddCommand:
     source: RecordSourceCommand
     source_intent: RecordPublicationIntent
     authorize: Callable[[Connection[Any], _Contribution], bool]
+    # When a coordinator has reviewed a record parent, bind the complete
+    # header on every plan, including locked dispatch and historical retry.
+    expected_parent_header_sha256: str | None = None
 
     def _plan(self, conn: Connection[Any]) -> RecordAdd:
         contribution = self.contribution.model_copy(deep=True)
@@ -191,6 +194,11 @@ class RecordAddCommand:
         source = _verified_source(conn, space, self.source, self.source_intent)
         rid = self.publication.expected_parent_revision_id
         parent, step = _header(conn, space, rid)
+        if self.expected_parent_header_sha256 is not None and (
+            not isinstance(parent, RecordRevision)
+            or parent.header_sha256 != self.expected_parent_header_sha256
+        ):
+            raise PersistenceIntegrityError("reviewed record parent header mismatch")
         head = _read_head(conn, space)
         if head is None:
             raise PersistenceIntegrityError("missing publication head")

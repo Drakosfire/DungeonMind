@@ -36,6 +36,11 @@ def change_digest(*, opened: RecordVersions, closed: RecordVersions) -> str:
     )
 
 
+def record_revision_id(header_sha256: str) -> str:
+    """The expected native address of a complete record header digest."""
+    return f"{REVISION_ID_PREFIX}:{header_sha256[:REVISION_ID_HEX_LENGTH]}"
+
+
 class RecordRevision(DungeonMindModel):
     """Internal native child header. Its address excludes physical database positions."""
 
@@ -61,9 +66,12 @@ class RecordRevision(DungeonMindModel):
         return value
 
     @property
+    def header_sha256(self) -> str:
+        return canonical_sha256(self.model_dump(mode="json"))
+
+    @property
     def revision_id(self) -> str:
-        digest = canonical_sha256(self.model_dump(mode="json"))
-        return f"{REVISION_ID_PREFIX}:{digest[:REVISION_ID_HEX_LENGTH]}"
+        return record_revision_id(self.header_sha256)
 
     def verify_change(
         self, *, expected_id: str, opened: RecordVersions, closed: RecordVersions
