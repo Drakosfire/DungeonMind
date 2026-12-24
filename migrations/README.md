@@ -135,3 +135,39 @@ joins exactly one original receipt on both IDs, each receipt has that
 marker and no cancelled operation shares either key with a receipt.
 Check trigger ownership, enabled state and grants before admitting writes.
 A missing or mismatched decision cannot authorize release of a host claim.
+
+## Isolated native record storage in 0031
+
+This step creates an empty logged table. Keep snapshots authoritative. Do
+not enable a consumer or dual-write. Use only isolated copies for conversion.
+No application grants, backfill or revision format changes are included.
+
+Start with the owner and guard configuration from 0027 through 0030. Install
+the PostgreSQL btree_gist extension package in the server image. The upgrade
+creates the extension if absent and requires the corresponding privileges.
+It uses GiST to reject overlapping half-open intervals per space, collection
+and record. The two endpoints reference actual publication events in that
+space. A missing end denotes the current version. Separate indexes support
+exact current lookup and readback of records opening or closing at one event.
+Core must still verify native schema, references, authorization and completeness.
+
+Conversion runs as the trusted database owner under READ COMMITTED. Lock
+the space before taking the source history, then insert final intervals
+within the same transaction. The import trigger checks the space lock and
+deletion ledger on each insert. A historical interval is immutable during
+staging. Discard and rebuild a stale import. The row body holds private
+World data. Keep ordinary readers and writers off this table.
+
+Before cutover, any permanent deletion receipt discards the entire staged
+copy for its space in that transaction. This applies even to a receipt from
+an older writer. World purge removes events before writing its receipt, so
+the two foreign keys are checked at commit. Preserve ownership of the
+discard_record_import trigger function by dungeonmind_deletion_guard, with
+only DELETE and SELECT(space_key) on the new table. Verify the trigger,
+grants and extension after restore. Never use this invalidation policy for
+authoritative rows. Replace it with scoped retirement before switching storage.
+
+Downgrade refuses populated intervals. On an empty table it removes the
+triggers, functions and table and leaves the shared btree_gist extension
+installed. Rehearse upgrade, rollback and re-upgrade on a disposable backup
+and compare original heads, events, receipts and revision fingerprints.

@@ -39,6 +39,7 @@ EXPECTED_TABLES = {
     "world_identity_claim",
     "deletion_decision",
     "knowledge_revisions",
+    "knowledge_record_versions",
     "selective_read_activations",
     "selective_read_proofs",
     "selective_read_records",
@@ -91,7 +92,7 @@ def test_vector_extension_and_schema_tables(db) -> None:
 
         version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
         assert version is not None
-        assert version["version_num"] == "0030_native_revision_positions"
+        assert version["version_num"] == "0031_native_record_versions"
 
         constraints = conn.execute(
             """
@@ -281,7 +282,7 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
         database = PostgresDatabase(target)
         with database.connect() as conn:
             version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
-            assert version["version_num"] == "0030_native_revision_positions"
+            assert version["version_num"] == "0031_native_record_versions"
             tables = conn.execute(
                 """
                 SELECT COUNT(*) AS n
