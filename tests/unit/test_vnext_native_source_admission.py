@@ -25,9 +25,9 @@ from dungeonmind.application.vnext.native_source_access import (
     open_native_text_source_access_context,
 )
 from dungeonmind.application.vnext.native_source_admission import (
-    _build_command,
-    build_native_source_write_parts,
+    _snapshot_command,
     native_source_command_sha256,
+    plan_native_source_append,
     publish_native_text_source_evidence,
 )
 from dungeonmind.contracts.vnext.common import LabelsAnyVisibility, PublicVisibility
@@ -151,6 +151,12 @@ def test_public_admission_commits_exact_body_span_and_child_evidence(migrated):
         semantic_profile=profile,
     )
 
+    # Full companion and publication receipts emitted by b1072e5.
+    expected = (
+        "d2ae4d530f15324108b90040947022c9fa102a633b2dce82cd472cc536c58748"
+        if migrated else "0a05aee0abc2cdcf750cce53b43ae07c5d92798b4e91aed9b8a6c15bcaabd88d"
+    )
+    assert canonical_sha256(receipt.model_dump(mode="json")) == expected
     assert repository.get_head(request.space_id).head_revision_id == receipt.published_revision_id
     child = repository.get_revision(request.space_id, receipt.published_revision_id)
     assert child is not None
@@ -341,14 +347,11 @@ def test_atomic_failure_rolls_back_child_receipts_events_and_epoch(failpoint: st
     request = _request(parent_revision_id=genesis.published_revision_id)
     parent = repository.get_revision("space:native-source", genesis.published_revision_id)
     assert parent is not None
-    parts = build_native_source_write_parts(request=request)
-    command = _build_command(
-        request=request,
-        parent=parent,
-        parts=parts,
-        domain_contract=domain,
-        semantic_profile=profile,
+    append = plan_native_source_append(
+        request=request, parent=parent.revision, domain_contract=domain, semantic_profile=profile,
     )
+    parts = append.parts
+    command = _snapshot_command(append, admission.decode_native_graph_payload(parent.graph_payload))
     command_sha = native_source_command_sha256(
         request=request,
         command=command,
@@ -621,3 +624,159 @@ def test_additive_native_source_contract_artifact_is_reproducible():
     bundle["aggregate_sha256"] = canonical_sha256(bundle)
     expected = json.dumps(bundle, sort_keys=True, indent=2) + "\n"
     assert CONTRACT_PATH.read_text(encoding="utf-8") == expected
+
+
+def test_append_plan_uses_only_header_and_declared_source_inputs(monkeypatch):
+    repository, domain, profile, genesis = _initialized()
+    request = _request(parent_revision_id=genesis.published_revision_id)
+    header = repository.get_revision(request.space_id, genesis.published_revision_id).revision
+    request.origin = NativeTextSourceOriginV1(namespace="lab", object_id="doc", revision_id="v1")
+    request.spans.append(request.spans[0].model_copy(update={"client_ref": "another"}))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("planning must not materialize a graph")
+
+    for name in ("encode_native_graph_payload", "decode_native_graph_payload", "_snapshot_command"):
+        monkeypatch.setattr(admission, name, forbidden)
+    plan = plan_native_source_append(
+        parent=header, request=request, domain_contract=domain, semantic_profile=profile,
+    )
+    assert plan.parts.body_bytes == BODY.encode()
+    assert len(plan.parts.evidence) == len(plan.parts.span_proofs) == 2
+    for item, proof in zip(plan.parts.evidence, plan.parts.span_proofs, strict=True):
+        assert proof.evidence_ref_id == item.evidence_ref_id
+        assert proof.span_id == item.source_span_ref_id
+        assert proof.slice_sha256 == request.expected_body_sha256
+    request.spans.clear()
+    request.origin.object_id = "other"
+    header.operation_ids.clear()
+    assert plan.request.origin.object_id == "doc"
+    assert len(plan.request.spans) == 2
+    assert plan.parent.operation_ids
+    assert repository.get_head(request.space_id).head_revision_id == genesis.published_revision_id
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("space", "parent_space_mismatch"),
+        ("revision", "parent_revision_mismatch"),
+        ("schema", "graph_schema_not_native"),
+        ("domain", "descriptor_snapshot_mismatch"),
+        ("profile", "descriptor_snapshot_mismatch"),
+        ("label", "artifact_visibility_undeclared"),
+        ("span", "span_digest_mismatch"),
+        ("body", "body_digest_mismatch"),
+        ("duplicate", "allocated_evidence_collision"),
+    ],
+)
+def test_append_refuses_invalid_inputs_before_graph_decode(monkeypatch, fault, reason):
+    repo, domain, profile, genesis = _initialized()
+    request = _request(parent_revision_id=genesis.published_revision_id)
+    parent = repo.get_revision(request.space_id, genesis.published_revision_id).revision
+    if fault == "space":
+        request.space_id = "wrong"
+    elif fault == "revision":
+        request.expected_parent_revision_id = "another"
+    elif fault == "schema":
+        parent.graph_schema = "unsupported"
+    elif fault == "domain":
+        domain.domain_revision = "changed"
+    elif fault == "profile":
+        profile.profile_revision = "changed"
+    elif fault == "label":
+        request.visibility = LabelsAnyVisibility(kind="labels_any", labels=["test:unknown"])
+    elif fault == "span":
+        request.spans[0].expected_slice_sha256 = "0" * 64
+    elif fault == "body":
+        request.body_text += "changed"
+    elif fault == "duplicate":
+        request.spans.append(request.spans[0].model_copy(update={"client_ref": "another"}))
+        allocate = admission.allocate_native_source_id
+
+        def collide(**kwargs):
+            if kwargs["identity_kind"] == "evidence":
+                return "ev:collision"
+            return allocate(**kwargs)
+
+        monkeypatch.setattr(admission, "allocate_native_source_id", collide)
+    with pytest.raises(NativeTextSourceAdmissionIntegrityError) as error:
+        plan_native_source_append(
+            parent=parent, request=request, domain_contract=domain, semantic_profile=profile,
+        )
+    assert error.value.reason == reason
+
+
+def test_snapshot_publication_decodes_each_graph_once_before_repository_lock(monkeypatch):
+    repo, domain, profile, genesis = _initialized()
+    request = _request(parent_revision_id=genesis.published_revision_id)
+    decode = admission.decode_native_graph_payload
+    publish = repo.publish_native_text_source_evidence
+    seen = []
+
+    def track(payload, **kwargs):
+        seen.append(len(payload["evidence"]))
+        return decode(payload, **kwargs)
+
+    def intercept(**kwargs):
+        assert seen == [0, 1]
+        return publish(**kwargs)
+
+    monkeypatch.setattr(admission, "decode_native_graph_payload", track)
+    monkeypatch.setattr(repo, "publish_native_text_source_evidence", intercept)
+    publish_native_text_source_evidence(
+        repository=repo, request=request, domain_contract=domain, semantic_profile=profile,
+    )
+    # The locked repository must independently inspect both snapshots.
+    assert seen == [0, 1, 0, 1]
+
+
+@pytest.mark.parametrize("fault", ["evidence", "operation", "other_records"])
+def test_snapshot_projection_drift_fails_before_publication(monkeypatch, fault):
+    repo, domain, profile, genesis = _initialized()
+    request = _request(parent_revision_id=genesis.published_revision_id)
+    project = admission._snapshot_command
+
+    def damaged(*args):
+        command = project(*args)
+        if fault == "evidence":
+            command.graph_payload["evidence"][0]["evidence_role"] = "context"
+        elif fault == "operation":
+            command.operation_ids = ["op:wrong"]
+        else:
+            command.graph_payload["entities"].append({"entity_id": "ent:wrong"})
+        return command
+
+    monkeypatch.setattr(admission, "_snapshot_command", damaged)
+    monkeypatch.setattr(
+        repo, "publish_native_text_source_evidence",
+        lambda **kwargs: pytest.fail("unexpected dispatch"),
+    )
+    with pytest.raises(NativeTextSourceAdmissionIntegrityError):
+        publish_native_text_source_evidence(
+            repository=repo, request=request, domain_contract=domain, semantic_profile=profile,
+        )
+    assert repo.get_head(request.space_id).head_revision_id == genesis.published_revision_id
+
+
+@pytest.mark.parametrize("change", ["profile", "domain", "visibility"])
+def test_replay_with_changed_pins_or_declarations_is_still_a_conflict(change):
+    repo, domain, profile, genesis = _initialized()
+    request = _request(parent_revision_id=genesis.published_revision_id)
+
+    def publish():
+        return publish_native_text_source_evidence(
+            repository=repo, request=request, domain_contract=domain, semantic_profile=profile,
+        )
+
+    first = publish()
+    if change == "domain":
+        domain.domain_revision = "different"
+    elif change == "profile":
+        profile.profile_revision = "different"
+    else:
+        request.visibility = LabelsAnyVisibility(kind="labels_any", labels=["test:other"])
+    with pytest.raises(KnowledgePublicationIdempotencyConflictError):
+        publish()
+    assert repo.get_head(request.space_id).head_revision_id == first.published_revision_id
+    assert repo.get_native_source_admission_receipt(request.space_id, request.admission_id) == first
