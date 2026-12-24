@@ -880,10 +880,10 @@ def _insert_space_provisioning_receipt(
     )
 
 
-def _read_prospective_result(
+def _read_result_row(
     conn: Connection[Any], space_id: str, publication_id: str
-) -> KnowledgeProspectivePublicationResult | None:
-    row = conn.execute(
+) -> dict[str, Any] | None:
+    return conn.execute(
         sql.SQL(
             """
             SELECT schema_version, space_id, publication_id,
@@ -895,6 +895,12 @@ def _read_prospective_result(
         ).format(sql.Identifier(SCHEMA)),
         (space_id, publication_id),
     ).fetchone()
+
+
+def _read_prospective_result(
+    conn: Connection[Any], space_id: str, publication_id: str
+) -> KnowledgeProspectivePublicationResult | None:
+    row = _read_result_row(conn, space_id, publication_id)
     if row is None:
         return None
     fingerprint = row["record_fingerprint"]
