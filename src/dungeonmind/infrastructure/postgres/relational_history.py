@@ -13,7 +13,6 @@ from psycopg import Connection
 
 from ...application.vnext.builder import build_parsed_knowledge_revision
 from ...application.vnext.materialization import decode_native_graph_payload
-from ...application.vnext.record_revision import RecordRevision
 from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...domain.canonical import canonical_json, canonical_sha256, sha256_text
 from ...domain.errors import PersistenceIntegrityError
@@ -165,15 +164,6 @@ def _read_change(
             raise PersistenceIntegrityError("duplicate record endpoint")
         versions[key] = (row["position_override"], canonical_sha256(row["body"]))
     return opened, closed
-
-
-def _verify_record_revision(
-    conn: Connection[Any], step: int, revision: RecordRevision, *, expected_id: str
-) -> None:
-    if revision.revision_id != expected_id:
-        raise PersistenceIntegrityError("record revision identity mismatch")
-    opened, closed = _read_change(conn, step, opening=revision.opened, closing=revision.closed)
-    revision.verify_change(expected_id=expected_id, opened=opened, closed=closed)
 
 
 def _verify_change(
