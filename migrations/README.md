@@ -338,3 +338,18 @@ After restore verify both receipt triggers, their complementary conditions,
 function ownership, invoker mode and grants. Probe the intended role and
 a receipt-only role before reopening writes. Downgrade refuses a stored
 checkpoint receipt. Storage activation remains blocked.
+
+### Restricted service rehearsal
+
+Use `tests/integration/test_postgres_record_deletion_role.py` as a
+disposable privilege probe for entity and assertion deletion. It exercises
+a separate non-owner role on fresh connections. The authority reads the
+receipt and decision ledgers, takes row locks, inserts the checkpoint and
+removes selected intervals and derived artifacts. This is a trusted service
+role. Keep it separate from ordinary graph users. The test grants include
+column UPDATE for row locks and are not a deployment script.
+
+Before enabling a service, verify a denied confirmation leaves the graph
+intact. Verify explicit checkpoint permission then allows confirmation.
+Revoke that permission and check receipt, decision and retry from the
+locked recovery scope. None of those reads should need a second mutation.
