@@ -59,6 +59,7 @@ from .materialization import (
 from .model import ParsedKnowledgeRevision
 from .ports import NativeSourceEvidenceRepository
 from .publication import _verified_receipt_revision
+from .record_revision import RecordRevision, change_digest
 from .records import StoredKnowledgeRevision
 
 _IDENTITY_SCHEMA = "dm_native_source_identity_v1"
@@ -328,14 +329,14 @@ def build_native_source_write_parts(
 class NativeSourceAppend:
     """One evidence-only change. The parent header supplies all inherited pins."""
 
-    parent: KnowledgeRevision
+    parent: KnowledgeRevision | RecordRevision
     request: NativeTextSourceAdmissionV1
     parts: NativeSourceWriteParts
 
 
 def plan_native_source_append(
     *,
-    parent: KnowledgeRevision,
+    parent: KnowledgeRevision | RecordRevision,
     request: NativeTextSourceAdmissionV1,
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
@@ -373,6 +374,55 @@ def plan_native_source_append(
             _fail("evidence_source_annotation_undeclared")
 
     return NativeSourceAppend(parent=parent, request=request, parts=parts)
+
+
+def plan_source_record_revision(
+    *,
+    parent: KnowledgeRevision | RecordRevision,
+    request: NativeTextSourceAdmissionV1,
+    domain_contract: DomainContractDescriptor,
+    semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
+) -> tuple[NativeSourceAppend, RecordRevision]:
+    """Bind the exact planned change to its verified parent without a graph payload."""
+    append = plan_native_source_append(
+        parent=parent, request=request,
+        domain_contract=domain_contract, semantic_profile=semantic_profile,
+    )
+    parent, request, parts = append.parent, append.request, append.parts
+    opened = {
+        ("evidence", item.evidence_ref_id): (None, canonical_sha256(item.model_dump(mode="json")))
+        for item in parts.evidence
+    }
+    if len(opened) != len(request.spans) or len(opened) != len(parts.evidence):
+        _fail("allocated_evidence_collision")
+    command = canonical_sha256(
+        {
+            "schema": "dm_native_source_record_command_v1",
+            "request": request.model_dump(mode="json"),
+            "artifact": parts.artifact.model_dump(mode="json"),
+            "revision": parts.revision.model_dump(mode="json"),
+            "spans": [proof.model_dump(mode="json") for proof in parts.span_proofs],
+            "body_sha256": hashlib.sha256(parts.body_bytes).hexdigest(),
+        }
+    )
+    return append, RecordRevision(
+        space_id=parent.space_id,
+        parent_revision_id=parent.revision_id,
+        operation_ids=(request.admission_id,),
+        created_at=request.created_at,
+        graph_schema=parent.graph_schema,
+        domain_contract_ref=parent.domain_contract_ref.model_copy(deep=True),
+        semantic_profile_ref=parent.semantic_profile_ref.model_copy(deep=True),
+        migration_origin_ref=(
+            parent.migration_origin_ref.model_copy(deep=True)
+            if parent.migration_origin_ref
+            else None
+        ),
+        command_sha256=command,
+        change_sha256=change_digest(opened=opened, closed={}),
+        opened=len(opened),
+        closed=0,
+    )
 
 
 def _validate_snapshot_envelope(

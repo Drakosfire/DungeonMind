@@ -13,6 +13,7 @@ from psycopg import Connection
 
 from ...application.vnext.builder import build_parsed_knowledge_revision
 from ...application.vnext.materialization import decode_native_graph_payload
+from ...application.vnext.record_revision import RecordRevision
 from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...domain.canonical import canonical_json, canonical_sha256, sha256_text
 from ...domain.errors import PersistenceIntegrityError
@@ -151,18 +152,35 @@ _ENDPOINTS = """
 """
 
 
-def _verify_change(
-    conn: Connection[Any], step: int, revision: KnowledgeRevision, expected: _ChangeProof
-) -> None:
-    """Check both indexed endpoint sets, including one sentinel for unexpected rows."""
+def _read_change(
+    conn: Connection[Any], step: int, *, opening: int, closing: int
+) -> tuple[_Versions, _Versions]:
+    """Read at most the pinned counts plus one sentinel per direction."""
     opened: _Versions = {}
     closed: _Versions = {}
-    for row in conn.execute(_ENDPOINTS, (step, expected.opened + 1, step, expected.closed + 1)):
+    for row in conn.execute(_ENDPOINTS, (step, opening + 1, step, closing + 1)):
         versions = opened if row["opened"] else closed
         key = (row["kind"], row["record_id"])
         if key in versions:
             raise PersistenceIntegrityError("duplicate record endpoint")
         versions[key] = (row["position_override"], canonical_sha256(row["body"]))
+    return opened, closed
+
+
+def _verify_record_revision(
+    conn: Connection[Any], step: int, revision: RecordRevision, *, expected_id: str
+) -> None:
+    if revision.revision_id != expected_id:
+        raise PersistenceIntegrityError("record revision identity mismatch")
+    opened, closed = _read_change(conn, step, opening=revision.opened, closing=revision.closed)
+    revision.verify_change(expected_id=expected_id, opened=opened, closed=closed)
+
+
+def _verify_change(
+    conn: Connection[Any], step: int, revision: KnowledgeRevision, expected: _ChangeProof
+) -> None:
+    """Check both indexed endpoint sets, including one sentinel for unexpected rows."""
+    opened, closed = _read_change(conn, step, opening=expected.opened, closing=expected.closed)
     if _proof(revision, opened=opened, closed=closed) != expected:
         raise PersistenceIntegrityError("record change proof mismatch")
 
