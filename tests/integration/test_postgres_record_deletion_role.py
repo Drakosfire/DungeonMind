@@ -103,6 +103,7 @@ def _service(db):
                     REVOKE ALL ON ALL TABLES IN SCHEMA dungeonmind FROM {role};
                     REVOKE ALL ON FUNCTION dungeonmind.check_checkpoint_receipt() FROM {role};
                     REVOKE ALL ON FUNCTION dungeonmind.check_record_pdf_receipt() FROM {role};
+                    REVOKE ALL ON FUNCTION dungeonmind.release_record_world(text) FROM {role};
                     REVOKE ALL ON SCHEMA dungeonmind FROM {role};
                     DROP ROLE {role}
                 """).format(role=role)
