@@ -233,3 +233,27 @@ Verify an ordinary snapshot upgrade, downgrade to 0033 and re-upgrade with
 the original data and guard grants. Downgrade refuses any revision without
 a snapshot body. Never supply a placeholder body to satisfy the old schema.
 Use a verified restore or forward recovery after record publication.
+
+## Restricted interval writes in 0035
+
+The original import function performed its row lock and deletion receipt
+queries under the caller. A restricted role with permission to insert
+intervals therefore needed ledger access. Keep ledger access private.
+
+Migration 0035 keeps the existing invoker trigger for the isolation check,
+space lock and update refusal. A separate AFTER INSERT trigger checks the
+new row against permanent deletion receipts under the dedicated
+`dungeonmind_deletion_guard` owner. Both run within the same transaction.
+A violation aborts the statement. This migration grants no new application
+privileges and does not activate records or change staged invalidation.
+
+Drain interval writes during upgrade and downgrade. The migration locks
+the interval table exclusively. Use the same trusted migration principal
+and dedicated role as 0027. Verify both trigger bindings and owners after
+restore, then exercise allowed inserts, denied references and concurrent
+deletion with a disposable restricted role. Do not grant direct ledger
+access or function execution to interval writers.
+
+Downgrade restores the original invoker function and retains all rows.
+The restricted role will again be unable to insert intervals through that
+function. Stop those writers before downgrading.
