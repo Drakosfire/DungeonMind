@@ -17,7 +17,7 @@ from ...domain.canonical import canonical_json, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import _publication_header
-from .record_checkpoint import _verify_checkpoint_decision
+from .record_checkpoint import _checkpoint_candidate, _verify_checkpoint_decision
 from .relational_history import _KEYS, HistoryRehearsal, _lineage, _rehearse
 from .vnext_deletion import _load_graph
 from .vnext_knowledge import _read_head, _read_revision, _read_revision_header, _reconstruct
@@ -120,12 +120,12 @@ def _record_graph(
 
 
 def _v1_graph(
-    conn: Connection[Any], space: str, rid: str, step: int, *, retired: bool
+    conn: Connection[Any], space: str, rid: str, step: int, *, retired: bool, operations: object
 ) -> dict[str, Any]:
     # An imported graph keeps its exact array order even if a later record
     # exists. A v1 child after record publication must be a verified checkpoint.
     # Neither an operation name nor a failed fingerprint selects the encoder.
-    if not conn.execute(
+    prior_append = conn.execute(
         """
         SELECT 1 FROM dungeonmind.knowledge_head_events e
         JOIN dungeonmind.knowledge_revisions r
@@ -134,7 +134,8 @@ def _v1_graph(
           AND r.schema_version='dm_knowledge_revision_v2' LIMIT 1
         """,
         (space, step),
-    ).fetchone():
+    ).fetchone()
+    if prior_append is None and not _checkpoint_candidate(operations):
         return _export_import(conn, space, step)
     child, actual = _publication_header(conn, space, rid, retired=retired)
     if not isinstance(child, KnowledgeRevision) or not child.parent_revision_id or step != actual:
@@ -150,7 +151,9 @@ def _v1_graph(
     ):
         raise PersistenceIntegrityError("invalid checkpoint parent position")
     _verify_checkpoint_decision(conn, parent, child)
-    return _record_graph(conn, child, step)
+    if prior_append is not None:
+        return _record_graph(conn, child, step)
+    return _export_import(conn, space, step)
 
 
 def _read_imported_revision(
@@ -174,7 +177,15 @@ def _read_imported_revision(
         return None
     if row["event_kind"] != "publish" or row["previous_revision_id"] != row["parent_revision_id"]:
         raise PersistenceIntegrityError("invalid imported revision event")
-    graph = _v1_graph(conn, space_id, revision_id, row["event_id"], retired=False)
+    payload = row["revision_payload"]
+    graph = _v1_graph(
+        conn,
+        space_id,
+        revision_id,
+        row["event_id"],
+        retired=False,
+        operations=payload.get("operation_ids") if isinstance(payload, dict) else None,
+    )
     # Preserve original v1 verification, including the full canonical digest
     # and the envelope fingerprint. This is deliberately a full export.
     return _reconstruct({**row, "graph_payload": graph}), sum(map(len, graph.values()))

@@ -1,5 +1,6 @@
 """Read-only check of an authenticated deletion link against protected PostgreSQL ledgers."""
 
+import re
 from typing import Any
 from uuid import UUID
 
@@ -11,6 +12,27 @@ from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...domain.canonical import sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .vnext_deletion import _committed_receipt, _decision_row
+
+
+def _checkpoint_candidate(operations: object) -> bool:
+    # A deletion may be the very first edit after import. The three-part
+    # commitment requires a ledger audit. It cannot by itself prove deletion.
+    return (
+        isinstance(operations, (list, tuple))
+        and len(operations) == 3
+        and all(
+            isinstance(value, str) and re.fullmatch(pattern, value)
+            for value, pattern in zip(
+                operations,
+                (
+                    r"permanent-delete:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+                    r"record-decision:v1:[0-9a-f]{64}",
+                    r"record-residuals:v1:[0-9a-f]{64}",
+                ),
+                strict=True,
+            )
+        )
+    )
 
 
 def _verify_checkpoint_decision(
@@ -53,3 +75,5 @@ def _verify_checkpoint_decision(
         target_key=row["target_key"],
         receipt=receipt,
     )
+    if row.get("checkpoint_parent_revision_id") != parent.revision_id:
+        raise PersistenceIntegrityError("checkpoint decision parent mismatch")

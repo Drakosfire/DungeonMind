@@ -16,7 +16,7 @@ from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...domain.canonical import canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
 from .record_append import _header, _publication_header
-from .record_checkpoint import _verify_checkpoint_decision
+from .record_checkpoint import _checkpoint_candidate, _verify_checkpoint_decision
 from .record_import import _read_imported_revision, _record_graph, _v1_graph
 from .record_retired_add import _audit_retired_add
 from .relational_history import _KEYS, _lineage
@@ -71,7 +71,7 @@ def _graph_at(
             _audit_retired_add(conn, header, step)
             graph = _record_graph(conn, header, step)
         else:
-            graph = _v1_graph(conn, space, rid, step, retired=True)
+            graph = _v1_graph(conn, space, rid, step, retired=True, operations=header.operation_ids)
         if canonical_sha256(graph) != retired[rid]:
             raise PersistenceIntegrityError("retired record residual drift")
     else:
@@ -146,7 +146,7 @@ def _check_links(
             ):
                 raise PersistenceIntegrityError("invalid record history link")
             records[rid] = rid in retired
-        elif records:
+        elif records or latest is not None or _checkpoint_candidate(child.operation_ids):
             if previous is None or previous.revision_id not in retired:
                 raise PersistenceIntegrityError("checkpoint requires a retired parent")
             _verify_checkpoint_decision(conn, previous, child)

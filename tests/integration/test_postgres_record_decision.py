@@ -66,14 +66,15 @@ def _insert(conn, proof, damage=None, *, checkpoint=False):
     )
 
 
-def test_same_ledger_supports_checkpoint_audit_and_exact_request_recovery(isolated, checkpoint):
+def test_legacy_receipt_can_replay_but_cannot_prove_checkpoint_parent(isolated, checkpoint):
     request, proof = checkpoint
     parent, child, saved = proof["parent"], proof["child"], proof["receipt"]
     with isolated.connect() as conn, conn.transaction(force_rollback=True):
         with pytest.raises(PersistenceIntegrityError, match="checkpoint decision"):
             _verify_checkpoint_decision(conn, parent, child)
         _insert(conn, proof)
-        _verify_checkpoint_decision(conn, parent, child)
+        with pytest.raises(PersistenceIntegrityError, match="decision parent"):
+            _verify_checkpoint_decision(conn, parent, child)
         recovered = _read_receipt(conn, request, saved.preview_sha256, saved.purge_id)
         assert recovered == saved.model_dump(mode="json")
         conn.execute(
