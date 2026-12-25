@@ -169,3 +169,21 @@ Keep all four through review and use the same selection for
 span again before writing. Historical recovery uses the original admission
 receipt with the reviewed extension intent and separate authorization.
 This path does not create new extensions.
+
+### Planning an evidence-only extension
+
+`plan_record_extension` accepts a verified native parent, an authorized
+original text receipt (v1 or v2), source bytes, descriptors and the
+authority epoch. Supply the set of requested byte intervals already
+registered on that source. Exact duplicates are invalid. Overlapping
+intervals can describe different passages. A request carrying a governed
+contribution requires a separate combined operation.
+
+The planner allocates evidence, byte proofs and bindings using the same
+rules as snapshot publication. The command pins the request, descriptors,
+original receipt and proofs. The child opens only the requested evidence.
+It does not recreate the source. The plan is neither a receipt nor
+authorization to write. The repository must verify source access,
+lineage, current epoch, expected parent and conflicts again under lock
+and publish the rows and their companion atomically. Reconcile an existing
+operation by its exact historical inputs before considering a new write.
