@@ -218,3 +218,72 @@ by comparison with the independent original. This comparison cannot
 prove that the original was complete. Verify grants, source visibility
 and consumer behavior separately. After record publication or record
 deletion, use forward recovery instead of this conversion check.
+
+## Run the offline command
+
+Use [record_history.py](../../scripts/record_history.py) from the Core
+checkout with the locked PostgreSQL extra. This is a maintenance tool for
+an isolated, owner-preserving restore with writers stopped. Keep the
+backup, pins and reports private. The command never changes constraints,
+roles, source permissions or application bindings. A normal installation
+through migration 0046 refuses conversion. Do not remove those guards.
+
+Set `DUNGEONMIND_OFFLINE_DATABASE_URL` privately to the direct PostgreSQL
+connection string for the copy, including the database name. Use a
+dedicated maintenance account with full visibility and permission to
+read `pg_control_system()`. Check the target against the restore record.
+The following query on the intended copy identifies the three database
+pins. Physical copies can share identifiers, so also verify the endpoint.
+
+```sql
+SELECT current_database() AS database, oid::text AS database_oid,
+       (pg_control_system()).system_identifier::text AS system_identifier
+FROM pg_database WHERE datname = current_database();
+```
+
+Prepare a private JSON object with five string fields. Use the database
+pins above and the independently recorded `space_id` and
+`expected_head_revision_id`. No secret or graph identifier belongs in
+command arguments. Keep the original pin even if another write wins.
+
+```bash
+uv run --locked --extra postgres python scripts/record_history.py status < target.json
+uv run --locked --extra postgres python scripts/record_history.py stage < target.json
+```
+
+`status` waits for pending transitions and reports only the registered
+storage. `stage` imports the snapshot history, then reopens it to check
+the persisted data. Save its verified report independently. An identical
+stage retry checks existing rows. Never replace a trusted baseline with
+one from an unverified copy.
+
+For the remaining operations copy the five target fields and add the
+original report's `history_sha256` string. For `verify` only, also include
+`storage` with the expected value `snapshots` or `records`. Other fields
+are rejected. After a logical restore update just the three database
+pins for the new destination. Retain the original World, head and digest.
+
+| Operation | Input in addition to the five pins | Successful result |
+| --- | --- | --- |
+| `verify` | Digest and expected storage | Reconstructed evidence matches the baseline in the expected mode |
+| `convert` | Digest | Snapshot history switches to records only where the schema permits |
+| `restore` | Digest | Original snapshots return before any record append or record deletion |
+
+Invoke each action separately, using the same command form and its own
+private input file. For a permitted rehearsal, verify snapshots before
+conversion, then verify records, repeat verification on a fresh restore
+of that backup, reverse on the second copy and verify snapshots. Both
+directions compare the evidence before and after the change inside the
+transaction, then read it again on a fresh connection. An attempt in
+the wrong direction fails. There is no automatic toggle or retry.
+
+Exit code 2 indicates invalid arguments or pins. Exit code 1 means stop.
+A database mismatch, storage mismatch or history mismatch requires
+investigation. `activation_fenced` identifies the schema guard. For
+`operation_unverified`, a lost response, or `committed_readback_failed`,
+keep writers stopped and run `status` at the original pin. The last error
+means commit returned successfully. Verify the observed mode against the
+independent report before taking further action. If staging lost its
+first response and there is no baseline, follow the pinned import retry
+procedure above. A changed head or record deletion requires investigation
+and forward recovery. Never restore an old backup over newer decisions.
