@@ -7,8 +7,8 @@ from typing import Any
 from psycopg import Connection
 
 from ...application.vnext.record_publication import RecordPublicationIntent
-from ...application.vnext.record_revision import RecordRevision
-from ...domain.canonical import canonical_json
+from ...application.vnext.record_revision import RecordGraphRead, RecordRevision
+from ...domain.canonical import canonical_json, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import _header, _verify_transition
@@ -53,6 +53,27 @@ def _verify_suffix(conn: Connection[Any], space: str, target: RecordRevision) ->
                 raise PersistenceIntegrityError("missing imported record ancestor")
             return
         child = parent
+
+
+def _full_record_read(
+    conn: Connection[Any], space: str, rid: str,
+) -> RecordGraphRead:
+    """Reopen the exact requested pin. A changed head cannot redirect this read."""
+    if not conn.execute(
+        """SELECT 1 FROM dungeonmind.knowledge_graph_storage g
+           JOIN dungeonmind.knowledge_revisions r USING (space_id,record_backed)
+           WHERE g.space_id=%s AND g.record_backed AND r.revision_id=%s
+             AND r.retired_payload_sha256 IS NULL
+             AND current_setting('transaction_isolation') IN ('repeatable read','serializable')
+        """, (space, rid),
+    ).fetchone():
+        raise PersistenceIntegrityError("missing registered record revision")
+    target, step = _header(conn, space, rid)
+    if not isinstance(target, RecordRevision):
+        raise PersistenceIntegrityError("expected record revision for full read")
+    _verify_suffix(conn, space, target)
+    payload = canonical_json(_record_graph(conn, target, step))
+    return RecordGraphRead(target, sha256_text(payload), payload)
 
 
 def export_record_graph(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -40,7 +41,10 @@ from .admission import _contract_visibility_visible
 from .builder import (
     NATIVE_AUDIENCE_GRAPH_SCHEMA,
     _build_graph_overview,
+    _build_graph_overview_from_records,
     _build_parsed_knowledge_revision_from_records,
+    _decode_graph_records,
+    _parsed_identity,
     build_parsed_knowledge_revision,
 )
 from .errors import KnowledgeReadContextIntegrityError, NativeTextSourceAccessIntegrityError
@@ -56,9 +60,13 @@ from .ports import (
     StoredNativeTextSource,
     StoredNativeTextSpan,
 )
+from .record_revision import RecordGraphRead, RecordGraphRequired, RecordRevision
 from .records import (
+    ParsedAssertion,
     ParsedDomainContractRef,
+    ParsedEntity,
     ParsedEvidenceRef,
+    ParsedIdentityAlias,
     ParsedKnowledgeRevisionIdentity,
     ParsedSemanticProfileRef,
     StoredKnowledgeRevision,
@@ -140,7 +148,10 @@ class NativeTextSpanSearch:
     scanned_bytes: int
 
 
-def _verified_revision_key(stored: StoredKnowledgeRevision) -> tuple[str, str, str]:
+_GraphRead = StoredKnowledgeRevision | RecordGraphRead
+
+
+def _verified_revision_key(stored: _GraphRead) -> tuple[str, str, str]:
     # The key retains the exact envelope and body representations.
     return (
         canonical_json(stored.revision.model_dump(mode="json")),
@@ -157,7 +168,7 @@ class NativeGraphOverviewCache:
         self._entry: tuple[tuple[str, str, str], ParsedGraphOverview] | None = None
 
     def _parse_using(
-        self, stored: StoredKnowledgeRevision, load: Callable[[], ParsedGraphOverview],
+        self, stored: _GraphRead, load: Callable[[], ParsedGraphOverview],
     ) -> ParsedGraphOverview:
         key = _verified_revision_key(stored)
         with self._lock:
@@ -200,7 +211,7 @@ class NativeParsedRevisionCache:
 
     def _parse_using(
         self,
-        stored: StoredKnowledgeRevision,
+        stored: _GraphRead,
         load: Callable[[], ParsedKnowledgeRevision],
     ) -> ParsedKnowledgeRevision:
         key = _verified_revision_key(stored)
@@ -280,12 +291,18 @@ def open_native_text_source_access_context(
     A descriptor resolver receives both descriptor references from the loaded revision.
     Both descriptor forms undergo the same pin validation.
     """
-    stored, load_rows = _read_native_revision(
+    stored, load_rows = _read_context_graph(
         repository, space_id, revision_id, prefer_verified_source_rows,
     )
     domain_snapshot = _verified_source_domain(stored.revision, domain_contract)
 
     def load_parsed() -> ParsedKnowledgeRevision:
+        if isinstance(stored, RecordGraphRead):
+            identity, entities, assertions, aliases, evidence = _record_parts(stored)
+            return _build_parsed_knowledge_revision_from_records(
+                identity, entities=entities, assertions=assertions,
+                aliases=aliases, evidence=evidence,
+            )
         if load_rows is not None:
             take = getattr(repository, "_take_published_parse", None)
             if callable(take):
@@ -318,14 +335,17 @@ def open_native_graph_overview_context(
     parsed_cache: NativeGraphOverviewCache | None = None,
 ) -> NativeTextSourceAccessContext[ParsedGraphOverview]:
     """Open verified overview facts and a fresh source-authority epoch."""
-    if revision_id is None:
-        stored, load_rows = _read_native_head_revision(repository, space_id)
-        revision_id = stored.revision.revision_id
-    else:
-        stored, load_rows = _read_native_revision(repository, space_id, revision_id, True)
+    stored, load_rows = _read_context_graph(repository, space_id, revision_id, True)
+    revision_id = stored.revision.revision_id
     domain_snapshot = _verified_source_domain(stored.revision, domain_contract)
 
     def load() -> ParsedGraphOverview:
+        if isinstance(stored, RecordGraphRead):
+            identity, entities, assertions, aliases, evidence = _record_parts(stored)
+            return _build_graph_overview_from_records(
+                identity, entities=entities, assertions=assertions,
+                aliases=aliases, evidence=evidence,
+            )
         if load_rows is not None:
             parsed = _parse_verified_overview_rows(stored, load_rows())
             if parsed is not None:
@@ -341,6 +361,49 @@ def open_native_graph_overview_context(
     return _open_source_context(
         repository, space_id, revision_id, parsed, domain_snapshot, audience_labels,
     )
+
+
+def _record_parts(stored: RecordGraphRead) -> tuple[
+    ParsedKnowledgeRevisionIdentity, dict[str, ParsedEntity], dict[str, ParsedAssertion],
+    dict[str, ParsedIdentityAlias], dict[str, ParsedEvidenceRef],
+]:
+    header = stored.revision
+    decoded = decode_native_graph_payload(
+        json.loads(stored._payload_json), graph_schema=header.graph_schema,
+    )
+    if decoded.graph_payload_sha256 != stored.graph_payload_sha256:
+        raise PersistenceIntegrityError("record graph export digest mismatch")
+    records = _decode_graph_records(
+        header.graph_schema, decoded.entities, decoded.assertions,
+        decoded.aliases, decoded.evidence,
+    )
+    return _parsed_identity(header, stored.graph_payload_sha256), *records
+
+
+def _read_context_graph(
+    repository: NativeSourceEvidenceRepository, space_id: str, revision_id: str | None,
+    prefer_rows: bool,
+) -> tuple[_GraphRead, Callable[[], dict[str, Any]] | None]:
+    # Preserve the caller's wrappers and any access checks on normal reads.
+    # Only a recognized v2 pin may request a separately verified full export.
+    try:
+        if revision_id is None:
+            return _read_native_head_revision(repository, space_id)
+        return _read_native_revision(repository, space_id, revision_id, prefer_rows)
+    except RecordGraphRequired as pin:
+        read = getattr(repository, "_read_record_graph", None)
+        if not callable(read):
+            raise
+        if pin.space_id != space_id or (
+            revision_id is not None and pin.revision_id != revision_id
+        ):
+            raise KnowledgeReadContextIntegrityError("unexpected native record pin") from pin
+        stored = read(space_id, pin.revision_id)
+        if not isinstance(stored, RecordGraphRead) or (
+            stored.revision.space_id, stored.revision.revision_id
+        ) != (space_id, pin.revision_id):
+            raise KnowledgeReadContextIntegrityError("native record identity mismatch") from pin
+        return stored, None
 
 
 def _read_native_head_revision(
@@ -416,7 +479,7 @@ def _open_source_context(
 
 
 def _verified_source_domain(
-    revision: KnowledgeRevision,
+    revision: KnowledgeRevision | RecordRevision,
     domain_contract: (
         DomainContractDescriptor
         | Callable[[DomainContractRef, SemanticProfileRef], DomainContractDescriptor]

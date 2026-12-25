@@ -7,6 +7,7 @@ change digest. Historical snapshot identities keep their original algorithm.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import AwareDatetime, Field, field_validator
@@ -85,3 +86,21 @@ class RecordRevision(DungeonMindModel):
             or self.change_sha256 != change_digest(opened=opened, closed=closed)
         ):
             raise PersistenceIntegrityError("record revision change mismatch")
+
+
+@dataclass(frozen=True, slots=True)
+class RecordGraphRead:
+    """A verified full export for parsing only. Never a publication envelope."""
+
+    revision: RecordRevision
+    graph_payload_sha256: str
+    _payload_json: str
+
+
+class RecordGraphRequired(PersistenceIntegrityError):
+    """A v2 pin cannot be represented by the v1 snapshot contract."""
+
+    def __init__(self, space_id: str, revision_id: str) -> None:
+        super().__init__("record revision requires a record-aware reader")
+        self.space_id = space_id
+        self.revision_id = revision_id
