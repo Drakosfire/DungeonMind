@@ -65,6 +65,23 @@ class _EntityFacts(_Facts):
         return self.by_target.get(entity_id, ())
 
 
+def _validated_aliases(
+    names: list[dict[str, Any]], owners: frozenset[str], audience: bool
+) -> tuple[ParsedIdentityAlias, ...]:
+    model = IdentityAliasV2 if audience else IdentityAlias
+    aliases = {}
+    for row in names:
+        alias = model.model_validate(row["body"])
+        if (
+            alias.alias_id != row["record_id"]
+            or alias.entity_id not in owners
+            or alias.alias_id in aliases
+        ):
+            raise PersistenceIntegrityError("entity alias identity drift")
+        aliases[alias.alias_id] = _parse_alias(alias)
+    return tuple(aliases[key] for key in sorted(aliases))
+
+
 def _entity_facts(
     conn: Connection[Any],
     pin: RecordHead,
@@ -75,25 +92,14 @@ def _entity_facts(
     audience: bool,
 ) -> _EntityFacts:
     claims, names = _entity_candidates(conn, pin.space_id, event, entity_id, complete=complete)
-    model = IdentityAliasV2 if audience else IdentityAlias
-    aliases = {}
-    for row in names:
-        alias = model.model_validate(row["body"])
-        if (
-            alias.alias_id != row["record_id"]
-            or alias.entity_id != entity_id
-            or alias.alias_id in aliases
-        ):
-            raise PersistenceIntegrityError("entity alias identity drift")
-        aliases[alias.alias_id] = _parse_alias(alias)
-
+    aliases = _validated_aliases(names, frozenset((entity_id,)), audience)
     facts = _candidate_facts(
         conn,
         pin,
         claims,
         audience=audience,
         event=event,
-        extra_evidence=frozenset(ref for a in aliases.values() for ref in a.evidence_ref_ids),
+        extra_evidence=frozenset(ref for a in aliases for ref in a.evidence_ref_ids),
     )
     # Candidate validation already checked every referenced endpoint. Only an
     # isolated entity needs a separate existence check.
@@ -117,7 +123,7 @@ def _entity_facts(
         elif aliases:
             raise PersistenceIntegrityError("missing alias owner")
 
-    return _with_entities(facts, frozenset(ids), tuple(aliases[key] for key in sorted(aliases)))
+    return _with_entities(facts, frozenset(ids), aliases)
 
 
 def _with_entities(

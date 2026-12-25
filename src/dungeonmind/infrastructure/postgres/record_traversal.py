@@ -22,7 +22,7 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_assertion import RecordAssertionProjection, _retained_selection
-from .record_entity import _context, _EntityFacts, _with_entities
+from .record_entity import _context, _EntityFacts, _validated_aliases, _with_entities
 from .record_entity_history import _INTERVAL, _RELATED, _related_subjects
 from .record_head import RecordHead
 from .record_neighborhood import _candidate_facts, _read_snapshot
@@ -53,6 +53,7 @@ def _layer(
     audience: bool,
     *,
     first: _EntityFacts | None = None,
+    include_aliases: bool = False,
 ) -> _EntityFacts:
     # Only seeds can establish presence through non-link assertions.
     params = dict(space=pin.space_id, event=event, ids=list(ids))
@@ -60,7 +61,23 @@ def _layer(
     rows.extend(conn.execute(_INCOMING + _INTERVAL, params).fetchall())
     if first is not None:
         rows = [row for row in rows if row["record_id"] not in first.assertions]
-    facts = _candidate_facts(conn, pin, rows, event=event, audience=audience)
+    aliases = ()
+    if include_aliases:
+        names = conn.execute(
+            """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+               WHERE kind='aliases' AND (body->>'entity_id') COLLATE "C"=ANY(%(ids)s::text[])"""
+            + _INTERVAL,
+            params,
+        ).fetchall()
+        aliases = _validated_aliases(names, frozenset(ids), audience)
+    facts = _candidate_facts(
+        conn,
+        pin,
+        rows,
+        event=event,
+        audience=audience,
+        extra_evidence=frozenset(ref for a in aliases for ref in a.evidence_ref_ids),
+    )
     present = {row.subject_entity_id for row in facts.assertions.values()}
     present.update(
         row.value.entity_id
@@ -87,7 +104,9 @@ def _layer(
             if Entity.model_validate(row["body"]).entity_id != row["record_id"]:
                 raise PersistenceIntegrityError("neighborhood seed identity drift")
             present.add(row["record_id"])
-    return _with_entities(facts, frozenset(present))
+    if any(alias.entity_id not in present for alias in aliases):
+        raise PersistenceIntegrityError("missing alias owner")
+    return _with_entities(facts, frozenset(present), aliases)
 
 
 @contextmanager
