@@ -1,0 +1,35 @@
+"""Internal interval candidates. Visibility requires subsequent Core admission."""
+
+from typing import Any
+
+from psycopg import Connection
+
+_SUBJECT = """
+    SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+    WHERE kind='assertions' AND (body->>'subject_entity_id') COLLATE "C"=%(entity)s
+"""
+_INCOMING = """
+    SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+    WHERE kind='assertions' AND body#>>'{value,kind}'='entity_ref'
+      AND (body#>>'{value,entity_id}') COLLATE "C"=%(entity)s
+      AND (body->>'subject_entity_id') COLLATE "C"<>%(entity)s
+"""
+_ALIASES = """
+    SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+    WHERE kind='aliases' AND (body->>'entity_id') COLLATE "C"=%(entity)s
+"""
+_INTERVAL = """
+    AND space_id=%(space)s AND start_at<=%(event)s AND (end_at IS NULL OR end_at>%(event)s)
+"""
+
+
+def _entity_candidates(
+    conn: Connection[Any], space: str, event: int, entity: str, *, complete: bool
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """A self-loop belongs to both directions and is selected once as a subject."""
+    params = dict(space=space, event=event, entity=entity)
+    claims = conn.execute(_SUBJECT + _INTERVAL, params).fetchall()
+    if not complete:
+        return claims, []
+    claims.extend(conn.execute(_INCOMING + _INTERVAL, params).fetchall())
+    return claims, conn.execute(_ALIASES + _INTERVAL, params).fetchall()
