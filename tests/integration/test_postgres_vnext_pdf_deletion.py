@@ -44,6 +44,13 @@ def _space(repo, space=SPACE):
 def _pdf(pg, *, private=False):
     repo = PostgresNativeSourceEvidenceRepository(pg.database)
     _space(repo)
+    upload, data, revision = _upload(repo, private=private)
+    host = Host(pg)
+    host.scope.update(dependent_citations=0, dependent_publications=0, shared_byte_references=0)
+    return repo, host, upload, data, revision
+
+
+def _upload(repo, *, private=False):
     writer = PdfWriter()
     writer.add_blank_page(width=72, height=72)
     buf = BytesIO()
@@ -62,10 +69,7 @@ def _pdf(pg, *, private=False):
             else {"kind": "public"},
         }
     )
-    revision = repo.retain_native_pdf_source(upload, data)
-    host = Host(pg)
-    host.scope.update(dependent_citations=0, dependent_publications=0, shared_byte_references=0)
-    return repo, host, upload, data, revision
+    return upload, data, repo.retain_native_pdf_source(upload, data)
 
 
 def _intent(host, revision):

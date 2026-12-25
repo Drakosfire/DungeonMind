@@ -730,6 +730,14 @@ def _decision(
         str(row["operation_id"]) != request.operation_id
         or row["purge_id"] != purge_id
         or row.get("checkpoint_parent_revision_id") not in (None, request.expected_revision_id)
+        or (
+            row.get("pdf_head_revision_id") is not None
+            and (
+                request.target_kind != "pdf_revision"
+                or row["pdf_head_revision_id"] != request.expected_revision_id
+                or receipt.result_revision_id != request.expected_revision_id
+            )
+        )
         or row["target_kind"] != request.target_kind
         or row["space_key"] != sha256_text(request.space_id)
         or row["target_key"] != sha256_text(request.target_id)
@@ -827,6 +835,7 @@ class PostgresDeletionAuthority:
                     counts=plan.preview["counts"],
                     result_revision_id=None,
                 )
+                record_pdf = False
                 checkpoint = None
                 result = None
                 # For an absent reservation the receipt INSERT alone acquires
@@ -835,12 +844,12 @@ class PostgresDeletionAuthority:
                     if intent.target_kind == "world":
                         _purge(conn, plan, world=True)
                     elif intent.target_kind == "pdf_revision":
-                        if not isinstance(plan.parent, StoredKnowledgeRevision):
-                            raise DeletionRefused("unsupported_target")
+                        record_pdf = not isinstance(plan.parent, StoredKnowledgeRevision)
+                        if record_pdf:
+                            from .record_purge import require_receipt_guards
+
+                            require_receipt_guards(conn, pdf=True)
                         delete_pdf(conn, intent)
-                        remaining = _inventory(conn, intent.space_id, None)
-                        if remaining[1] != plan.protected_digest:
-                            raise PersistenceIntegrityError("PDF protected inventory changed")
                         result = intent.expected_revision_id
                     elif isinstance(plan.parent, StoredKnowledgeRevision):
                         result = _publish_survivors(conn, intent, plan)
@@ -862,7 +871,7 @@ class PostgresDeletionAuthority:
                     "allocation_key": plan.allocation_key,
                     "artifact_key": plan.artifact_key,
                 }
-                # Older snapshot databases have no checkpoint column.
+                # Older snapshot databases have neither record marker.
                 values: Wire = {
                     **record,
                     "operation_id": intent.operation_id,
@@ -872,6 +881,8 @@ class PostgresDeletionAuthority:
                 }
                 if checkpoint is not None:
                     values["checkpoint_parent_revision_id"] = intent.expected_revision_id
+                elif record_pdf:
+                    values["pdf_head_revision_id"] = intent.expected_revision_id
                 conn.execute(
                     sql.SQL(
                         "INSERT INTO dungeonmind.knowledge_deletion_receipts ({}) VALUES ({})"
@@ -890,6 +901,12 @@ class PostgresDeletionAuthority:
                 )
                 if stored != receipt:
                     raise PersistenceIntegrityError("deletion receipt failed verification")
+                if isinstance(plan, _Plan) and intent.target_kind == "pdf_revision":
+                    # Include any effects of the receipt triggers. Use precisely the
+                    # same tables as the fenced preview, including record history.
+                    remaining = _inventory(conn, intent.space_id, None, tuple(plan.rows))
+                    if remaining[1] != plan.protected_digest:
+                        raise PersistenceIntegrityError("PDF protected inventory changed")
                 if checkpoint is not None and isinstance(plan, _Plan):
                     from .record_purge import verify_purge
 
