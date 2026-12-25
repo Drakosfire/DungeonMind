@@ -284,3 +284,21 @@ authenticates the extension and proves the selection was current after the
 extension and before withdrawal. A verified prior edit can be reconciled.
 Absence confers no retry authority. Ordinary publication and passage reads
 remain closed.
+
+### Routing an existing evidence-only request
+
+A saved request may name the admission without a seed evidence ID. Use
+`resolve_record_extension_if_active` after authorizing that request. It
+locates the original seed and applies the current passage projection.
+The lookup is read-only and has three possible results.
+
+- Only a snapshot parent delegates to the snapshot service.
+- An exact extension saved before conversion returns its original v1 receipt.
+  It must agree with the request, published child, evidence rows and original
+  admission. Never dispatch a new extension for this result.
+- On record storage the returned command still requires preparation,
+  dispatch and independent readback. Check client support for the record
+  receipt before dispatch. Recovery uses the same unchanged request.
+
+An exception never authorizes fallback. A lost reply, a denial and an
+unverified result must not be reported as a new committed extension.
