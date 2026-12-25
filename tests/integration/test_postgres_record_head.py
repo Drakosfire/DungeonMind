@@ -9,6 +9,7 @@ from psycopg import Connection
 
 from dungeonmind.application.vnext.errors import (
     KnowledgePublicationIdempotencyConflictError,
+    KnowledgeReadContextIntegrityError,
     KnowledgeStaleParentRevisionError,
 )
 from dungeonmind.domain.errors import PersistenceIntegrityError
@@ -17,6 +18,7 @@ from dungeonmind.infrastructure.postgres.record_conversion import restore_snapsh
 from dungeonmind.infrastructure.postgres.record_head import (
     read_record_head,
     read_record_head_if_active,
+    read_retained_record_metadata_if_active,
 )
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.conftest import TRUNCATE_SQL
@@ -181,14 +183,53 @@ def _select(db, expected=None, *, authorize=lambda *_: True, space_id=SPACE):
     )
 
 
+def _retained(db, rid, *, authorize=lambda *_: True):
+    return read_retained_record_metadata_if_active(
+        db, space_id=SPACE, revision_id=rid, authorize=authorize
+    )
+
+
+def test_retained_metadata_preserves_pin_after_publication(isolated, root):
+    rid = root.revision_id
+    convert_fixture(isolated, root)
+    original = _head(isolated)
+    request = _request(space_id=SPACE, parent_revision_id=rid)
+    source = RecordSourceCommand(request, *_lab_descriptors(), lambda *_: True)
+    pin = source.prepare(isolated)
+    source.dispatch(isolated, pin)
+    current = _head(isolated)
+    assert current.revision_id != rid
+    assert _retained(isolated, rid) == replace(original, source_epoch=current.source_epoch)
+    assert _retained(isolated, current.revision_id) == current
+    with pytest.raises(KnowledgeReadContextIntegrityError):
+        _retained(isolated, "missing")
+
+
+def test_retained_metadata_authorizes_before_selection(isolated, root):
+    def deny(conn, space, rid):
+        assert space == SPACE and rid == "missing"
+        assert (
+            conn.execute("SHOW transaction_read_only").fetchone()["transaction_read_only"] == "on"
+        )
+        assert conn.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"] == (
+            "repeatable read"
+        )
+        return 1
+
+    with pytest.raises(PermissionError):
+        _retained(isolated, "missing", authorize=deny)
+
+
 def test_selector_rechecks_storage_even_at_same_revision(isolated, root):
     db = isolated
     rid = root.revision_id
     assert _select(db, rid) is None
+    assert _retained(db, rid) is None
     convert_fixture(db, root)
-    assert _select(db, rid) == _head(db, rid)
+    assert _select(db, rid) == _head(db, rid) == _retained(db, rid)
     restore_snapshot_history(db, space_id=SPACE, expected_head_revision_id=rid)
     assert _select(db, rid) is None
+    assert _retained(db, rid) is None
 
 
 def test_selector_authorizes_before_any_result(isolated, root):
@@ -222,7 +263,8 @@ def test_selector_authorizes_before_any_result(isolated, root):
 
 
 @pytest.mark.parametrize("converted", [False, True])
-def test_selector_does_not_lock_or_transfer_graph(isolated, root, monkeypatch, converted):
+@pytest.mark.parametrize("select", [_select, _retained])
+def test_selector_does_not_lock_or_transfer_graph(isolated, root, monkeypatch, converted, select):
     if converted:
         convert_fixture(isolated, root)
     execute: Any = Connection.execute
@@ -244,7 +286,7 @@ def test_selector_does_not_lock_or_transfer_graph(isolated, root, monkeypatch, c
             "SELECT FROM dungeonmind.knowledge_heads WHERE space_id=%s FOR UPDATE", (SPACE,)
         )
         monkeypatch.setattr(Connection, "execute", observe)
-        assert (_select(isolated, authorize=authorize) is not None) == converted
+        assert (select(isolated, root.revision_id, authorize=authorize) is not None) == converted
     if not converted:
         assert sum("select" in q.lower() for q in queries) == 1
     for query in queries:
