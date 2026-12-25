@@ -10,6 +10,7 @@ from dungeonmind.application.vnext.deletion import DeletionRefused
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import record_purge
 from dungeonmind.infrastructure.postgres.record_conversion import restore_snapshot_history
+from dungeonmind.infrastructure.postgres.record_conversion_audit import audit_record_conversion
 from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated
@@ -84,6 +85,10 @@ def test_first_edit_removes_snapshot_artifact_and_exact_reference_closure(copy_d
             "SELECT FROM dungeonmind.knowledge_native_read_artifacts"
         ).fetchall()
     before = _saved(copy_db)
+    with pytest.raises(PersistenceIntegrityError, match="after record deletion"):
+        audit_record_conversion(
+            copy_db, space_id=SPACE, expected_head_revision_id=saved["result_revision_id"]
+        )
     with pytest.raises(PersistenceIntegrityError, match="cannot reverse a record deletion"):
         restore_snapshot_history(
             copy_db, space_id=SPACE, expected_head_revision_id=saved["result_revision_id"]
