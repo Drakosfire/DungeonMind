@@ -1,0 +1,224 @@
+"""End-to-end record evidence, accepted creations, and a dependent relationship."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+
+import pytest
+from psycopg.types.json import Jsonb
+
+from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
+from dungeonmind.contracts.vnext.domain import LiteralValue
+from dungeonmind.contracts.vnext.prospective import DurableEntityRef
+from dungeonmind.domain.canonical import canonical_sha256, sha256_text
+from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import record_add as adapter
+from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
+from tests.integration.conftest import TRUNCATE_SQL
+from tests.integration.test_postgres_record_append import isolated
+from tests.unit.test_vnext_cas_publication import SPACE, genesis_command
+from tests.unit.test_vnext_governed_materialization import _lab_descriptors, _meta
+from tests.unit.test_vnext_native_source_admission import _request
+from tests.unit.test_vnext_prospective_publication import (
+    _accepted,
+    _assertion,
+    _contribution,
+    _entity,
+    _publication,
+)
+
+__all__ = ["isolated"]
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def admitted(isolated):
+    db = isolated
+    with db.transaction() as conn:
+        conn.execute(TRUNCATE_SQL)
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    parent = repo.publish_revision(genesis_command())
+    # The tiny genesis has exactly one row in each populated collection.
+    with db.transaction() as conn:
+        for kind, field in (
+            ("entities", "entity_id"),
+            ("assertions", "assertion_id"),
+            ("evidence", "evidence_ref_id"),
+        ):
+            (body,) = parent.graph_payload[kind]
+            conn.execute(
+                """
+                INSERT INTO dungeonmind.knowledge_record_versions
+                   (space_id,space_key,kind,record_id,start_at,body)
+                SELECT space_id,%s,%s,%s,event_id,%s FROM dungeonmind.knowledge_head_events
+                WHERE space_id=%s
+            """,
+                (sha256_text(SPACE), kind, body[field], Jsonb(body), SPACE),
+            )
+    domain, profile = _lab_descriptors()
+    request = _request(space_id=SPACE, parent_revision_id=parent.revision.revision_id)
+    source = RecordSourceCommand(request, domain, profile, lambda *_: True)
+    intent = source.prepare(db)
+    source.dispatch(db, intent)
+    receipt = source.read(db, intent)
+    evidence = receipt.bindings[0].evidence_ref_id
+
+    def make(key, rid, subject=None, ref=evidence):
+        if subject is None:
+            items = [_entity()] + [
+                _assertion(
+                    item_id=x, client_op_id=x, predicate="lab:title", value=LiteralValue(value=x)
+                ).model_copy(update={"metadata": _meta(ref)})
+                for x in ("Scout", "Guide")
+            ]
+        else:
+            items = [
+                _assertion(subject=DurableEntityRef(entity_id=subject)).model_copy(
+                    update={"metadata": _meta(ref)}
+                )
+            ]
+        return adapter.RecordAddCommand(
+            contribution=_contribution(items),
+            dispositions=tuple(_accepted(*(i.item_id for i in items))),
+            publication=replace(_publication(rid), operation_ids=(key,)),
+            publication_id=key,
+            domain_contract=domain,
+            semantic_profile=profile,
+            source=source,
+            source_intent=intent,
+            authorize=lambda *_: True,
+        )
+
+    return db, receipt, make
+
+
+def test_verified_person_followup_and_exact_recovery(admitted, monkeypatch):
+    db, receipt, make = admitted
+    command = make("person", receipt.publication_receipt.published_revision_id)
+    # A snapshot load, parse or full read artifact on either edit is a regression.
+    from dungeonmind.infrastructure.postgres import vnext_knowledge
+
+    for name in ("_read_revision", "_insert_revision", "_insert_artifact", "_reconstruct"):
+        monkeypatch.setattr(vnext_knowledge, name, lambda *a, **k: pytest.fail("snapshot path"))
+    pin = command.prepare(db)
+    assert command.read(db, pin) is None
+    assert command.dispatch(db, pin) is None
+    saved = command.read(db, pin)
+    ids = {r.client_op_id: r.durable_id for r in saved.results}
+    assert set(ids) == {"entity-op", "Scout", "Guide"}
+    follow = make("link", saved.published_revision_id, ids["entity-op"])
+    link_pin = follow.prepare(db)
+    follow.dispatch(db, link_pin)
+    relationship = follow.read(db, link_pin)
+    assert len(relationship.results) == 1
+    command.dispatch(db, pin)
+    assert command.prepare(db) == pin and command.read(db, pin) == saved
+    with db.transaction() as conn:
+        rows = conn.execute(
+            """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+            WHERE space_id=%s AND kind='assertions' AND record_id<> 'asrt:alice-title'
+            AND end_at IS NULL""",
+            (SPACE,),
+        ).fetchall()
+        assert len(rows) == 3
+        for row in rows:
+            body = row["body"]
+            assert body["subject_entity_id"] == ids["entity-op"]
+            assert body["metadata"]["evidence_ref_ids"] == [receipt.bindings[0].evidence_ref_id]
+            if row["record_id"] == relationship.results[0].durable_id:
+                assert body["value"]["entity_id"] == "ent:alice"
+            else:
+                assert row["record_id"] == ids[body["value"]["value"]]
+        assert (
+            conn.execute("SELECT count(*) AS n FROM dungeonmind.knowledge_head_events").fetchone()[
+                "n"
+            ]
+            == 4
+        )
+
+
+def test_withdrawal_or_denial_between_prepare_and_dispatch_prevents_write(admitted):
+    db, receipt, make = admitted
+    command = make("person", receipt.publication_receipt.published_revision_id)
+    pin = command.prepare(db)
+    with pytest.raises(PermissionError):
+        replace(command, authorize=lambda *_: False).dispatch(db, pin)
+    with pytest.raises(PermissionError):
+        replace(command, source=replace(command.source, authorize=lambda *_: False)).dispatch(
+            db, pin
+        )
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    repo.withdraw_native_source(
+        space_id=SPACE,
+        source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    with pytest.raises(PermissionError, match="unavailable"):
+        command.dispatch(db, pin)
+    assert (
+        repo.get_head(SPACE).head_revision_id == receipt.publication_receipt.published_revision_id
+    )
+
+
+def test_source_must_prove_the_actual_evidence_and_result_binding(admitted):
+    db, receipt, make = admitted
+    parent = receipt.publication_receipt.published_revision_id
+    with pytest.raises(PersistenceIntegrityError, match="verified source"):
+        make("other", parent, ref="ev:lab").prepare(db)
+    command = make("person", parent)
+    pin = command.prepare(db)
+    command.dispatch(db, pin)
+    with pytest.raises(PermissionError):
+        replace(command, authorize=lambda *_: False).read(db, pin)
+    result = command.read(db, pin)
+    # Swap two well-formed assertion bindings and refresh the stored fingerprint.
+    first, second = result.results[:2]
+    assert first.result_kind == second.result_kind == "assertion"
+    first.durable_id, second.durable_id = second.durable_id, first.durable_id
+    data = result.model_dump(mode="json")
+    with db.transaction() as conn:
+        conn.execute(
+            """UPDATE dungeonmind.knowledge_prospective_publication_results
+            SET result_bindings=%s,record_fingerprint=%s""",
+            (Jsonb(data["results"]), canonical_sha256(data)),
+        )
+    with pytest.raises(PersistenceIntegrityError, match="prospective result"):
+        command.read(db, pin)
+
+
+def test_result_insert_failure_rolls_back_and_retries_once(admitted, monkeypatch):
+    db, receipt, make = admitted
+    command = make("person", receipt.publication_receipt.published_revision_id)
+    pin = command.prepare(db)
+    original = adapter._insert_prospective_result
+
+    def fail(*args):
+        original(*args)
+        raise RuntimeError("after result")
+
+    with monkeypatch.context() as m:
+        m.setattr(adapter, "_insert_prospective_result", fail)
+        with pytest.raises(RuntimeError, match="after result"):
+            command.dispatch(db, pin)
+    assert command.read(db, pin) is None
+
+    def send(_):
+        command.dispatch(db, pin)
+        return command.read(db, pin)
+
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(send, range(2))
+    assert a and a == b
+
+
+def test_stale_parent_and_changed_prepared_request_fail(admitted):
+    db, receipt, make = admitted
+    parent = receipt.publication_receipt.published_revision_id
+    first, second = make("one", parent), make("two", parent)
+    pin, other = first.prepare(db), second.prepare(db)
+    with pytest.raises(PersistenceIntegrityError, match="prepared intent"):
+        second.dispatch(db, pin)
+    first.dispatch(db, pin)
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        second.dispatch(db, other)
+    assert second.read(db, other) is None
