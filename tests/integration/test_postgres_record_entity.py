@@ -1,0 +1,140 @@
+"""Compare exact entity reads with the retained full native reader."""
+
+from functools import partial
+from types import SimpleNamespace
+
+import pytest
+from psycopg import Connection
+
+from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy
+from dungeonmind.application.vnext.entity_reads import EntityReadService
+from dungeonmind.application.vnext.native_source_access import (
+    open_native_text_source_access_context,
+)
+from dungeonmind.application.vnext.read_context import KnowledgeReadContext
+from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres.record_assertion import RecordAssertionProjection
+from dungeonmind.infrastructure.postgres.record_entity import read_record_entity_if_active
+from tests.integration.conftest import TRUNCATE_SQL
+from tests.integration.record_conversion import convert_fixture
+from tests.integration.test_postgres_record_add import admitted
+from tests.integration.test_postgres_record_append import isolated
+from tests.integration.test_postgres_record_checkpoint_history import _person
+from tests.integration.test_postgres_record_export import _publish
+from tests.integration.test_postgres_record_object import _audience_creation, _projection
+from tests.integration.test_postgres_vnext_deletion import _graph
+from tests.unit.test_vnext_cas_publication import SPACE
+from tests.unit.test_vnext_governed_materialization import _lab_descriptors
+
+__all__ = ["admitted", "isolated"]
+pytestmark = pytest.mark.integration
+
+
+def _read(db, rid, entity, *, complete=True, full=False, **scope):
+    request = _projection(revision_id=rid, **scope)
+    domain, profile = _lab_descriptors()
+    policy = AlwaysAdmitPolicy("lab.always")
+    if full:
+        access = open_native_text_source_access_context(
+            repository=PostgresNativeSourceEvidenceRepository(db),
+            space_id=SPACE,
+            revision_id=rid,
+            domain_contract=domain,
+        )
+        context = KnowledgeReadContext(
+            parsed=access.parsed,
+            request=request,
+            domain_contract=domain,
+            semantic_profile=profile,
+            domain_policy=policy,
+            source_reader=access.source_view,
+        )
+        reader = EntityReadService()
+        return (reader.get_complete_entity if complete else reader.get_entity)(context, entity)
+    return read_record_entity_if_active(
+        db,
+        space_id=SPACE,
+        revision_id=rid,
+        entity_id=entity,
+        complete=complete,
+        authorize=lambda conn, space, rev, selected: (space, rev, selected) == (SPACE, rid, entity),
+        project=lambda pin: RecordAssertionProjection(request, domain, profile, policy),
+        source_projection=lambda _, rows: [row[0] for row in rows],
+    )
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_pinned_entity_before_and_after_link(admitted, complete, monkeypatch):
+    db, receipt, make = admitted
+    source, rid, ids = _person(admitted)
+    entity = ids["entity-op"]
+    link = _publish(db, make("link", rid, entity))
+    child = link.published_revision_id
+    read = partial(_read, db, complete=complete)
+    execute = Connection.execute
+
+    def observe(conn, sql, *args, **kwargs):
+        if "knowledge_record_versions" in str(sql):
+            assert "start_at<=" in sql and "end_at>" in sql
+            assert any(k in sql for k in ("record_id=", "subject_entity_id", "body->>'entity_id'"))
+            if not complete:
+                assert "kind='aliases'" not in sql and "body#>>'{value,entity_id}'" not in sql
+        return execute(conn, sql, *args, **kwargs)
+
+    for pin, key in (
+        (source, entity),
+        (rid, entity),
+        (child, entity),
+        (child, "ent:alice"),
+        (child, "missing"),
+    ):
+        expected = read(pin, key, full=True)
+        with monkeypatch.context() as guard:
+            guard.setattr(Connection, "execute", observe)
+            assert read(pin, key) == expected
+    assert read(child, entity).assertions
+    assert not read(source, entity).found
+    PostgresNativeSourceEvidenceRepository(db).withdraw_native_source(
+        space_id=SPACE,
+        source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    after = read(child, entity)
+    assert after == read(child, entity, full=True) and not after.assertions
+
+
+def test_converted_alias_loop_and_incoming_endpoint(isolated):
+    db = isolated
+    with db.transaction() as conn:
+        conn.execute(TRUNCATE_SQL)
+    repo, rid = _graph(SimpleNamespace(database=db))
+    root = repo.get_revision(SPACE, rid)
+    assert _read(db, rid, "ent:alice") is None
+    expected = _read(db, rid, "ent:alice", full=True)
+    convert_fixture(db, root.revision)
+    actual = _read(db, rid, "ent:alice")
+    assert actual == expected
+    assert actual.work.alias_candidates == 1
+    assert actual.work.incoming_entity_ref_candidates == 2
+    assert actual.work.outgoing_entity_ref_candidates == 2
+    with pytest.raises(PermissionError):
+        read_record_entity_if_active(
+            db,
+            space_id=SPACE,
+            revision_id="absent",
+            entity_id="other",
+            complete=True,
+            authorize=lambda *_: 1,
+            project=lambda *_: pytest.fail("denied"),
+            source_projection=lambda *_: pytest.fail("denied"),
+        )
+
+
+@pytest.mark.parametrize("private_source", [True, False])
+def test_audience_entity_matches_full_reader(isolated, private_source):
+    saved = _publish(isolated, _audience_creation(isolated, private_source))
+    entity = next(row.durable_id for row in saved.results if row.client_op_id == "entity-op")
+    read = partial(_read, isolated, saved.published_revision_id, entity, audience=True)
+    assert read() == read(full=True) and not read().assertions
+    visible = read(audience_labels=["lab:hidden"])
+    assert visible.assertions and visible == read(full=True, audience_labels=["lab:hidden"])

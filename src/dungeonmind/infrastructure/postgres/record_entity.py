@@ -1,0 +1,164 @@
+"""Read one entity and its admitted dependencies at an exact publication."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from psycopg import Connection
+
+from dungeonmind.application.vnext.builder import _parse_alias
+from dungeonmind.application.vnext.entity_reads import EntityLookupResult, EntityReadService
+from dungeonmind.application.vnext.read_context import KnowledgeReadContext
+from dungeonmind.application.vnext.records import (
+    ParsedEntity,
+    ParsedEntityRefValue,
+    ParsedIdentityAlias,
+)
+from dungeonmind.contracts.vnext.domain import Entity
+from dungeonmind.contracts.vnext.knowledge import IdentityAlias, IdentityAliasV2
+from dungeonmind.contracts.vnext.projection import ProjectionRequestV2
+from dungeonmind.domain.errors import PersistenceIntegrityError
+
+from .database import PostgresDatabase, _ScopedReadTransactions
+from .record_assertion import RecordAssertionProjection, _retained_selection
+from .record_entity_history import _entity_candidates
+from .record_head import RecordHead
+from .record_neighborhood import _candidate_facts, _read_snapshot
+from .record_object import _Facts
+from .vnext_sources import NativeSourceReadProjection, _PostgresNativeTextSourceView
+
+
+@dataclass(frozen=True, slots=True)
+class _EntityFacts(_Facts):
+    entity_ids: frozenset[str]
+    aliases: tuple[ParsedIdentityAlias, ...]
+
+    def get_entity(self, entity_id: str) -> ParsedEntity | None:
+        return ParsedEntity(entity_id) if entity_id in self.entity_ids else None
+
+    def get_entity_aliases(self, entity_id: str) -> tuple[ParsedIdentityAlias, ...]:
+        return tuple(row for row in self.aliases if row.entity_id == entity_id)
+
+    def get_subject_assertion_ids(self, entity_id: str) -> tuple[str, ...]:
+        return tuple(k for k, a in self.assertions.items() if a.subject_entity_id == entity_id)
+
+    def get_outgoing_entity_ref_assertion_ids(self, entity_id: str) -> tuple[str, ...]:
+        return tuple(
+            k
+            for k, a in self.assertions.items()
+            if a.subject_entity_id == entity_id and isinstance(a.value, ParsedEntityRefValue)
+        )
+
+    def get_incoming_entity_ref_assertion_ids(self, entity_id: str) -> tuple[str, ...]:
+        return tuple(
+            k
+            for k, a in self.assertions.items()
+            if isinstance(a.value, ParsedEntityRefValue) and a.value.entity_id == entity_id
+        )
+
+
+def _entity_facts(
+    conn: Connection[Any],
+    pin: RecordHead,
+    event: int,
+    entity_id: str,
+    *,
+    complete: bool,
+    audience: bool,
+) -> _EntityFacts:
+    claims, names = _entity_candidates(conn, pin.space_id, event, entity_id, complete=complete)
+    model = IdentityAliasV2 if audience else IdentityAlias
+    aliases = {}
+    for row in names:
+        alias = model.model_validate(row["body"])
+        if (
+            alias.alias_id != row["record_id"]
+            or alias.entity_id != entity_id
+            or alias.alias_id in aliases
+        ):
+            raise PersistenceIntegrityError("entity alias identity drift")
+        aliases[alias.alias_id] = _parse_alias(alias)
+
+    facts = _candidate_facts(
+        conn,
+        pin,
+        claims,
+        audience=audience,
+        event=event,
+        extra_evidence=frozenset(ref for a in aliases.values() for ref in a.evidence_ref_ids),
+    )
+    # Candidate validation already checked every referenced endpoint. Only an
+    # isolated entity needs a separate existence check.
+    ids = {a.subject_entity_id for a in facts.assertions.values()}
+    ids.update(
+        a.value.entity_id
+        for a in facts.assertions.values()
+        if isinstance(a.value, ParsedEntityRefValue)
+    )
+    if not claims:
+        row = conn.execute(
+            """SELECT body FROM dungeonmind.knowledge_record_versions
+               WHERE space_id=%s AND kind='entities' AND record_id=%s
+                 AND start_at<=%s AND (end_at IS NULL OR end_at>%s)""",
+            (pin.space_id, entity_id, event, event),
+        ).fetchone()
+        if row is not None:
+            if Entity.model_validate(row["body"]).entity_id != entity_id:
+                raise PersistenceIntegrityError("entity identity drift")
+            ids.add(entity_id)
+        elif aliases:
+            raise PersistenceIntegrityError("missing alias owner")
+
+    return _EntityFacts(
+        facts.space_id,
+        facts.revision_id,
+        facts.domain_contract_ref,
+        facts.semantic_profile_ref,
+        facts.assertions,
+        facts.evidence,
+        frozenset(ids),
+        tuple(aliases[key] for key in sorted(aliases)),
+    )
+
+
+def read_record_entity_if_active(
+    database: PostgresDatabase,
+    *,
+    space_id: str,
+    revision_id: str,
+    entity_id: str,
+    complete: bool,
+    authorize: Callable[[Connection[Any], str, str, str], bool],
+    project: Callable[[RecordHead], RecordAssertionProjection],
+    source_projection: NativeSourceReadProjection,
+) -> EntityLookupResult | None:
+    """Delegate only retained snapshots. Complete reads include incoming links and aliases."""
+    with _read_snapshot(database) as conn:
+        if authorize(conn, space_id, revision_id, entity_id) is not True:
+            raise PermissionError("record entity access denied")
+        selection = _retained_selection(conn, space_id, revision_id, project, source_projection)
+        if selection is None:
+            return None
+        _, event, pin, projection = selection
+        facts = _entity_facts(
+            conn,
+            pin,
+            event,
+            entity_id,
+            complete=complete,
+            audience=isinstance(projection.request, ProjectionRequestV2),
+        )
+        context = KnowledgeReadContext(
+            parsed=facts,
+            request=projection.request,
+            domain_contract=projection.domain_contract,
+            semantic_profile=projection.semantic_profile,
+            domain_policy=projection.domain_policy,
+            source_reader=_PostgresNativeTextSourceView(
+                _ScopedReadTransactions(conn), space_id, pin.source_epoch, source_projection
+            ),
+        )
+        reader = EntityReadService()
+        if complete:
+            return reader.get_complete_entity(context, entity_id)
+        return reader.get_entity(context, entity_id)
