@@ -30,3 +30,16 @@ intent. Those checks remain with the command owners. The current audit
 covers imported snapshots and the append-only record path. Retiring an
 ancestor of a retained record child will require a verified replacement
 anchor before enabling permanent deletion on record-backed Worlds.
+
+## Looking up descriptors at a retained revision
+
+For a caller that only needs the graph schema and descriptor references,
+use `read_retained_record_metadata_if_active` with the exact World and
+revision. Authorize that pair inside the read transaction. The adapter
+checks the registered head and selected publication without loading graph
+bytes or record bodies. A retained snapshot returns `None` for the existing
+snapshot reader. A missing or retired pin fails closed.
+
+The revision can be historical. The source epoch is current. This lookup
+does not authorize fact reads, verify an export or establish an expected
+parent for a write. Each of those operations keeps its own checks.

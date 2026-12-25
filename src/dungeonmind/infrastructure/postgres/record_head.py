@@ -1,4 +1,4 @@
-"""Current metadata for a registered record-backed World, before or after its first edit."""
+"""Current and retained metadata for a registered record-backed World."""
 
 from __future__ import annotations
 
@@ -8,7 +8,10 @@ from typing import Any
 
 from psycopg import Connection
 
-from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
+from dungeonmind.application.vnext.errors import (
+    KnowledgeReadContextIntegrityError,
+    KnowledgeStaleParentRevisionError,
+)
 from dungeonmind.application.vnext.record_revision import RecordRevision
 from dungeonmind.application.vnext.records import ParsedDomainContractRef, ParsedSemanticProfileRef
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
@@ -159,3 +162,45 @@ def _record_metadata(
         ),
         row["epoch"],
     )
+
+
+def read_retained_record_metadata_if_active(
+    database: PostgresDatabase,
+    *,
+    space_id: str,
+    revision_id: str,
+    authorize: Callable[[Connection[Any], str, str], bool],
+) -> RecordHead | None:
+    """Resolve one authorized revision, even after a later publication.
+
+    Only a retained snapshot delegates to the snapshot reader. The source
+    epoch is current. This grants neither fact access nor permission to write.
+    """
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if authorize(conn, space_id, revision_id) is not True:
+            raise PermissionError("retained record metadata access denied")
+        selected = _retained_metadata(conn, space_id, revision_id)
+        return None if selected is None else selected[2]
+
+
+def _retained_metadata(
+    conn: Connection[Any], space_id: str, revision_id: str
+) -> tuple[KnowledgeRevision | RecordRevision, int, RecordHead] | None:
+    """The caller must authorize this exact pin on the same read snapshot."""
+    row = conn.execute(
+        """SELECT schema_version, graph_payload IS NOT NULL AS has_snapshot
+           FROM dungeonmind.knowledge_revisions
+           WHERE space_id=%s AND revision_id=%s AND retired_payload_sha256 IS NULL""",
+        (space_id, revision_id),
+    ).fetchone()
+    if row is None:
+        raise KnowledgeReadContextIntegrityError("missing retained graph revision")
+    if row["has_snapshot"]:
+        if row["schema_version"] != "dm_knowledge_revision_v1":
+            raise PersistenceIntegrityError("unexpected snapshot revision")
+        return None
+    _registered_header(conn, space_id, None)
+    revision, event = _header(conn, space_id, revision_id)
+    pin = _record_metadata(conn, revision)
+    return revision, event, pin

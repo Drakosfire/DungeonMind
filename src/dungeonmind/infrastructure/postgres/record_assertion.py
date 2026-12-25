@@ -9,7 +9,6 @@ from psycopg import Connection
 
 from dungeonmind.application.vnext.admission import DomainAdmissionPolicy
 from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
-from dungeonmind.application.vnext.errors import KnowledgeReadContextIntegrityError
 from dungeonmind.application.vnext.evidence_reads import (
     AssertionEvidenceResult,
     EvidenceReadService,
@@ -28,8 +27,7 @@ from dungeonmind.contracts.vnext.projection import ProjectionRequest, Projection
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase, _ScopedReadTransactions
-from .record_append import _header
-from .record_head import RecordHead, _record_metadata, _registered_header
+from .record_head import RecordHead, _retained_metadata
 from .record_neighborhood import _candidate_facts, _read_snapshot, _require_local_policy
 from .vnext_sources import NativeSourceReadProjection, _PostgresNativeTextSourceView
 
@@ -158,21 +156,10 @@ def _retained_selection(
     source_projection: NativeSourceReadProjection,
 ) -> tuple[KnowledgeRevision | RecordRevision, int, RecordHead, RecordAssertionProjection] | None:
     """After the caller authorizes the selected IDs, resolve the exact publication."""
-    row = conn.execute(
-        """SELECT schema_version, graph_payload IS NOT NULL AS has_snapshot
-           FROM dungeonmind.knowledge_revisions
-           WHERE space_id=%s AND revision_id=%s AND retired_payload_sha256 IS NULL""",
-        (space_id, revision_id),
-    ).fetchone()
-    if row is None:
-        raise KnowledgeReadContextIntegrityError("missing retained graph revision")
-    if row["has_snapshot"]:
-        if row["schema_version"] != "dm_knowledge_revision_v1":
-            raise PersistenceIntegrityError("unexpected snapshot revision")
+    selected = _retained_metadata(conn, space_id, revision_id)
+    if selected is None:
         return None
-    _registered_header(conn, space_id, None)
-    revision, event = _header(conn, space_id, revision_id)
-    pin = _record_metadata(conn, revision)
+    revision, event, pin = selected
     projection = project(pin)
     request = projection.request
     audience = isinstance(request, ProjectionRequestV2)

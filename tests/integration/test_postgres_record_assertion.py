@@ -26,7 +26,7 @@ from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_checkpoint_history import _person
 from tests.integration.test_postgres_record_deletion_confirm import _fence
 from tests.integration.test_postgres_record_export import _publish
-from tests.integration.test_postgres_record_head import root
+from tests.integration.test_postgres_record_head import _retained, root
 from tests.integration.test_postgres_record_object import _audience_creation, _projection
 from tests.integration.test_postgres_vnext_deletion import Host
 from tests.unit.test_vnext_cas_publication import SPACE
@@ -152,9 +152,12 @@ def test_retirement_blocks_even_a_surviving_claim_at_the_old_pin(admitted):
     host = Host(SimpleNamespace(database=db))
     previous = _read(db, person, ids["Guide"])
     assert previous().available
+    assert _retained(db, person).revision_id == person
     saved = host.api.confirm(**_fence(host, "assertion", ids["Scout"]), confirmed=True)
     with pytest.raises(KnowledgeReadContextIntegrityError, match="retained graph"):
         previous()
+    with pytest.raises(KnowledgeReadContextIntegrityError, match="retained graph"):
+        _retained(db, person)
     child = saved["result_revision_id"]
     assert not _read(db, child, ids["Scout"])().available
     assert _read(db, child, ids["Guide"])().available
