@@ -8,7 +8,6 @@ from typing import Any
 
 from psycopg import Connection
 
-from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.application.vnext.materialization import GovernedPublicationIdentity
 from dungeonmind.application.vnext.record_add import (
     AddDependencies,
@@ -39,6 +38,7 @@ from .record_append import (
     commit_record_append,
     read_record_append,
 )
+from .record_head import _current_record_parent
 from .record_source import RecordSourceCommand, _read_source
 from .vnext_knowledge import _insert_prospective_result, _read_head, _read_result_row
 
@@ -107,37 +107,6 @@ class RecordPreparation:
     parent: RecordRevision
     source_intent: RecordPublicationIntent
     dependencies: AddDependencies
-
-
-def _current_record_parent(
-    conn: Connection[Any], space_id: str, expected_parent_revision_id: str | None
-) -> RecordRevision:
-    head = _read_head(conn, space_id)
-    if expected_parent_revision_id is not None and (
-        head is None or head.head_revision_id != expected_parent_revision_id
-    ):
-        raise KnowledgeStaleParentRevisionError(
-            space_id=space_id,
-            expected_parent_revision_id=expected_parent_revision_id,
-            actual_head_revision_id=head.head_revision_id if head else None,
-        )
-    if head is None:
-        raise PersistenceIntegrityError("missing record head")
-    parent, step = _header(conn, space_id, head.head_revision_id)
-    if (
-        not isinstance(parent, RecordRevision)
-        or parent.created_at != head.updated_at
-        or not conn.execute(
-            """SELECT 1 FROM dungeonmind.knowledge_graph_storage g
-               WHERE g.space_id=%s AND g.record_backed AND NOT EXISTS (
-                   SELECT FROM dungeonmind.knowledge_head_events e
-                   WHERE e.space_id=g.space_id AND e.event_id>%s
-               )""",
-            (space_id, step),
-        ).fetchone()
-    ):
-        raise PersistenceIntegrityError("invalid current record parent")
-    return parent
 
 
 def read_record_preparation(

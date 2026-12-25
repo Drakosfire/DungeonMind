@@ -6,6 +6,16 @@ mandatory authorization check bound to the caller and scope. The check runs
 inside each transaction before resolving a parent or looking up a publication
 receipt. It must grant access explicitly. Its connection belongs to Core.
 
+Before reserving a new source operation, a host can call `read_record_head`
+with the expected revision or an explicit `None` for the latest head. A
+trusted check must authorize the space and requested pin before lookup in
+the same read-only repeatable-read transaction. Only a registered record
+World with a current publication event is eligible. The first read after
+conversion can still have a v1 revision identity. Later edits use the record
+proof. Both yield the World ID, revision ID, graph schema, descriptor
+references and source epoch without loading graph rows. These fields
+neither admit endpoints nor authorize a write.
+
 1. Prepare against the exact parent header and keep the resulting scalar
    intent with the original request. Preparation performs no publication.
 2. Dispatch under the native epoch lock and the World lock. Recheck access
@@ -21,7 +31,10 @@ receipt. It must grant access explicitly. Its connection belongs to Core.
    evidence. Denial, inconsistent data and a reused operation with a
    different command fail separately.
 
-An interrupted caller can repeat reconciliation after another edit. A
+An interrupted caller can repeat reconciliation after another edit. Reuse
+the original parent, operation identity and reservation time. Substituting
+the latest head or a fresh clock reading changes the command. A stale head
+blocks a new operation but does not invalidate an exact receipt read. A
 dependent edit must repeat the access and withdrawal checks under its own
 publication locks. Search terms are derived data and cannot establish proof.
 

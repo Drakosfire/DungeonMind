@@ -1,0 +1,171 @@
+"""Metadata before the first source write and reconciliation after losing its response."""
+
+from dataclasses import asdict, replace
+from datetime import timedelta
+from typing import Any
+
+import pytest
+from psycopg import Connection
+
+from dungeonmind.application.vnext.errors import (
+    KnowledgePublicationIdempotencyConflictError,
+    KnowledgeStaleParentRevisionError,
+)
+from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres.record_head import read_record_head
+from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
+from tests.integration.conftest import TRUNCATE_SQL
+from tests.integration.record_conversion import convert_fixture
+from tests.integration.test_postgres_record_append import isolated
+from tests.unit.test_vnext_cas_publication import SPACE, genesis_command
+from tests.unit.test_vnext_governed_materialization import _lab_descriptors
+from tests.unit.test_vnext_native_source_admission import _request
+
+__all__ = ["isolated"]
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def root(isolated):
+    with isolated.transaction() as conn:
+        conn.execute(TRUNCATE_SQL)
+    repo = PostgresNativeSourceEvidenceRepository(isolated)
+    return repo.publish_revision(genesis_command()).revision
+
+
+def _head(db, expected=None):
+    return read_record_head(
+        db, space_id=SPACE, expected_revision_id=expected, authorize=lambda *_: True
+    )
+
+
+def test_only_registered_heads_and_no_graph_reads(isolated, root, monkeypatch):
+    db = isolated
+    with pytest.raises(PersistenceIntegrityError, match="invalid current record parent"):
+        _head(db)
+    convert_fixture(db, root)
+    execute: Any = Connection.execute
+    queries = []
+
+    def observe(conn, query, *args, **kwargs):
+        queries.append(query if isinstance(query, str) else query.as_string(conn))
+        return execute(conn, query, *args, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", observe)
+    head = _head(db, root.revision_id)
+    assert head.revision_id == root.revision_id and head.graph_schema == root.graph_schema
+    assert head.space_id == SPACE
+    for attr in ("domain_contract_ref", "semantic_profile_ref"):
+        assert asdict(getattr(head, attr)) == getattr(root, attr).model_dump(
+            exclude={"schema_version"}
+        )
+    assert head == _head(db)
+    for query in queries:
+        sql = query.lower().replace("graph_payload_sha256", "")
+        assert "graph_payload" not in sql and "knowledge_record_versions" not in sql
+        assert "artifact" not in sql and "select *" not in sql
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_head_events SET occurred_at=occurred_at + "
+            "interval '1 second' WHERE space_id=%s",
+            (SPACE,),
+        )
+    with pytest.raises(PersistenceIntegrityError, match="invalid current record parent"):
+        _head(db)
+
+
+def test_authorize_before_even_reporting_a_stale_parent(isolated, root):
+    checks = []
+
+    def deny(conn, space, rid) -> Any:
+        checks.append((space, rid))
+        assert (
+            conn.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"]
+            == "repeatable read"
+        )
+        assert (
+            conn.execute("SHOW transaction_read_only").fetchone()["transaction_read_only"] == "on"
+        )
+        return 1
+
+    with pytest.raises(PermissionError, match="record head access denied"):
+        read_record_head(isolated, space_id=SPACE, expected_revision_id="wrong", authorize=deny)
+    assert checks == [(SPACE, "wrong")]
+
+
+def test_first_write_recovery_requires_original_parent_and_reservation_time(isolated, root):
+    db = isolated
+    convert_fixture(db, root)
+    before = _head(db)
+    domain, profile = _lab_descriptors()
+    request = _request(space_id=SPACE, parent_revision_id=before.revision_id)
+    source = RecordSourceCommand(request, domain, profile, lambda *_: True)
+    pin = source.prepare(db)
+    assert source.read(db, pin) is None
+    source.dispatch(db, pin)
+    # Lose the dispatch response. A new operation on the old head must fail.
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        _head(db, before.revision_id)
+    after = _head(db)
+    assert after == replace(
+        before, revision_id=pin.expected_published_revision_id, source_epoch=before.source_epoch + 1
+    )
+    # Rebuild from durable input. Only an exact read can make the source usable.
+    recovered = replace(
+        source, request=type(request).model_validate_json(request.model_dump_json())
+    )
+    rebuilt = recovered.prepare(db)
+    assert rebuilt == pin
+    receipt = recovered.read(db, rebuilt)
+    assert (
+        receipt is not None
+        and receipt.publication_receipt.published_revision_id == after.revision_id
+    )
+    later = replace(
+        source,
+        request=request.model_copy(
+            update={"created_at": request.created_at + timedelta(microseconds=1)}
+        ),
+    )
+    with pytest.raises(KnowledgePublicationIdempotencyConflictError):
+        later.read(db, later.prepare(db))
+    assert _head(db) == after
+
+
+def test_missing_epoch_is_not_zero(isolated, root):
+    convert_fixture(isolated, root)
+    with isolated.transaction() as conn:
+        epoch = conn.execute(
+            "DELETE FROM dungeonmind.knowledge_native_source_authority RETURNING epoch"
+        ).fetchone()["epoch"]
+    try:
+        with pytest.raises(PersistenceIntegrityError, match="native source epoch missing"):
+            _head(isolated)
+    finally:
+        with isolated.transaction() as conn:
+            conn.execute(
+                "INSERT INTO dungeonmind.knowledge_native_source_authority(singleton_id,epoch) "
+                "VALUES (1,%s)",
+                (epoch,),
+            )
+
+
+def test_authorization_and_metadata_share_a_snapshot(isolated, root):
+    convert_fixture(isolated, root)
+    before = _head(isolated)
+    request = _request(space_id=SPACE, parent_revision_id=root.revision_id)
+    source = RecordSourceCommand(request, *_lab_descriptors(), lambda *_: True)
+    pin = source.prepare(isolated)
+
+    def allow(conn, space, rid):
+        assert space == SPACE and rid is None
+        conn.execute("SELECT 1")
+        source.dispatch(isolated, pin)
+        return True
+
+    observed = read_record_head(
+        isolated, space_id=SPACE, expected_revision_id=None, authorize=allow
+    )
+    assert observed == before
+    assert _head(isolated).revision_id == pin.expected_published_revision_id
