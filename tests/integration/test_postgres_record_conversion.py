@@ -17,6 +17,7 @@ from dungeonmind.domain.canonical import canonical_json
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import record_conversion as transition
 from dungeonmind.infrastructure.postgres.database import PostgresDatabase
+from dungeonmind.infrastructure.postgres.record_conversion_audit import audit_record_conversion
 from dungeonmind.infrastructure.postgres.record_import import (
     import_record_history,
     verify_record_import,
@@ -166,6 +167,8 @@ def test_first_record_append_requires_forward_recovery(copy_db):
     current = _pin(repo)
     assert current["expected_head_revision_id"] == saved.publication_receipt.published_revision_id
     before = _saved(db)
+    with pytest.raises(PersistenceIntegrityError, match="uniform v1"):
+        audit_record_conversion(db, **current)
     with pytest.raises(PersistenceIntegrityError, match="cannot reverse"):
         transition.restore_snapshot_history(db, **current)
     assert _saved(db) == before

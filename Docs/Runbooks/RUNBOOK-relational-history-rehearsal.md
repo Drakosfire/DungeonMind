@@ -187,3 +187,34 @@ a record deletion, keep record storage and recover forward with the recorded
 operations and receipts. Even the first deletion can leave a v1 checkpoint
 or an unchanged graph head. An old backup may contain permanently deleted
 data and cannot replace the current authority.
+
+## Compare the staged and restored histories
+
+After staging, before changing storage, run the following check with
+the same pinned space and head on the stopped copy. Repeat it on a
+fresh connection after conversion, after restoring a backup and after
+any supported reversal.
+
+```python
+from dungeonmind.infrastructure.postgres.record_conversion_audit import audit_record_conversion
+
+audit = audit_record_conversion(database, space_id=space, expected_head_revision_id=head)
+```
+
+Keep the first report private and independent of the database. Compare
+`history` to the import counts and require both `history` and
+`history_sha256` to match the original at every step. Check `storage`
+separately. It should be `snapshots` before conversion and after reversal,
+and `records` on a converted copy. A mismatch or exception stops the
+rehearsal. Preserve the failed copy under the applicable deletion policy.
+
+One read-only transaction checks the complete linear v1 history against
+the pin. It verifies each reconstructed export or retired residual and,
+where present, compares the original snapshot. The digest includes the
+space, head, publication order and IDs, revision fingerprints, retirement
+markers, canonical graph digests, exact interval rows and publication and
+deletion receipt fingerprints. A missing receipt may only be detectable
+by comparison with the independent original. This comparison cannot
+prove that the original was complete. Verify grants, source visibility
+and consumer behavior separately. After record publication or record
+deletion, use forward recovery instead of this conversion check.
