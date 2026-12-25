@@ -80,15 +80,21 @@ def export_record_graph(
                 raise PersistenceIntegrityError("missing pinned imported revision")
             return canonical_json(original[0].graph_payload).encode("utf-8")
         _verify_suffix(conn, space_id, target)
-        # An original snapshot may have order overrides or omitted model defaults.
-        # Its child must follow the same native encoder as a snapshot publication.
-        content = decode_native_graph_payload(
-            _export_import(conn, space_id, step), graph_schema=target.graph_schema
-        )
-        graph = encode_native_graph_payload(
-            entities={e.entity_id: e for e in content.entities},
-            assertions={a.assertion_id: a for a in content.assertions},
-            aliases={a.alias_id: a for a in content.aliases},
-            evidence={e.evidence_ref_id: e for e in content.evidence},
-        )
-        return canonical_json(graph).encode("utf-8")
+        return canonical_json(_record_graph(conn, target, step)).encode("utf-8")
+
+
+def _record_graph(
+    conn: Connection[Any], target: RecordRevision, step: int
+) -> dict[str, Any]:
+    """Project a position in an already verified record suffix."""
+    # An original snapshot may have order overrides or omitted model defaults.
+    # Its child follows the same native encoder as a snapshot publication.
+    content = decode_native_graph_payload(
+        _export_import(conn, target.space_id, step), graph_schema=target.graph_schema
+    )
+    return encode_native_graph_payload(
+        entities={e.entity_id: e for e in content.entities},
+        assertions={a.assertion_id: a for a in content.assertions},
+        aliases={a.alias_id: a for a in content.aliases},
+        evidence={e.evidence_ref_id: e for e in content.evidence},
+    )
