@@ -10,9 +10,9 @@ from dungeonmind.application.vnext.native_source_admission import (
 from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
-from dungeonmind.infrastructure.postgres.record_import import import_record_history
 from dungeonmind.infrastructure.postgres.vnext_deletion import _source_proofs
-from tests.integration.test_postgres_record_append import isolated, seed
+from tests.integration.record_conversion import convert_fixture
+from tests.integration.test_postgres_record_append import _snapshot_seed, isolated, seed
 from tests.integration.test_postgres_record_source import _operation
 from tests.unit.test_vnext_native_source_admission import _request
 
@@ -27,8 +27,8 @@ def _audit(db, space, *, lock=False):
         return _source_proofs(conn, space, lock=lock)
 
 
-def test_mixed_source_proofs_survive_withdrawal_and_fresh_connections(seed):
-    db, parent, pins = seed
+def test_mixed_source_proofs_survive_withdrawal_and_fresh_connections(isolated):
+    db, parent, pins = _snapshot_seed(isolated)
     repo = PostgresNativeSourceEvidenceRepository(db)
     space = parent.space_id
     old = publish_native_text_source_evidence(
@@ -36,8 +36,9 @@ def test_mixed_source_proofs_survive_withdrawal_and_fresh_connections(seed):
         request=_request(space_id=space, parent_revision_id=parent.revision_id),
         **pins,
     )
-    import_record_history(db, space_id=space, expected_head_revision_id=old.published_revision_id)
     prior = repo.get_revision(space, old.published_revision_id)
+    assert prior is not None
+    convert_fixture(db, prior.revision)
     command = _operation(prior.revision, pins)
     req = command.request
     req.created_at = req.created_at.astimezone(timezone(timedelta(hours=-7)))

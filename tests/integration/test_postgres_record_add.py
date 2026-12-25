@@ -13,9 +13,9 @@ from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres import record_add as adapter
-from dungeonmind.infrastructure.postgres.record_import import import_record_history
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.conftest import TRUNCATE_SQL
+from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_postgres_record_append import isolated
 from tests.unit.test_vnext_cas_publication import SPACE, genesis_command
 from tests.unit.test_vnext_governed_materialization import _lab_descriptors, _meta
@@ -42,7 +42,7 @@ def admitted(isolated, request):
     if getattr(request, "param", None) == "unsorted":
         graph["entities"].append({"schema_version": "dm_entity_v1", "entity_id": "ent:00"})
     parent = repo.publish_revision(genesis_command(payload=graph))
-    import_record_history(db, space_id=SPACE, expected_head_revision_id=parent.revision.revision_id)
+    convert_fixture(db, parent.revision)
     domain, profile = _lab_descriptors()
     request = _request(space_id=SPACE, parent_revision_id=parent.revision.revision_id)
     source = RecordSourceCommand(request, domain, profile, lambda *_: True)
