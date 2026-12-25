@@ -254,6 +254,25 @@ new publication. As with a standalone link, a retry reconciles a verified
 prior publication without applying a new edit. Showing the saved facts
 still requires separate admission.
 
+### Requiring supported targets on a new object
+
+Use `RecordTargetAdmission` when one object has direct facts and outbound
+relationships to existing objects. Pin the set of (predicate, target ID)
+pairs and the supporting predicate required on each target. Different
+predicates may refer to the same target. A visible incoming link alone
+does not establish a subject's own supporting assertion.
+
+Call `check_selection` inside the authorized preparation lookup, then
+pass the same policy as the command's `link_admission`. Bind the World,
+parent projection, reviewed relationships, required predicate, actor and
+source policy. Authorize the full contribution independently. Core checks
+only the requested subjects and supporting predicate using the same
+assertion-local admission rules in the read transaction and under the
+publication locks. A reversed, extra, duplicate or missing relationship,
+a different subject, or a target without admitted support stops the
+entire creation. A verified prior commit can still be reconciled.
+Current visibility must be checked separately before disclosure.
+
 ### Verifying a connected creation for display
 
 Use `read_admitted_connected_creation` with a `RecordConnectedSelection`
