@@ -535,7 +535,23 @@ def _plan(
 
 def _purge(conn: Connection[Any], plan: _Plan, *, world: bool) -> None:
     space = plan.parent.revision.space_id
-    for table in _SPACE if world else _DERIVED:
+    record_world = world and not isinstance(plan.parent, StoredKnowledgeRevision)
+    tables = _SPACE if world else _DERIVED
+    if record_world:
+        grant = conn.execute("""
+            SELECT 1 FROM pg_proc p
+            WHERE p.oid=to_regprocedure('dungeonmind.release_record_world(text)')
+              AND p.prosecdef AND p.proowner='dungeonmind_deletion_guard'::regrole
+              AND has_function_privilege(current_user,p.oid,'EXECUTE')
+        """).fetchone()
+        if not grant or plan.rows["knowledge_graph_storage"] != 1:
+            raise PersistenceIntegrityError("World release unavailable")
+        tables = ("knowledge_record_versions", *_SPACE)
+    for table in tables:
+        if record_world and table == "knowledge_spaces":
+            # All content is gone. The existing space trigger consumes the
+            # registration. The deferred trigger also requires the receipt.
+            conn.execute("SELECT dungeonmind.release_record_world(%s)", (space,))
         statement = sql.SQL("DELETE FROM {}.{} WHERE space_id=%s").format(
             sql.Identifier(SCHEMA), sql.Identifier(table)
         )
@@ -546,7 +562,7 @@ def _purge(conn: Connection[Any], plan: _Plan, *, world: bool) -> None:
         if conn.execute(statement, params).rowcount != plan.rows[table]:
             raise PersistenceIntegrityError("deletion inventory changed during execution")
     if world:
-        if any(_inventory(conn, space, None)[0].values()):
+        if any(_inventory(conn, space, None, tuple(plan.rows))[0].values()):
             raise PersistenceIntegrityError("space purge left durable rows")
         conn.execute("""
             UPDATE dungeonmind.knowledge_native_source_authority
@@ -847,8 +863,6 @@ class PostgresDeletionAuthority:
                 # the permanent claim. Never initialize a space or delete content.
                 if isinstance(plan, _Plan):
                     if intent.target_kind == "world":
-                        if not isinstance(plan.parent, StoredKnowledgeRevision):
-                            raise DeletionRefused("unsupported_target")
                         _purge(conn, plan, world=True)
                     elif intent.target_kind == "pdf_revision":
                         record_pdf = not isinstance(plan.parent, StoredKnowledgeRevision)
@@ -908,6 +922,14 @@ class PostgresDeletionAuthority:
                 )
                 if stored != receipt:
                     raise PersistenceIntegrityError("deletion receipt failed verification")
+                if (
+                    isinstance(plan, _Plan)
+                    and intent.target_kind == "world"
+                    and not isinstance(plan.parent, StoredKnowledgeRevision)
+                ):
+                    _check_retirement(conn, intent.space_id, committed=True)
+                    if any(_inventory(conn, intent.space_id, None, _RECORD_SPACE)[0].values()):
+                        raise PersistenceIntegrityError("World receipt left durable rows")
                 if isinstance(plan, _Plan) and intent.target_kind == "pdf_revision":
                     # Include any effects of the receipt triggers. Use precisely the
                     # same tables as the fenced preview, including record history.
