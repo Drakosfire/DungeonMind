@@ -136,6 +136,10 @@ class _Facts:
     assertions: Mapping[str, ParsedAssertion]
     evidence: Mapping[str, ParsedEvidenceRef]
 
+    @property
+    def assertion_evidence(self) -> Mapping[str, tuple[str, ...]]:
+        return {key: row.metadata.evidence_ref_ids for key, row in self.assertions.items()}
+
     def get_assertion(self, assertion_id: str) -> ParsedAssertion | None:
         return self.assertions.get(assertion_id)
 

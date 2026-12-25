@@ -135,6 +135,13 @@ def _read_record_head(
 ) -> RecordHead:
     """The caller must first authorize the selection in this transaction."""
     parent = _registered_header(conn, space_id, expected_revision_id)
+    return _record_metadata(conn, parent)
+
+
+def _record_metadata(
+    conn: Connection[Any], parent: KnowledgeRevision | RecordRevision
+) -> RecordHead:
+    """Read current source authority even when the graph revision is historical."""
     row = conn.execute(
         "SELECT epoch FROM dungeonmind.knowledge_native_source_authority WHERE singleton_id=1"
     ).fetchone()
