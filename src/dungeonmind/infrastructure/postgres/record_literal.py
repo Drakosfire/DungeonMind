@@ -1,5 +1,6 @@
 """String candidates by spelling or historical subject. The caller still owns admission."""
 
+import re
 import unicodedata
 from hashlib import sha256
 from typing import Any
@@ -40,6 +41,47 @@ def _literal_candidates(
         # until the immutable database function and index are rebuilt together.
         rows = conn.execute(_STRINGS, params)
     return [row for row in rows if row["body"]["value"]["value"].strip().casefold() == folded]
+
+
+_WORD_POLICY = f"python-casefold-words-v1/{unicodedata.unidata_version}"
+# Keep the scope recheck outside the index probe. Otherwise PostgreSQL can
+# estimate a single row for the JSON conditions and scan all strings by World.
+_WORD_INDEX = """
+    WITH matches AS MATERIALIZED (
+        SELECT space_id, record_id, body FROM dungeonmind.knowledge_record_versions
+        WHERE kind='assertions' AND end_at IS NULL
+          AND dungeonmind.record_string_words(space_id, body) && %(keys)s::bytea[]
+    )
+    SELECT record_id, body FROM matches
+    WHERE space_id=%(space)s AND (body->>'predicate') COLLATE "C" = %(predicate)s
+"""
+
+
+def _words(value: str) -> set[str]:
+    return set(re.findall(r"\w+|[^\w\s]", value.casefold()))
+
+
+def _word_keys(space_id: str, predicate: str, words: set[str]) -> list[bytes]:
+    scope = sha256(space_id.encode()).digest() + sha256(predicate.encode()).digest()
+    return sorted({sha256(scope + word.encode()).digest() for word in words})
+
+
+def _word_candidates(
+    conn: Connection[Any], space_id: str, predicate: str, message: str
+) -> list[dict[str, Any]]:
+    """Nominate every matching string. No value may be shown before admission."""
+    requested = _words(message)
+    if not requested:
+        return []
+    params = {"space": space_id, "predicate": predicate}
+    policy = conn.execute("SELECT dungeonmind.record_word_policy() AS policy").fetchone()
+    if policy["policy"] == _WORD_POLICY:
+        keys = _word_keys(space_id, predicate, requested)
+        rows = conn.execute(_WORD_INDEX, {**params, "keys": keys})
+    else:
+        # Stale Unicode tables can miss matches. Restrict fallback to this predicate.
+        rows = conn.execute(_STRINGS, params)
+    return [row for row in rows if not requested.isdisjoint(_words(row["body"]["value"]["value"]))]
 
 
 _SUBJECT_STRINGS = """

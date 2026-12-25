@@ -158,6 +158,16 @@ decision, check dependencies, provenance and normal assertion admission.
 The work can grow with the number of claims touching the chosen entities.
 Removing these indexes changes access cost and leaves graph records intact.
 
+### Current word candidates
+
+For free-text references, match any shared word or punctuation token
+after Unicode case folding. Include every matching current string for
+the requested World and exact predicate. A match can nominate aliases
+and namesakes. It cannot establish uniqueness, visibility or write intent.
+A prepared statement uses scoped word keys to find possible matches.
+Recheck the World, predicate and token overlap before passing candidates
+to normal evidence and projection checks.
+
 ### Current endpoint selection
 
 Call `read_visible_record_endpoints` with an exact current revision,

@@ -434,3 +434,23 @@ These indexes establish neither read permission nor proof of a commit.
 Build offline with room for both indexes and a write lock on the version
 table. After restore verify both indexes are valid and ready. Downgrade
 drops only these indexes. No record, history, grant or activation changes.
+
+## Current word lookup (0046)
+
+Schedule an offline writer pause and allow space for a GIN index on
+current assertions. The index stores one key per distinct word or
+punctuation token of each string. Each key includes the World and
+predicate. Writes update the index directly. A common word can still
+match many names, and every spelling must be checked before admission.
+
+The functions freeze the upgrading Python interpreter's case folding,
+word and whitespace rules. After restore check that
+`dungeonmind.native_current_words` is ready and valid and compare
+`SELECT dungeonmind.record_word_policy()` with the reader's Unicode
+policy. On mismatch the reader checks current strings for that World and
+predicate in Python to avoid missing matches. Change the policy, functions
+and index together in a migration. Reindexing keeps the frozen rules.
+
+Roll back readers that call the new functions before downgrading. Downgrade
+removes the index and its three functions. It leaves records, history,
+permissions and storage selection unchanged.
