@@ -590,13 +590,7 @@ def _read_receipt(
     return dict(decision["receipt"])
 
 
-def _decision(
-    conn: Connection[Any],
-    request: DeletionRequest,
-    preview_sha256: str | None,
-    purge_id: str | None,
-    expected_keys: tuple[str | None, str | None] | None = None,
-) -> Wire | None:
+def _decision_row(conn: Connection[Any], operation_id: str, purge_id: str | None) -> Wire | None:
     # Match both ledgers in one snapshot, including a missing half of a commit.
     rows = conn.execute(
         """
@@ -608,7 +602,7 @@ def _decision(
                    WHERE operation_id=%s OR purge_id=%s) d
           ON r.operation_id=d.operation_id AND r.purge_id=d.purge_id
         """,
-        (request.operation_id, purge_id) * 2,
+        (operation_id, purge_id) * 2,
     ).fetchall()
     guard = conn.execute("""
         SELECT count(*) AS enabled FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
@@ -635,6 +629,35 @@ def _decision(
     row = rows[0]
     if row["committed"] is None or row["committed"] != (row["operation_id"] is not None):
         raise PersistenceIntegrityError("deletion decision identity drift")
+    return row
+
+
+def _committed_receipt(row: Wire) -> DeletionReceipt:
+    record = row["receipt"]
+    if (
+        not isinstance(record, dict)
+        or set(record)
+        != {"receipt", "space_key", "target_kind", "target_key", "allocation_key", "artifact_key"}
+        or record["allocation_key"] != row["allocation_key"]
+        or record["artifact_key"] != row["artifact_key"]
+        or canonical_sha256(record) != row["fingerprint"]
+    ):
+        raise PersistenceIntegrityError("deletion receipt integrity failure")
+    if any(record[key] != row[key] for key in ("space_key", "target_kind", "target_key")):
+        raise PersistenceIntegrityError("deletion receipt identity drift")
+    return DeletionReceipt.model_validate(record["receipt"])
+
+
+def _decision(
+    conn: Connection[Any],
+    request: DeletionRequest,
+    preview_sha256: str | None,
+    purge_id: str | None,
+    expected_keys: tuple[str | None, str | None] | None = None,
+) -> Wire | None:
+    row = _decision_row(conn, request.operation_id, purge_id)
+    if row is None:
+        return None
     if (
         str(row["decision_id"]) != request.operation_id
         or row["decision_purge"] != purge_id
@@ -651,19 +674,7 @@ def _decision(
         return {"status": "cancelled", "cancellation": proof}
     if expected_keys is not None and (row["allocation_key"], row["artifact_key"]) != expected_keys:
         raise PersistenceIntegrityError("deletion receipt fence drift")
-    record = row["receipt"]
-    if (
-        not isinstance(record, dict)
-        or set(record)
-        != {"receipt", "space_key", "target_kind", "target_key", "allocation_key", "artifact_key"}
-        or record["allocation_key"] != row["allocation_key"]
-        or record["artifact_key"] != row["artifact_key"]
-        or canonical_sha256(record) != row["fingerprint"]
-    ):
-        raise PersistenceIntegrityError("deletion receipt integrity failure")
-    if any(record[key] != row[key] for key in ("space_key", "target_kind", "target_key")):
-        raise PersistenceIntegrityError("deletion receipt identity drift")
-    receipt = DeletionReceipt.model_validate(record["receipt"])
+    receipt = _committed_receipt(row)
     if (
         receipt.request_sha256 != canonical_sha256(request.wire())
         or receipt.preview_sha256 != preview_sha256
