@@ -228,3 +228,28 @@ in that inventory or claim an edit that introduced no evidence. A missing
 or damaged companion blocks planning. Withdrawal removes access and
 leaves both historical introductions protected. The World removal audit
 still requires a complete inventory. This check grants no deletion authority.
+
+### Publishing additional evidence on record storage
+
+Use the internal `RecordExtensionCommand` only for an evidence-only request.
+Supply the reviewed evidence ID from the original admission, the current
+principal's edit authorization, the exact parent projection and the host's
+current source restrictions. Core opens that passage in the same transaction
+and verifies the original receipt, immutable bytes and requested slices.
+Both converted and record admissions are supported.
+
+1. Prepare the intent without writing. Retain the exact request and intent
+   for recovery. No binding is usable at this point.
+2. Dispatch under the source and World locks. New operations require the
+   current parent and epoch. Exact intervals already registered by an
+   admission, extension or governed publication are unavailable. Overlap
+   alone is allowed. Commit the evidence rows, search terms, authority
+   advance, extension receipt, publication and head together.
+3. On a fresh connection, read the same intent through the command. Only
+   verified readback returns bindings. A lost response can be reconciled
+   after a later publication. Recheck access even on a retry. A missing
+   event returns no result. A missing companion for a committed event
+   is an integrity failure. Withdrawal or lost visibility denies access.
+
+Existing snapshot APIs and governed contributions retain their own contracts.
+This internal command does not select the live writer or activate a World.

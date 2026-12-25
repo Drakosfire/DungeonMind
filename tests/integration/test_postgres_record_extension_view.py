@@ -5,22 +5,17 @@ from hashlib import sha256
 import pytest
 from psycopg import Connection
 
+from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy
 from dungeonmind.application.vnext.native_source_admission import (
     publish_native_text_source_evidence,
 )
-from dungeonmind.application.vnext.record_extension import plan_record_extension
-from dungeonmind.application.vnext.record_extension_receipt import RecordExtensionReceipt
-from dungeonmind.application.vnext.record_publication import RecordPublicationIntent
 from dungeonmind.contracts.vnext.native_source import NativeSourceEvidenceExtensionV1
-from dungeonmind.domain.canonical import canonical_json, canonical_sha256
+from dungeonmind.contracts.vnext.projection import ProjectionRequest
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
-from dungeonmind.infrastructure.postgres.database import jsonb
-from dungeonmind.infrastructure.postgres.record_append import (
-    RecordAppend,
-    _header,
-    commit_record_append,
-)
+from dungeonmind.infrastructure.postgres.record_append import _header
+from dungeonmind.infrastructure.postgres.record_assertion import RecordAssertionProjection
+from dungeonmind.infrastructure.postgres.record_extension import RecordExtensionCommand
 from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_postgres_record_append import _snapshot_seed, isolated
 from tests.integration.test_postgres_record_source import _operation
@@ -31,8 +26,7 @@ __all__ = ["isolated"]
 pytestmark = pytest.mark.integration
 
 
-def _seed_extension(db, parent, pins, root, epoch, body):
-    """Seed only the rows the reader consumes in an owned disposable database."""
+def _command(parent, pins, root, epoch, body):
     request = NativeSourceEvidenceExtensionV1(
         space_id=parent.space_id,
         extension_id="extension:harbor",
@@ -53,72 +47,32 @@ def _seed_extension(db, parent, pins, root, epoch, body):
             )
         ],
     )
-    plan = plan_record_extension(
-        parent=parent,
-        root=root,
-        body=body,
+    seed = root.bindings[0].evidence_ref_id
+    return RecordExtensionCommand(
         request=request,
-        source_epoch=epoch,
-        registered_intervals=set(),
-        **pins,
-    )
-    intent = RecordPublicationIntent.from_plan(request.extension_id, plan.revision)
-
-    def store(conn, publication):
-        assert conn.info.dbname.startswith("append_")
-        assert (
-            conn.execute(
-                """UPDATE dungeonmind.knowledge_native_source_authority
-               SET epoch=epoch+1 WHERE singleton_id=1 AND epoch=%s""",
-                (epoch,),
-            ).rowcount
-            == 1
-        )
-        receipt = RecordExtensionReceipt(
-            schema_version="dm_native_source_evidence_extension_receipt_v2",
-            **plan.proof.model_dump(),
-            publication_receipt=publication,
-        )
-        payload = receipt.model_dump(mode="json")
-        conn.execute(
-            """INSERT INTO dungeonmind.knowledge_native_source_extensions
-               (space_id, extension_id, original_admission_id, source_artifact_id,
-                source_revision_id, source_authority_epoch, receipt_payload, record_fingerprint)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (
-                parent.space_id,
-                request.extension_id,
-                request.original_admission_id,
-                request.source_artifact_id,
-                request.source_revision_id,
-                epoch + 1,
-                jsonb(payload),
-                canonical_sha256(payload),
+        evidence_ref_id=seed,
+        authorize=lambda conn, req, key: req.space_id == parent.space_id and key == seed,
+        project=lambda head: RecordAssertionProjection(
+            ProjectionRequest(
+                space_id=head.space_id,
+                revision_id=head.revision_id,
+                scope_selector={"include_unscoped": True},
+                standing_selector=["established"],
             ),
-        )
-
-    rows = tuple(
-        ("evidence", e.evidence_ref_id, canonical_json(e.model_dump(mode="json")))
-        for e in plan.parts.evidence
+            **pins,
+            domain_policy=AlwaysAdmitPolicy("test.native-source.allow"),
+        ),
+        source_projection=lambda _, rows: [row[0] for row in rows],
     )
-    commit_record_append(
-        db,
-        intent=intent,
-        expected_parent_revision_id=parent.revision_id,
-        check_access=lambda _: None,
-        plan_locked=lambda *_: RecordAppend(plan.revision, rows, store),
-    )
-    return plan.proof
 
 
-@pytest.fixture(params=["converted", "record"])
-def extended(isolated, request):
+def _setup(isolated, kind):
     db, genesis, pins = _snapshot_seed(isolated)
     repo = PostgresNativeSourceEvidenceRepository(db)
     space = genesis.space_id
     text = "Map — harbor"
     legacy = None
-    if request.param == "converted":
+    if kind == "converted":
         root = publish_native_text_source_evidence(
             repository=repo,
             request=_request(space_id=space, parent_revision_id=genesis.revision_id, body=text),
@@ -140,7 +94,16 @@ def extended(isolated, request):
     with db.transaction() as conn:
         parent, _ = _header(conn, space, rid)
     before = repo.open_native_source_view(space)
-    proof = _seed_extension(db, parent, pins, root, before.epoch, text.encode())
+    return db, repo, before, root, legacy, _command(parent, pins, root, before.epoch, text.encode())
+
+
+@pytest.fixture(params=["converted", "record"])
+def extended(isolated, request):
+    db, repo, before, root, legacy, command = _setup(isolated, request.param)
+    intent = command.prepare(db)
+    command.dispatch(db, intent)
+    proof = command.read(db, intent)
+    assert proof is not None
     return db, repo, before, root, legacy, proof
 
 
