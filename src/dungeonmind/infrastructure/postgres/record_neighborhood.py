@@ -22,7 +22,7 @@ from dungeonmind.application.vnext.builder import (
 )
 from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
-from dungeonmind.application.vnext.record_add import RecordAdd, RecordLinkAdmissionDenied
+from dungeonmind.application.vnext.record_add import AddLookup, RecordAdd, RecordLinkAdmissionDenied
 from dungeonmind.application.vnext.records import ParsedAssertion, ParsedEntityRefValue
 from dungeonmind.contracts.vnext.domain import (
     Assertion,
@@ -431,3 +431,103 @@ class RecordConnectedAdmission:
         )
         if selected.entity_ids != ids:
             raise RecordLinkAdmissionDenied("record link no longer admitted")
+
+
+@dataclass(frozen=True, slots=True)
+class RecordTargetAdmission:
+    """One new object with reviewed outbound links to independently supported targets."""
+
+    targets: frozenset[tuple[str, str]]  # (relationship predicate, existing target ID)
+    required_predicate: str
+    request: _Projection
+    domain_policy: DomainAdmissionPolicy
+    source_projection: NativeSourceReadProjection
+    authorize: Callable[[Connection[Any], frozenset[tuple[str, str]], str, _Projection], bool]
+
+    def _check(
+        self,
+        conn: Connection[Any],
+        space: str,
+        revision: str,
+        ids: frozenset[str],
+        domain: DomainContractDescriptor,
+        profile: SemanticProfileDescriptorV2,
+    ) -> None:
+        targets = frozenset(self.targets)
+        predicate = self.required_predicate
+        if (
+            self.request.space_id != space
+            or self.request.revision_id != revision
+            or not predicate.strip()
+            or not targets
+            or any(not edge.strip() or not key.strip() for edge, key in targets)
+            or ids != {key for _, key in targets}
+        ):
+            raise ValueError("target selection differs from reviewed parent or endpoints")
+
+        def select(current: Connection[Any], selected_space: str) -> list[dict[str, Any]]:
+            return current.execute(
+                """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+                   WHERE space_id=%s AND kind='assertions' AND end_at IS NULL
+                     AND (body->>'subject_entity_id') COLLATE "C" = ANY(%s::text[])
+                     AND (body->>'predicate') COLLATE "C" = %s""",
+                (selected_space, sorted(ids), predicate),
+            ).fetchall()
+
+        _, admitted = _admitted_candidates(
+            nullcontext(conn),
+            select=select,
+            authorize=lambda current, scope: self.authorize(current, targets, predicate, scope),
+            request=self.request,
+            domain_contract=domain,
+            semantic_profile=profile,
+            domain_policy=self.domain_policy,
+            source_projection=self.source_projection,
+        )
+        if {row.subject_entity_id for row in admitted if row.predicate == predicate} != ids:
+            raise RecordLinkAdmissionDenied("required target support unavailable")
+
+    def check_selection(
+        self,
+        conn: Connection[Any],
+        lookup: AddLookup,
+        domain: DomainContractDescriptor,
+        profile: SemanticProfileDescriptorV2,
+    ) -> None:
+        """Call inside the host's authorized preparation lookup on the same snapshot."""
+        self._check(conn, lookup.space_id, lookup.revision_id, lookup.entity_ids, domain, profile)
+
+    def check_locked(
+        self,
+        conn: Connection[Any],
+        plan: RecordAdd,
+        domain: DomainContractDescriptor,
+        profile: SemanticProfileDescriptorV2,
+    ) -> None:
+        """Check every changed row and the entire set of targets before insertion."""
+        revision = plan.revision
+        model = AssertionV2 if revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA else Assertion
+        created = [key for kind, key, _ in plan.rows if kind == "entities"]
+        claims = [
+            model.model_validate_json(body) for kind, _, body in plan.rows if kind == "assertions"
+        ]
+        if (
+            len(created) != 1
+            or len(claims) + 1 != len(plan.rows)
+            or any(claim.subject_entity_id != created[0] for claim in claims)
+        ):
+            raise PersistenceIntegrityError("expected one new subject and its claims")
+        edges = [
+            (claim.predicate, claim.value.entity_id)
+            for claim in claims
+            if isinstance(claim.value, EntityRefValue)
+        ]
+        ids = frozenset(target for _, target in edges)
+        if (
+            created[0] in ids
+            or len(edges) >= len(claims)
+            or len(edges) != len(self.targets)
+            or frozenset(edges) != self.targets
+        ):
+            raise PersistenceIntegrityError("outbound links differ from reviewed targets")
+        self._check(conn, revision.space_id, revision.parent_revision_id, ids, domain, profile)

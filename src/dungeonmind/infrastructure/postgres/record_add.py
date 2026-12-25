@@ -45,7 +45,11 @@ from .record_source import RecordSourceCommand, _read_source
 from .vnext_knowledge import _insert_prospective_result, _read_head, _read_result_row
 
 if TYPE_CHECKING:
-    from .record_neighborhood import RecordConnectedAdmission, RecordLinkAdmission
+    from .record_neighborhood import (
+        RecordConnectedAdmission,
+        RecordLinkAdmission,
+        RecordTargetAdmission,
+    )
 
 _Contribution = ProspectiveKnowledgeContribution | ProspectiveKnowledgeContributionV2
 
@@ -217,7 +221,9 @@ class RecordAddCommand:
     # When a coordinator has reviewed a record parent, bind the complete
     # header on every plan, including locked dispatch and historical retry.
     expected_parent_header_sha256: str | None = None
-    link_admission: RecordLinkAdmission | RecordConnectedAdmission | None = None
+    link_admission: (
+        RecordLinkAdmission | RecordConnectedAdmission | RecordTargetAdmission | None
+    ) = None
 
     def _authorized_contribution(self, conn: Connection[Any]) -> _Contribution:
         contribution = self.contribution.model_copy(deep=True)
