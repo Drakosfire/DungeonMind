@@ -6,10 +6,18 @@ from typing import Any
 
 from psycopg import Connection
 
+from ...application.vnext.materialization import (
+    decode_native_graph_payload,
+    encode_native_graph_payload,
+)
+from ...application.vnext.record_revision import RecordRevision
 from ...application.vnext.records import StoredKnowledgeRevision
+from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...domain.canonical import canonical_json, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
+from .record_append import _publication_header
+from .record_checkpoint import _verify_checkpoint_decision
 from .relational_history import _KEYS, HistoryRehearsal, _lineage, _rehearse
 from .vnext_deletion import _load_graph
 from .vnext_knowledge import _read_head, _read_revision, _read_revision_header, _reconstruct
@@ -94,6 +102,57 @@ def _export_import(conn: Connection[Any], space_id: str, step: int) -> dict[str,
     return graph
 
 
+def _record_graph(
+    conn: Connection[Any], target: KnowledgeRevision | RecordRevision, step: int
+) -> dict[str, Any]:
+    """Use native order and defaults for a record append or its deletion checkpoint."""
+    # An original snapshot may have order overrides or omitted model defaults.
+    # Its child follows the same native encoder as a snapshot publication.
+    content = decode_native_graph_payload(
+        _export_import(conn, target.space_id, step), graph_schema=target.graph_schema
+    )
+    return encode_native_graph_payload(
+        entities={e.entity_id: e for e in content.entities},
+        assertions={a.assertion_id: a for a in content.assertions},
+        aliases={a.alias_id: a for a in content.aliases},
+        evidence={e.evidence_ref_id: e for e in content.evidence},
+    )
+
+
+def _v1_graph(
+    conn: Connection[Any], space: str, rid: str, step: int, *, retired: bool
+) -> dict[str, Any]:
+    # An imported graph keeps its exact array order even if a later record
+    # exists. A v1 child after record publication must be a verified checkpoint.
+    # Neither an operation name nor a failed fingerprint selects the encoder.
+    if not conn.execute(
+        """
+        SELECT 1 FROM dungeonmind.knowledge_head_events e
+        JOIN dungeonmind.knowledge_revisions r
+          ON r.space_id=e.space_id AND r.revision_id=e.target_revision_id
+        WHERE e.space_id=%s AND e.event_id<%s AND e.event_kind='publish'
+          AND r.schema_version='dm_knowledge_revision_v2' LIMIT 1
+        """,
+        (space, step),
+    ).fetchone():
+        return _export_import(conn, space, step)
+    child, actual = _publication_header(conn, space, rid, retired=retired)
+    if not isinstance(child, KnowledgeRevision) or not child.parent_revision_id or step != actual:
+        raise PersistenceIntegrityError("invalid checkpoint position")
+    parent, previous = _publication_header(conn, space, child.parent_revision_id, retired=True)
+    if (
+        previous >= step
+        or conn.execute(
+            """SELECT 1 FROM dungeonmind.knowledge_head_events
+           WHERE space_id=%s AND event_id>%s AND event_id<%s LIMIT 1""",
+            (space, previous, step),
+        ).fetchone()
+    ):
+        raise PersistenceIntegrityError("invalid checkpoint parent position")
+    _verify_checkpoint_decision(conn, parent, child)
+    return _record_graph(conn, child, step)
+
+
 def _read_imported_revision(
     conn: Connection[Any], space_id: str, revision_id: str
 ) -> tuple[StoredKnowledgeRevision, int] | None:
@@ -115,7 +174,7 @@ def _read_imported_revision(
         return None
     if row["event_kind"] != "publish" or row["previous_revision_id"] != row["parent_revision_id"]:
         raise PersistenceIntegrityError("invalid imported revision event")
-    graph = _export_import(conn, space_id, row["event_id"])
+    graph = _v1_graph(conn, space_id, revision_id, row["event_id"], retired=False)
     # Preserve original v1 verification, including the full canonical digest
     # and the envelope fingerprint. This is deliberately a full export.
     return _reconstruct({**row, "graph_payload": graph}), sum(map(len, graph.values()))

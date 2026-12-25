@@ -17,8 +17,7 @@ from ...domain.canonical import canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
 from .record_append import _header, _publication_header
 from .record_checkpoint import _verify_checkpoint_decision
-from .record_export import _record_graph
-from .record_import import _export_import, _read_imported_revision
+from .record_import import _read_imported_revision, _record_graph, _v1_graph
 from .record_retired_add import _audit_retired_add
 from .relational_history import _KEYS, _lineage
 from .vnext_deletion import _source_proofs
@@ -72,7 +71,7 @@ def _graph_at(
             _audit_retired_add(conn, header, step)
             graph = _record_graph(conn, header, step)
         else:
-            graph = _export_import(conn, space, step)
+            graph = _v1_graph(conn, space, rid, step, retired=True)
         if canonical_sha256(graph) != retired[rid]:
             raise PersistenceIntegrityError("retired record residual drift")
     else:
