@@ -43,3 +43,24 @@ delegates to the existing reader.
 This read never converts v2 receipts into v1. A caller must still check
 the original source, current access and correspondence to the selected
 statement. New writes and retries retain their own verification protocol.
+
+## Resolving one entity operation across both receipt versions
+
+Use `read_record_allocation_if_active` for an authorized publication
+and entity creation operation at a retained revision. Pin the World,
+revision, publication and client operation. When checking an existing
+entity also supply its durable ID. The host authorizes that exact selection
+before lookup. Only a snapshot World delegates to its existing reader.
+
+An empty lookup means the record-backed World has neither a receipt nor
+a result for the operation. This outcome is valid only when resolving an
+operation without a known entity. A missing companion, future publication,
+damaged proof or different entity is an error. A match retains the original
+receipt version and all verified ordered bindings. The v2 check verifies
+the exact opened records against the child and its command. The v1 check
+verifies the original conversion proof at the publication event.
+
+This lookup establishes allocation only. Before returning a statement or
+recognizing a retry, verify the intended meaning, evidence, selected entity,
+current authorization and withdrawal state. Never infer permission to send
+an edit from an absent result.
