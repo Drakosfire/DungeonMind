@@ -138,3 +138,52 @@ The integration test exercises reconstruction with SELECT on the snapshot
 column denied. The test role is temporary. Do not grant staging access to
 runtime roles. This full export performs work proportional to graph size
 and does not provide a scoped interaction read.
+
+## Change storage on an isolated copy
+
+The internal operations in
+[record_conversion](../../src/dungeonmind/infrastructure/postgres/record_conversion.py)
+own a transaction per call. They never change the schema or privileges.
+The activation constraints through 0042 still prohibit switching storage.
+The [integration tests](../../tests/integration/test_postgres_record_conversion.py)
+exercise both directions in a dedicated disposable database and separately
+verify refusal on the normal schema.
+
+Keep writers stopped. Use an owner-preserving backup and a dedicated
+maintenance connection with access to the complete history and deletion
+receipts. Retain the exact space and head independently. Protect the backup
+under the same deletion policy as the original. Finish the import and
+fresh audit above before conversion.
+
+1. Call `history_storage(database, space_id=space, expected_head_revision_id=head)`.
+   It waits for an in-flight transition, rechecks the head, and returns
+   `snapshots` or `records`. This checks registration only.
+2. From `snapshots`, call `convert_record_history` with those same arguments.
+   It locks the space, registration, revisions and staged intervals, rebuilds
+   the intervals from the originals, and compares them to the staged rows.
+   It then changes the registration, clears all snapshot bodies and verifies
+   each retained revision and retired residual before commit. The operation
+   preserves original IDs, migration references and receipts. It cannot
+   grant deletion authority over an external source.
+3. Compare the returned counts with the earlier report. After commit,
+   check registration on a fresh connection and compare every
+   [retained export](../Contracts/CONTRACT-postgres-record-export.md)
+   with the pre-conversion bytes. Retired pins must remain unavailable.
+   Repeat the checks after backup and restore. This work reads the whole
+   history and belongs outside the ordinary edit path.
+
+If the connection drops during commit, resolve the same pin with
+`history_storage` before doing anything else. A changed head requires
+investigation. Never substitute the latest head automatically. A returned
+mode identifies the committed storage format. Verify the data in that format
+before reopening access. Each transition requires its original starting
+mode, so a duplicate attempt cannot toggle storage back.
+
+Before any record publication or permanent deletion, use
+`restore_snapshot_history` with the original pin to roll back. It rebuilds
+the snapshot bodies under lock, verifies them against the intervals and
+leaves the rows staged. Repeat the fresh audit above. After a v2 append or
+a record deletion, keep record storage and recover forward with the recorded
+operations and receipts. Even the first deletion can leave a v1 checkpoint
+or an unchanged graph head. An old backup may contain permanently deleted
+data and cannot replace the current authority.
