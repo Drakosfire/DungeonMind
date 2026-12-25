@@ -272,3 +272,18 @@ with its relationship. It contains no labels or independent claims from
 the inherited endpoint. Read those separately under their own authority.
 A hidden claim suppresses the whole result. No result or a read error
 is never a reason to repeat a write under a new operation ID.
+
+### Current strings for a connected creation
+
+When the host needs the same labels as a current canvas, use
+`read_admitted_connected_strings`. Authorize the connected selection,
+one string predicate and the projection together. The creation and
+relationship pass the same checks as `read_admitted_connected_creation`.
+In that same read-only snapshot, Core looks up the predicate for just
+the created and existing IDs at the current revision. It admits these
+claims against current source authority. The result groups strings by
+created and existing ID regardless of edge direction. An empty group
+grants no access to a name from the original request or an older receipt.
+
+Standalone relationship receipts continue to use the original child's
+labels through `read_admitted_link_strings`.

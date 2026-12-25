@@ -1,4 +1,4 @@
-"""Admit strings at a verified link's child under current source authority."""
+"""Admit strings for verified relationship endpoints under current source authority."""
 
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -20,9 +20,12 @@ from .record_head import _read_record_head
 from .record_literal import _subject_strings_at
 from .record_neighborhood import _candidate_facts, _require_local_policy
 from .record_object import (
+    AdmittedConnectedCreation,
     AdmittedRecordRelationship,
+    RecordConnectedSelection,
     RecordRelationshipSelection,
     _creation_snapshot,
+    _read_connected_creation,
     _read_creation,
 )
 from .record_source import RecordSourceCommand
@@ -69,41 +72,120 @@ def read_admitted_link_strings(
         if verified is None:
             return None
         child, current, epoch, (edge,) = verified
-        space = projection.space_id
-        _, event = _header(conn, space, child)
-        head = _read_record_head(conn, space, current)
-        ids = frozenset((selection.source_id, selection.target_id))
-        rows = _subject_strings_at(conn, space, event, ids, predicate)
-        facts = _candidate_facts(
+        values = _endpoint_strings(
             conn,
-            replace(head, revision_id=child),
-            rows,
-            audience=isinstance(projection, ProjectionRequestV2),
-            event=event,
+            projection,
+            source,
+            domain_policy,
+            source_projection,
+            predicate,
+            frozenset((selection.source_id, selection.target_id)),
+            current=current,
+            revision=child,
         )
-        context = KnowledgeReadContext(
-            parsed=facts,
-            request=projection.model_copy(update={"revision_id": child}),
-            domain_contract=source.domain_contract,
-            semantic_profile=source.semantic_profile,
-            domain_policy=domain_policy,
-            source_reader=_PostgresNativeTextSourceView(
-                _ScopedReadTransactions(conn), space, epoch, source_projection
-            ),
-        )
-        values: dict[str, set[str]] = {key: set() for key in ids}
-        for key in context.admit_candidates(tuple(facts.assertions)).admitted_assertion_ids:
-            claim = facts.assertions[key]
-            if (
-                claim.subject_entity_id not in ids
-                or claim.predicate != predicate
-                or not isinstance(claim.value, ParsedLiteralValue)
-                or not isinstance(claim.value.value, str)
-            ):
-                raise PersistenceIntegrityError("unexpected endpoint string")
-            values[claim.subject_entity_id].add(claim.value.value)
         return AdmittedLinkStrings(
-            AdmittedRecordRelationship(space, child, current, epoch, edge),
+            AdmittedRecordRelationship(projection.space_id, child, current, epoch, edge),
             tuple(sorted(values[selection.source_id])),
             tuple(sorted(values[selection.target_id])),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedConnectedStrings:
+    result: AdmittedConnectedCreation
+    created_values: tuple[str, ...]
+    existing_values: tuple[str, ...]
+
+
+def read_admitted_connected_strings(
+    database: PostgresDatabase,
+    *,
+    selection: RecordConnectedSelection,
+    predicate: str,
+    request: _Projection,
+    source: RecordSourceCommand,
+    source_intent: RecordPublicationIntent,
+    domain_policy: DomainAdmissionPolicy,
+    source_projection: NativeSourceReadProjection,
+    authorize: Callable[[Connection[Any], RecordConnectedSelection, str, _Projection], bool],
+) -> AdmittedConnectedStrings | None:
+    """Read current endpoint strings only after admitting the whole connected creation."""
+    if not predicate.strip():
+        raise ValueError("string predicate required")
+    projection = type(request).model_validate(request.model_dump(mode="json"))
+    with _creation_snapshot(database) as conn:
+        verified = _read_connected_creation(
+            nullcontext(conn),
+            selection=selection,
+            request=projection,
+            source=source,
+            source_intent=source_intent,
+            domain_policy=domain_policy,
+            source_projection=source_projection,
+            authorize=lambda c, key, scope: authorize(c, key, predicate, scope),
+        )
+        if verified is None:
+            return None
+        created, existing = verified.creation.entity_id, selection.intent.existing_id
+        current = verified.creation.current_revision_id
+        values = _endpoint_strings(
+            conn,
+            projection,
+            source,
+            domain_policy,
+            source_projection,
+            predicate,
+            frozenset((created, existing)),
+            current=current,
+            revision=current,
+        )
+        return AdmittedConnectedStrings(
+            verified, tuple(sorted(values[created])), tuple(sorted(values[existing]))
+        )
+
+
+def _endpoint_strings(
+    conn: Connection[Any],
+    projection: _Projection,
+    source: RecordSourceCommand,
+    domain_policy: DomainAdmissionPolicy,
+    source_projection: NativeSourceReadProjection,
+    predicate: str,
+    ids: frozenset[str],
+    *,
+    current: str,
+    revision: str,
+) -> dict[str, set[str]]:
+    space = projection.space_id
+    _, event = _header(conn, space, revision)
+    head = _read_record_head(conn, space, current)
+    rows = _subject_strings_at(conn, space, event, ids, predicate)
+    facts = _candidate_facts(
+        conn,
+        replace(head, revision_id=revision),
+        rows,
+        audience=isinstance(projection, ProjectionRequestV2),
+        event=event,
+    )
+    context = KnowledgeReadContext(
+        parsed=facts,
+        request=projection.model_copy(update={"revision_id": revision}),
+        domain_contract=source.domain_contract,
+        semantic_profile=source.semantic_profile,
+        domain_policy=domain_policy,
+        source_reader=_PostgresNativeTextSourceView(
+            _ScopedReadTransactions(conn), space, head.source_epoch, source_projection
+        ),
+    )
+    values: dict[str, set[str]] = {key: set() for key in ids}
+    for key in context.admit_candidates(tuple(facts.assertions)).admitted_assertion_ids:
+        claim = facts.assertions[key]
+        if (
+            claim.subject_entity_id not in ids
+            or claim.predicate != predicate
+            or not isinstance(claim.value, ParsedLiteralValue)
+            or not isinstance(claim.value.value, str)
+        ):
+            raise PersistenceIntegrityError("unexpected endpoint string")
+        values[claim.subject_entity_id].add(claim.value.value)
+    return values
