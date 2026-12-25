@@ -291,6 +291,14 @@ PostgreSQL checks each revision against the registered space and format
 at commit. This permits a single transaction to switch registration and
 every body together. Partial switches and delayed snapshot inserts into
 converted spaces fail. Treat a failed commit as an aborted publication.
+
+The existing full revision and native read methods reconstruct retained
+v1 revisions from registered intervals in one read-only snapshot. They
+verify the original graph digest, revision ID and envelope fingerprint.
+Retired revisions remain unavailable. New v2 revisions require a
+record-aware reader. A full read can cost as much as an export and belongs
+outside the ordinary edit path. Staged rows in a snapshot World cannot
+supply a revision, and snapshot writers cannot use a reconstructed parent.
 No application role needs direct access to the registration table.
 
 Restore the registration and revision tables together and validate both

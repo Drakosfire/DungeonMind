@@ -93,13 +93,14 @@ class PostgresKnowledgeRevisionRepository:
 
     def get_revision(self, space_id: str, revision_id: str) -> StoredKnowledgeRevision | None:
         with self._database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             if self._verification_cache is not None:
                 result = _read_verified_revision(
                     conn, space_id, revision_id, self._verification_cache
                 )
                 if result is not False:
                     return result
-            return _read_revision(conn, space_id, revision_id)
+            return _read_revision(conn, space_id, revision_id, materialize_import=True)
 
     def get_retired_ancestor_header(
         self, space_id: str, revision_id: str,
@@ -113,6 +114,7 @@ class PostgresKnowledgeRevisionRepository:
     ) -> tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None]:
         """Expose verified decoded rows to one read without adding them to the proof cache."""
         with self._database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             return self._read_revision_for_native_read(conn, space_id, revision_id)
 
     def get_head_revision_for_native_read(
@@ -120,6 +122,7 @@ class PostgresKnowledgeRevisionRepository:
     ) -> tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None]:
         """Pin the head and verify its exact revision on one owned connection."""
         with self._database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             head = _read_head(conn, space_id)
             if head is None:
                 return None, None
@@ -149,7 +152,8 @@ class PostgresKnowledgeRevisionRepository:
                     return result, lambda: json.loads(verified_json)
                 verified_rows = payload
                 return result, lambda: verified_rows
-        return _read_revision(conn, space_id, revision_id), None
+        stored = _read_revision(conn, space_id, revision_id, materialize_import=True)
+        return stored, None
 
     def get_native_read_artifact(self, stored: StoredKnowledgeRevision) -> bytes | None:
         """Return only current-version bound rows after full source verification.
@@ -561,6 +565,7 @@ def _read_revision(
     revision_id: str,
     *,
     lock: bool = False,
+    materialize_import: bool = False,
 ) -> StoredKnowledgeRevision | None:
     row = conn.execute(
         sql.SQL(
@@ -575,6 +580,25 @@ def _read_revision(
     ).fetchone()
     if row is None:
         return None
+    if materialize_import and row["graph_payload"] is None:
+        # Only explicit full reads may reconstruct a converted v1 pin. Never
+        # grant snapshot writers a synthesized parent or trust a pre-conversion
+        # cache entry in place of the current historical intervals.
+        from .record_import import _read_imported_revision
+
+        if row["schema_version"] != "dm_knowledge_revision_v1":
+            raise PersistenceIntegrityError("record revision requires a record-aware reader")
+        if not conn.execute(
+            """SELECT 1 FROM dungeonmind.knowledge_graph_storage g
+               JOIN dungeonmind.knowledge_revisions r USING (space_id,record_backed)
+               WHERE g.space_id=%s AND g.record_backed AND r.revision_id=%s""",
+            (space_id, revision_id),
+        ).fetchone():
+            raise PersistenceIntegrityError("missing registered record storage")
+        imported = _read_imported_revision(conn, space_id, revision_id)
+        if imported is None:
+            raise PersistenceIntegrityError("missing imported revision")
+        return imported[0]
     return _reconstruct(row)
 
 
