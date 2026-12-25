@@ -422,3 +422,15 @@ checks the current strings for that predicate in Python. To change Unicode
 tables rebuild both functions and the index together in a migration.
 Reindexing alone keeps the old mapping. Downgrade drops these objects only.
 Neither direction changes World storage mode or publication permissions.
+
+## Current evidence sharing (0044)
+
+Undo of a connection withdraws its exact source revision. Check that no
+other span or fact would be affected, including hidden aliases and claims.
+The two partial GIN indexes cover open source pairs and evidence references
+in the version table. The queries restrict matches to the selected World.
+These indexes establish neither read permission nor proof of a commit.
+
+Build offline with room for both indexes and a write lock on the version
+table. After restore verify both indexes are valid and ready. Downgrade
+drops only these indexes. No record, history, grant or activation changes.
