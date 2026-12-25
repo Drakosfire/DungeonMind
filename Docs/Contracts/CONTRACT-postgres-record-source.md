@@ -187,3 +187,20 @@ authorization to write. The repository must verify source access,
 lineage, current epoch, expected parent and conflicts again under lock
 and publish the rows and their companion atomically. Reconcile an existing
 operation by its exact historical inputs before considering a new write.
+
+### Verifying an evidence-only extension
+
+The internal `RecordExtensionProof` binds the exact source and extension
+IDs, original receipt, intent, body digest, origin, ordered bindings,
+spans and next authority epoch into the command. The resulting
+`RecordExtensionReceipt` explicitly identifies v2 and adds the record
+publication receipt. Keep the original receipt intact. An extension never
+becomes an original admission.
+
+For recovery or audit, first authenticate the event, parent, original
+source and all changed records in the same read scope. Supply the observed
+evidence rows and current withdrawal status to `verify_record_extension`.
+It checks the publication, evidence set, span identities and exact bytes
+before withholding a withdrawn result. A malformed proof fails even after
+withdrawal. Verification alone cannot grant source access. No repository
+writer or public response switches formats here.

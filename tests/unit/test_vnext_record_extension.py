@@ -64,8 +64,8 @@ def test_plan_matches_snapshot_on_both_schemas(migrated, monkeypatch):
     assert plan.parts.evidence == tuple(items[b.evidence_ref_id] for b in receipt.bindings)
     assert plan.parts.proofs == tuple(receipt.proofs)
     assert plan.parts.bindings == tuple(receipt.bindings)
-    assert plan.original_admission_sha256 == receipt.original_admission_sha256
-    assert plan.intent_sha256 == receipt.intent_sha256
+    assert plan.proof.original_admission_sha256 == receipt.original_admission_sha256
+    assert plan.proof.intent_sha256 == receipt.intent_sha256
     child = plan.revision
     assert child.graph_schema == stored.revision.graph_schema
     assert child.parent_revision_id == args["parent"].revision_id
@@ -84,7 +84,7 @@ def test_plan_matches_snapshot_on_both_schemas(migrated, monkeypatch):
     assert plan_record_extension(**args).revision.revision_id != child.revision_id
 
 
-def test_record_root_and_parent():
+def _record_case():
     original = _observed()
     root, body = original["companion"], original["body"]
     parent = original["revision"]
@@ -109,7 +109,7 @@ def test_record_root_and_parent():
             )
         ],
     )
-    plan = plan_record_extension(
+    return dict(
         parent=parent,
         request=request,
         root=root,
@@ -118,6 +118,12 @@ def test_record_root_and_parent():
         registered_intervals=set(),
         **descriptors,
     )
+
+
+def test_record_root_and_parent():
+    args = _record_case()
+    root, parent = args["root"], args["parent"]
+    plan = plan_record_extension(**args)
     assert plan.revision.parent_revision_id == parent.revision_id
     assert (plan.revision.opened, plan.revision.closed) == (1, 0)
     assert plan.parts.evidence[0].source_revision_id == root.source_revision_id

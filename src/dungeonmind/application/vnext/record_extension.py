@@ -25,14 +25,14 @@ from .native_source_extension import (
     extension_intent,
     snapshot_extension_inputs,
 )
+from .record_extension_receipt import RecordExtensionProof
 from .record_revision import RecordRevision, change_digest
 
 
 @dataclass(frozen=True, slots=True)
 class RecordExtensionPlan:
     request: NativeSourceEvidenceExtensionV1
-    original_admission_sha256: str
-    intent_sha256: str
+    proof: RecordExtensionProof
     parts: ExtensionParts
     revision: RecordRevision
 
@@ -95,13 +95,19 @@ def plan_record_extension(
     }
     root_digest = canonical_sha256(root.model_dump(mode="json"))
     intent = extension_intent(request, domain_contract, semantic_profile)
-    command = canonical_sha256(
-        {
-            "schema": "dm_record_extension_command_v1",
-            "intent_sha256": intent,
-            "original_admission_sha256": root_digest,
-            "proofs": [proof.model_dump(mode="json") for proof in parts.proofs],
-        }
+    proof = RecordExtensionProof(
+        space_id=request.space_id,
+        extension_id=request.extension_id,
+        original_admission_id=request.original_admission_id,
+        original_admission_sha256=root_digest,
+        intent_sha256=intent,
+        source_artifact_id=request.source_artifact_id,
+        source_revision_id=request.source_revision_id,
+        origin=root.origin.model_copy(deep=True) if root.origin else None,
+        body_sha256=request.expected_body_sha256,
+        source_authority_epoch=source_epoch + 1,
+        bindings=[binding.model_copy(deep=True) for binding in parts.bindings],
+        proofs=[item.model_copy(deep=True) for item in parts.proofs],
     )
     revision = RecordRevision(
         space_id=parent.space_id,
@@ -116,9 +122,9 @@ def plan_record_extension(
             if parent.migration_origin_ref
             else None
         ),
-        command_sha256=command,
+        command_sha256=proof.command_sha256,
         change_sha256=change_digest(opened=opened, closed={}),
         opened=len(opened),
         closed=0,
     )
-    return RecordExtensionPlan(request, root_digest, intent, parts, revision)
+    return RecordExtensionPlan(request, proof, parts, revision)
