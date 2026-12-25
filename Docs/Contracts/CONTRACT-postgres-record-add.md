@@ -27,6 +27,27 @@ A follow-up must use the verified durable ID and the exact published child.
 Authorization must cover all submitted subjects, targets, dispositions and
 visibility restrictions. The host's scope and policy wiring remains required.
 
+## Recovering a save after source withdrawal
+
+An authorized coordinator can call `RecordAddCommand.read_withdrawn_commit`
+with the original reviewed command, its source pins and the independently
+retained admission receipt. The coordinator supplies the same access
+checks for the change and source as for ordinary recovery.
+
+One read-only transaction verifies the exact withdrawn source, including
+the journal receipt, original bytes, span index and withdrawal epoch.
+It rebuilds the change at the reviewed parent and checks the stored child,
+changed rows and ordered result bindings. The coordinator can use the
+verified publication, result IDs and withdrawal epoch to repair its journal
+after a lost reply. Keep these IDs internal. This proof grants no display
+rights and returns no source bindings. Ordinary reads, preparation and
+dispatch still require active evidence.
+
+Only an absent change publication yields no result after source verification.
+Keep the original operation ID. Never dispatch on the strength of a missing
+result. A missing source, an active source, denied access or inconsistent
+proofs fail verification.
+
 ## Integration coverage
 
 The disposable fixture begins with a native snapshot and matching intervals.
