@@ -278,3 +278,22 @@ After restoring, verify exact space coverage, hashed keys, both trigger
 bindings and guard ownership. Downgrade refuses active registrations,
 missing registrations and header-only revisions. This migration does
 not convert data, change receipt invalidation or enable a record writer.
+
+## One storage format per space in 0037
+
+Drain graph writes for upgrade and downgrade. The migration takes an
+exclusive lock on revisions and validates the existing rows. The constant
+snapshot default avoids rewriting the heap. A row trigger derives the
+format from the presence of a snapshot body. A check constraint independently
+enforces that relationship, including during restore.
+
+PostgreSQL checks each revision against the registered space and format
+at commit. This permits a single transaction to switch registration and
+every body together. Partial switches and delayed snapshot inserts into
+converted spaces fail. Treat a failed commit as an aborted publication.
+No application role needs direct access to the registration table.
+
+Restore the registration and revision tables together and validate both
+constraints before reopening writes. Downgrade requires snapshot mode in
+every space and a body for every revision. Both activation constraints
+remain in force. Receipt invalidation and conversion require separate work.
