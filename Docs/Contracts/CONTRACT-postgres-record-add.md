@@ -111,6 +111,22 @@ These candidates are private to the adapter. Check their dependencies at
 that event and apply the caller's projection and current source authority
 before returning any values. Downgrading removes only the index.
 
+### Admitted endpoint strings on a saved link
+
+For a receipt that needs endpoint names, call `read_admitted_link_strings`
+with the verified directed relationship, its source proof and the exact
+native predicate for names. Authorize the endpoints, child, predicate and
+projection together. The host supplies its current source projection and
+an assertion-local domain policy. Use one repeatable read to verify the
+edge at the child and current head and to admit the historical strings
+with their dependencies at the child.
+
+An invisible edge yields no result. A visible edge can have zero, one or
+several distinct admitted strings per endpoint. Only those strings and
+the verified relationship are returned. The host owns fallback wording
+for absent or ambiguous names. A current name cannot replace a name
+recorded at commit. The existing edge-only reader still returns no names.
+
 ### Undo of an exclusive record relationship
 
 Use the journal's exact verified single-link binding and dedicated source.

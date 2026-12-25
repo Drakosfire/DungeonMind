@@ -33,11 +33,12 @@ from dungeonmind.contracts.vnext.domain import Assertion, AssertionV2, Entity, E
 from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
-from .database import PostgresDatabase
+from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_add import _verified_source
 from .record_append import _verify_transition
 from .record_head import _current_record_parent
 from .record_source import RecordSourceCommand
+from .vnext_sources import NativeSourceReadProjection, _PostgresNativeTextSourceView
 
 _Projection = ProjectionRequest | ProjectionRequestV2
 
@@ -205,6 +206,8 @@ def _read_creation(
     source_intent: RecordPublicationIntent,
     domain_policy: DomainAdmissionPolicy,
     authorize: Callable[[Connection[Any], _Selection, _Projection], bool],
+    *,
+    source_projection: NativeSourceReadProjection | None = None,
 ) -> tuple[str, str, int, tuple[ParsedAssertion, ...]] | None:
     pin = selection.publication
     if isinstance(selection, RecordObjectSelection):
@@ -283,9 +286,15 @@ def _read_creation(
         )
         # Never query a different source epoch outside this transaction.
         # These two values were checked against the persisted bytes and receipt.
-        provenance = InMemoryKnowledgeSourceReader(
-            artifacts={parts.artifact.source_artifact_id: parts.artifact},
-            revisions={parts.revision.source_revision_id: parts.revision},
+        provenance = (
+            _PostgresNativeTextSourceView(
+                _ScopedReadTransactions(conn), pin.space_id, epoch, source_projection
+            )
+            if source_projection is not None
+            else InMemoryKnowledgeSourceReader(
+                artifacts={parts.artifact.source_artifact_id: parts.artifact},
+                revisions={parts.revision.source_revision_id: parts.revision},
+            )
         )
 
         def visible_at(revision_id: str) -> tuple[ParsedAssertion, ...] | None:
