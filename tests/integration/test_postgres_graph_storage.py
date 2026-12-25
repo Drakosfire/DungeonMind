@@ -38,11 +38,14 @@ def test_backfill_and_snapshot_world_removal_preserve_other_spaces(pg, monkeypat
     with pg.database.transaction() as conn:
         migration = _migration(conn, monkeypatch)
         binding = _migration(conn, monkeypatch, "0037_revision_storage")
+        receipt = _migration(conn, monkeypatch, "0038_receipt_storage")
+        receipt["downgrade"]()
         binding["downgrade"]()
         migration["downgrade"]()
         conn.execute("INSERT INTO dungeonmind.knowledge_spaces VALUES ('other',now())")
         migration["upgrade"]()
         binding["upgrade"]()
+        receipt["upgrade"]()
         assert _registrations(conn) == [_snapshot(s) for s in sorted([SPACE, "other"])]
     host = Host(pg)
     preview = host.api.preview(request=host.request())

@@ -297,3 +297,20 @@ Restore the registration and revision tables together and validate both
 constraints before reopening writes. Downgrade requires snapshot mode in
 every space and a body for every revision. Both activation constraints
 remain in force. Receipt invalidation and conversion require separate work.
+
+## Receipt invalidation in 0038
+
+Stop receipt writers and conversions while replacing the discard function.
+The existing guard locks a registration by its hashed key before removing
+a staged import. PostgreSQL requires an update privilege for this row lock.
+Only the dedicated guard gains SELECT and UPDATE on the identity-bound key.
+It cannot update the format. No application privileges change.
+
+Record-backed Worlds reject legacy deletion receipts, even if no intervals
+exist. This migration does not authorize a new deletion writer. Snapshot
+receipts still clear staged rows. World deletion removes the registration
+before writing the receipt. Only World receipts may clear unregistered
+intervals. The unique identity claim still arbitrates absent reservations.
+Other receipts without a registration require read committed isolation.
+Recheck ownership, trigger binding, restricted grants and both outcomes
+after restore. Downgrade refuses record-backed history.

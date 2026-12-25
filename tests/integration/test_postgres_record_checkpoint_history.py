@@ -27,7 +27,7 @@ pytestmark = pytest.mark.integration
 
 
 def _fixture_checkpoint(db, args, *, damage=None):
-    """Test setup only. The staging guard still discards the entire import."""
+    """Install a synthetic checkpoint in the disposable database only."""
     plan = _plan(db, args["request"])
     assert dict(plan.residuals) == args["retired"]
     stored = deletion_checkpoint(**args)
@@ -81,19 +81,17 @@ def _fixture_checkpoint(db, args, *, damage=None):
                 SPACE, "publish", child.parent_revision_id, child.revision_id, child.created_at
             ),
         )
-        # Reinsert only the surviving rows through the real anti-resurrection
-        # checks. Never use this fixture as a record-backed deletion writer.
-        count = conn.execute(
-            """CREATE TEMP TABLE keep ON COMMIT DROP AS
-               SELECT * FROM dungeonmind.knowledge_record_versions"""
-        ).rowcount
+        # Simulate an already committed decision for recovery tests only.
+        # Leave the decision and identity triggers in place. Transactional
+        # DDL holds the table lock until the discard trigger is restored.
+        conn.execute(
+            "ALTER TABLE dungeonmind.knowledge_deletion_receipts "
+            "DISABLE TRIGGER discard_record_import"
+        )
         _insert(conn, _proof(args, child), damage)
-        assert not conn.execute("SELECT 1 FROM dungeonmind.knowledge_record_versions").fetchone()
-        assert (
-            conn.execute(
-                "INSERT INTO dungeonmind.knowledge_record_versions SELECT * FROM keep"
-            ).rowcount
-            == count
+        conn.execute(
+            "ALTER TABLE dungeonmind.knowledge_deletion_receipts "
+            "ENABLE TRIGGER discard_record_import"
         )
     return stored
 
