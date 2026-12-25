@@ -114,3 +114,15 @@ from before withdrawal. Recovery verifies a historical outcome without
 returning the passage or authorizing dispatch. An absent result cannot
 justify a retry against withdrawn evidence. This path cannot convert an
 original v1 admission or supply a missing journal.
+
+### Reviewing evidence before a dependent edit
+
+Use `open_record_passage_if_active` only with independent permission to read
+the selected source. A retained snapshot delegates after authorization.
+A record selection opens one evidence ID at the requested event, even
+before an assertion references it. The current source projection and
+audience must still admit that witness. Use the native text readers inside
+the scope to verify the actual bytes and check the admission separately.
+The selection grants no authority to inspect sibling evidence, infer
+assertion visibility or dispatch an edit. A missing or withdrawn witness
+must never trigger a fallback to another revision.
