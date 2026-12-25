@@ -1,4 +1,4 @@
-"""Exact current string probes before application admission."""
+"""String probes before application admission."""
 
 import pytest
 from psycopg import sql
@@ -34,7 +34,10 @@ def rows(pg):
                 kind="assertions",
                 key=key,
                 body=dict(
-                    assertion_id=key, predicate=predicate, value=dict(kind=kind, value=value)
+                    assertion_id=key,
+                    subject_entity_id="s:" + ("B" if key == "b" else "A"),
+                    predicate=predicate,
+                    value=dict(kind=kind, value=value),
                 ),
             )
 
@@ -148,3 +151,67 @@ def test_index_seeks_only_matching_literal(rows, generic):
         assert "record_literal_key" in seek["Index Cond"] and "space_id" in seek["Index Cond"], plan
         assert seek["Actual Rows"] == 2, plan
         assert plan.get("Rows Removed by Filter", 0) == 0, plan
+
+
+def test_historical_subject_strings_survive_index_rebuild(rows, monkeypatch):
+    with rows.transaction() as conn:
+        move = _migration(conn, monkeypatch, "0045_record_string_history")
+        first = conn.execute(
+            "SELECT min(event_id) AS pos FROM dungeonmind.knowledge_head_events WHERE space_id=%s",
+            (SPACE,),
+        ).fetchone()["pos"]
+        last = _position(conn)
+
+        def hits(event, *ids, space=SPACE):
+            candidates = literal._subject_strings_at(conn, space, event, frozenset(ids), NAME)
+            return sorted((r["record_id"], r["body"]["value"]["value"]) for r in candidates)
+
+        for action, installed in (
+            (lambda: None, True),
+            (move["downgrade"], False),
+            (move["upgrade"], True),
+        ):
+            action()
+            assert (
+                conn.execute(
+                    "SELECT to_regclass('dungeonmind.native_string_history') IS NOT NULL AS present"
+                ).fetchone()["present"]
+                is installed
+            )
+            assert hits(first, "s:A") == [("c", "strasse")]
+            assert hits(last, "s:A", "s:B") == [
+                ("a", " Straße\u00a0"),
+                ("b", "STRASSE"),
+                ("c", "new"),
+                ("h", "42"),
+                ("long", "ß" * 5000),
+            ]
+            assert hits(last, "s:B") == [("b", "STRASSE")]
+            assert hits(last, "s:b") == hits(last) == []
+            assert hits(_position(conn, OTHER), "s:A", space=OTHER) == [("f", "strasse")]
+
+
+def test_historical_subject_probe_uses_index_with_generic_plan(rows):
+    with rows.transaction() as conn:
+        # Verify the parameterized access path exists, independent of fixture size.
+        conn.execute("SET LOCAL enable_seqscan=off")
+        conn.execute("SET LOCAL plan_cache_mode=force_generic_plan")
+        statement = (
+            literal._SUBJECT_STRINGS.replace("%(space)s", "$1")
+            .replace("%(event)s", "$2")
+            .replace("%(ids)s", "$3")
+            .replace("%(predicate)s", "$4")
+        )
+        conn.execute("PREPARE labels(text,bigint,text[],text) AS " + statement)
+        try:
+            plan = conn.execute(
+                sql.SQL("EXPLAIN EXECUTE labels({}, {}, ARRAY['s:A','s:B'], {})").format(
+                    sql.Literal(SPACE), sql.Literal(_position(conn)), sql.Literal(NAME)
+                )
+            ).fetchall()
+        finally:
+            conn.execute("DEALLOCATE labels")
+        text = "\n".join(row["QUERY PLAN"] for row in plan)
+        assert "native_string_history" in text, text
+        conditions = next(line for line in text.splitlines() if "Index Cond:" in line)
+        assert all(key in conditions for key in ("subject_entity_id", "space_id", "start_at")), text

@@ -1,4 +1,4 @@
-"""Exact current string candidates. The caller must still verify dependencies and admit."""
+"""String candidates by spelling or historical subject. The caller still owns admission."""
 
 import unicodedata
 from hashlib import sha256
@@ -40,3 +40,26 @@ def _literal_candidates(
         # until the immutable database function and index are rebuilt together.
         rows = conn.execute(_STRINGS, params)
     return [row for row in rows if row["body"]["value"]["value"].strip().casefold() == folded]
+
+
+_SUBJECT_STRINGS = """
+    SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+    WHERE space_id=%(space)s AND kind='assertions'
+      AND (body->>'subject_entity_id') COLLATE "C" = ANY(%(ids)s::text[])
+      AND start_at <= %(event)s AND (end_at IS NULL OR end_at > %(event)s)
+      AND body#>>'{value,kind}'='literal'
+      AND jsonb_typeof(body#>'{value,value}')='string'
+      AND (body->>'predicate') COLLATE "C" = %(predicate)s
+"""
+
+
+def _subject_strings_at(
+    conn: Connection[Any], space_id: str, event_id: int, entity_ids: frozenset[str], predicate: str
+) -> list[dict[str, Any]]:
+    """The caller pins the event to a verified revision and admits the candidates."""
+    if not entity_ids:
+        return []
+    return conn.execute(
+        _SUBJECT_STRINGS,
+        {"space": space_id, "event": event_id, "ids": sorted(entity_ids), "predicate": predicate},
+    ).fetchall()
