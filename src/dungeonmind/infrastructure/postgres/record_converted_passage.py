@@ -14,7 +14,7 @@ from ...contracts.vnext.native_source import NativeSourceAdmissionReceiptV1
 from ...contracts.vnext.source import EvidenceRefV3
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
-from .record_admission import RecordAdmissionSelection
+from .record_admission import RecordAdmissionSelection, RecordAdmissionUse
 from .record_append import _header
 from .record_head import _retained_metadata
 from .vnext_knowledge import _read_receipt
@@ -41,14 +41,44 @@ def read_converted_passage(
         return _verified_passage(conn, selection)
 
 
-def _verified_passage(conn: Connection[Any], pin: RecordAdmissionSelection) -> ConvertedPassage:
+def _use_converted_passage(
+    conn: Connection[Any],
+    space: str,
+    revision: str,
+    source: RecordAdmissionUse,
+    intent: ConvertedPassageIntent,
+    *,
+    withdrawn_receipt: NativeSourceAdmissionReceiptV1 | None = None,
+) -> ConvertedPassage:
+    pin = source.selection
+    check = source.authorize if withdrawn_receipt is None else source.authorize_recovery
+    if pin.space_id != space or pin.revision_id != revision:
+        raise PersistenceIntegrityError("converted passage differs from dependent edit")
+    if check is None or check(conn, pin) is not True:
+        raise PermissionError("converted passage use denied")
+    verified = _verified_passage(conn, pin, withdrawn_receipt=withdrawn_receipt)
+    if type(intent.source_epoch) is not int or verified.intent != intent:
+        raise PersistenceIntegrityError("converted passage differs from review")
+    return verified
+
+
+def _verified_passage(
+    conn: Connection[Any],
+    pin: RecordAdmissionSelection,
+    *,
+    withdrawn_receipt: NativeSourceAdmissionReceiptV1 | None = None,
+) -> ConvertedPassage:
     """Caller owns authorization and a stable snapshot or the publication locks."""
     space = pin.space_id
     selected = _retained_metadata(conn, space, pin.revision_id)
     if selected is None:
         raise PersistenceIntegrityError("converted passage requires record storage")
     parent, event, head = selected
-    if type(pin.source_epoch) is not int or pin.source_epoch != head.source_epoch:
+    if (
+        type(pin.source_epoch) is not int
+        or pin.source_epoch > head.source_epoch
+        or (withdrawn_receipt is None and pin.source_epoch != head.source_epoch)
+    ):
         raise PermissionError("converted passage authority changed")
     _reject_cross_format_admission(
         conn, space, pin.admission_id, other_table="knowledge_native_pdf_sources"
@@ -88,12 +118,21 @@ def _verified_passage(conn: Connection[Any], pin: RecordAdmissionSelection) -> C
         or child.graph_payload_sha256 != published.graph_payload_sha256
     ):
         raise PersistenceIntegrityError("converted admission outside selected history")
-    if conn.execute(
-        """SELECT 1 FROM dungeonmind.knowledge_native_source_withdrawals
+    withdrawal = conn.execute(
+        """SELECT source_authority_epoch FROM dungeonmind.knowledge_native_source_withdrawals
            WHERE space_id=%s AND source_artifact_id=%s AND source_revision_id=%s""",
         (space, pin.source_artifact_id, pin.source_revision_id),
-    ).fetchone():
-        raise PermissionError("converted passage withdrawn")
+    ).fetchone()
+    if withdrawn_receipt is None:
+        if withdrawal is not None:
+            raise PermissionError("converted passage withdrawn")
+    else:
+        if withdrawn_receipt != receipt:
+            raise PersistenceIntegrityError("converted receipt differs from journal")
+        if withdrawal is None or not (
+            pin.source_epoch < withdrawal["source_authority_epoch"] <= head.source_epoch
+        ):
+            raise PermissionError("converted passage lacks a later withdrawal")
 
     rows = conn.execute(
         """SELECT body FROM dungeonmind.knowledge_record_versions

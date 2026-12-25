@@ -141,3 +141,15 @@ parent metadata, including the schema. It can therefore bind a converted
 v1 parent or a subsequent v2 parent without deriving a new address.
 It cannot authorize an edit or establish that one was committed.
 A new admission or an extension requires its own verifier.
+
+For dependent publication pass that exact intent with a
+`RecordAdmissionUse` for the selected passage. Leave the separate
+`expected_parent_header_sha256` unset. Core rechecks the typed envelope
+and source in preparation, locked publication and readback. The new
+child has the ordinary record receipt. The existing source retains its
+original v1 admission and its historical revision ID.
+
+After withdrawal use only the separately authorized historical lookup
+with the original v1 receipt and pre-withdrawal selection. A successful
+lookup proves a past commit. It cannot make the passage visible or
+authorize retrying the write. Treat a missing result as unresolved.
