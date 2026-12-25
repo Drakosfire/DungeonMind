@@ -31,6 +31,7 @@ from dungeonmind.application.vnext.provenance import (
     KnowledgeProvenanceSnapshot,
     _build_snapshot_from_loaded,
 )
+from dungeonmind.application.vnext.record_extension_receipt import RecordExtensionReceipt
 from dungeonmind.contracts.vnext.domain import (
     DomainContractDescriptor,
     SemanticProfileDescriptorV2,
@@ -1432,6 +1433,12 @@ def _check_view_publications(
         for record in records
         if isinstance(receipt := record["receipt"], NativeSourceAdmissionReceiptV2)
     }
+    _check_record_receipts(conn, space_id, expected)
+
+
+def _check_record_receipts(
+    conn: Connection[Any], space_id: str, expected: dict[str, dict[str, Any]],
+) -> None:
     if not expected:
         return
     rows = conn.execute(
@@ -1449,6 +1456,62 @@ def _check_view_publications(
             raise PersistenceIntegrityError("record source publication drift")
     if expected:
         raise PersistenceIntegrityError("missing record source publication")
+
+
+def _view_extensions(
+    conn: Connection[Any],
+    space_id: str,
+    record: dict[str, Any],
+    rows: Sequence[dict[str, Any]],
+    *,
+    batch_legacy: bool = False,
+) -> Iterator[NativeSourceEvidenceExtensionReceiptV1 | RecordExtensionReceipt]:
+    """Bind extensions to the admitted source and independently stored publications."""
+    root = record["receipt"]
+    legacy = []
+    current: list[RecordExtensionReceipt] = []
+    for row in rows:
+        payload = row["receipt_payload"]
+        if not isinstance(payload, dict):
+            raise PersistenceIntegrityError("invalid extension payload")
+        if payload.get("schema_version") != "dm_native_source_evidence_extension_receipt_v2":
+            if not isinstance(root, NativeSourceAdmissionReceiptV1):
+                raise PersistenceIntegrityError("snapshot extension requires an original admission")
+            legacy.append(row)
+            continue
+        try:
+            receipt = RecordExtensionReceipt.model_validate(payload)
+        except ValueError as exc:
+            raise PersistenceIntegrityError("invalid record extension") from exc
+        if (
+            canonical_sha256(receipt.model_dump(mode="json")) != row["record_fingerprint"]
+            or any(getattr(receipt, name) != row[name] for name in (
+                "space_id", "extension_id", "original_admission_id", "source_artifact_id",
+                "source_revision_id", "source_authority_epoch",
+            ))
+            or receipt.space_id != space_id
+            or receipt.original_admission_id != root.publication_receipt.publication_id
+            or receipt.original_admission_sha256 != canonical_sha256(root.model_dump(mode="json"))
+            or receipt.source_artifact_id != root.source_artifact_id
+            or receipt.source_revision_id != root.source_revision_id
+            or receipt.source_authority_epoch <= root.source_authority_epoch
+            or receipt.origin != root.origin
+            or receipt.body_sha256 != record["revision"].content_sha256
+        ):
+            raise PersistenceIntegrityError("record extension source drift")
+        current.append(receipt)
+    _check_record_receipts(conn, space_id, {
+        item.extension_id: item.publication_receipt.model_dump(mode="json") for item in current
+    })
+    yield from current
+    publications = (
+        _read_publication_receipts(conn, space_id, [row["extension_id"] for row in legacy])
+        if batch_legacy and legacy else None
+    )
+    for row in legacy:
+        yield _verify_extension_row(
+            conn, space_id, row, verified_root=root, verified_publications=publications,
+        )
 
 
 class _PostgresNativeTextSourceView:
@@ -1984,9 +2047,6 @@ class _PostgresNativeTextSourceView:
         narrow: bool = False,
         diagnose_missing: bool = True,
     ) -> dict[str, tuple[NativeUtf8SpanProofV1, int]]:
-        if isinstance(record["receipt"], NativeSourceAdmissionReceiptV2):
-            # A v1 extension cannot establish additional bindings on a v2 admission.
-            return {}
         keys = [jsonb([{"span_id": span_id}]) for span_id in sorted(span_ids)]
         scope = (self._space_id, *pair, self._epoch)
         matches: dict[str, tuple[NativeUtf8SpanProofV1, int]] = {}
@@ -2012,11 +2072,6 @@ class _PostgresNativeTextSourceView:
                 """,
                 (*scope, keys),
             ).fetchall()
-            for row in extension_rows:
-                receipt = _verify_extension_row(
-                    conn, self._space_id, row, verified_root=record["receipt"],
-                )
-                add(receipt.proofs, receipt.source_authority_epoch)
         else:
             extension_rows = conn.execute(
                 """
@@ -2026,17 +2081,13 @@ class _PostgresNativeTextSourceView:
                 """,
                 scope,
             ).fetchall()
-            publications = _read_publication_receipts(
-                conn, self._space_id, [row["extension_id"] for row in extension_rows],
-            )
-            for row in extension_rows:
-                receipt = _verify_extension_row(
-                    conn, self._space_id, row, verified_root=record["receipt"],
-                    verified_publications=publications,
-                )
-                add(receipt.proofs, receipt.source_authority_epoch)
+        for extension in _view_extensions(
+            conn, self._space_id, record, extension_rows, batch_legacy=not narrow,
+        ):
+            add(extension.proofs, extension.source_authority_epoch)
 
-        publication_rows = conn.execute(
+        record_root = isinstance(record["receipt"], NativeSourceAdmissionReceiptV2)
+        publication_rows = [] if record_root else conn.execute(
             """
             SELECT publication_id FROM dungeonmind.knowledge_native_source_publications
             WHERE space_id = %s AND source_revision_id = %s AND mode = 'new_intervals'
@@ -2075,11 +2126,8 @@ class _PostgresNativeTextSourceView:
                 """,
                 (*scope, [row["extension_id"] for row in extension_rows]),
             ).fetchall()
-            for row in remaining:
-                receipt = _verify_extension_row(
-                    conn, self._space_id, row, verified_root=record["receipt"],
-                )
-                add(receipt.proofs, receipt.source_authority_epoch)
+            for extension in _view_extensions(conn, self._space_id, record, remaining):
+                add(extension.proofs, extension.source_authority_epoch)
         return matches
 
     def get_native_text_source(

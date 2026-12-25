@@ -204,3 +204,17 @@ It checks the publication, evidence set, span identities and exact bytes
 before withholding a withdrawn result. A malformed proof fails even after
 withdrawal. Verification alone cannot grant source access. No repository
 writer or public response switches formats here.
+
+### Resolving spans introduced by a record extension
+
+Native source views can resolve a record extension on either a converted
+text admission or a record admission. A snapshot extension still requires
+a snapshot admission. The view checks the stored extension against the
+root, byte digest, source epoch and a separately loaded publication.
+Batched views group record publication checks by selected source. These
+reads use the source tables and do not reconstruct the graph.
+
+A view pinned before the extension cannot resolve its span. Current
+withdrawal and projection rules apply to the source artifact. Opening a
+span cannot establish a committed change for a caller. The original
+snapshot receipt API still rejects record extensions.
