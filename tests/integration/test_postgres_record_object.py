@@ -227,9 +227,7 @@ def test_tampered_open_claim_is_not_a_verified_read(admitted):
         read()
 
 
-@pytest.mark.parametrize("restrict_source", [True, False])
-def test_audience_projection_applies_both_source_and_claim_visibility(isolated, restrict_source):
-    db = isolated
+def _audience_parent(db):
     with db.transaction() as conn:
         conn.execute(TRUNCATE_SQL)
     repo = PostgresNativeSourceEvidenceRepository(db)
@@ -248,11 +246,16 @@ def test_audience_projection_applies_both_source_and_claim_visibility(isolated, 
         )
     )
     convert_fixture(db, root.revision)
+    return root.revision.revision_id
+
+
+def _audience_creation(db, restrict_source):
+    parent = _audience_parent(db)
     domain, profile = _lab_descriptors()
     private = LabelsAnyVisibility(labels=["lab:hidden"])
     request = _request(
         space_id=SPACE,
-        parent_revision_id=root.revision.revision_id,
+        parent_revision_id=parent,
         visibility=private if restrict_source else None,
     )
     source = RecordSourceCommand(request, domain, profile, lambda *_: True)
@@ -274,7 +277,7 @@ def test_audience_projection_applies_both_source_and_claim_visibility(isolated, 
     metadata["lifecycle"] = "active"
     if not restrict_source:
         metadata["visibility"] = private.model_dump()
-    command = RecordAddCommand(
+    return RecordAddCommand(
         contribution=ProspectiveKnowledgeContributionV2.model_validate(envelope),
         dispositions=tuple(_accepted("create-1", "title")),
         publication=replace(
@@ -287,6 +290,13 @@ def test_audience_projection_applies_both_source_and_claim_visibility(isolated, 
         source_intent=intent,
         authorize=lambda *_: True,
     )
+
+
+@pytest.mark.parametrize("restrict_source", [True, False])
+def test_audience_projection_applies_both_source_and_claim_visibility(isolated, restrict_source):
+    db = isolated
+    command = _audience_creation(db, restrict_source)
+    domain, profile = command.domain_contract, command.semantic_profile
     _, read = _reader(db, command, _projection(True))
     assert read() is None
     authorized = read(request=_projection(True, audience_labels=["lab:hidden"]))

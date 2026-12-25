@@ -253,3 +253,22 @@ withdrawal that removes the existing endpoint from view prevents the
 new publication. As with a standalone link, a retry reconciles a verified
 prior publication without applying a new edit. Showing the saved facts
 still requires separate admission.
+
+### Verifying a connected creation for display
+
+Use `read_admitted_connected_creation` with a `RecordConnectedSelection`
+derived from the verified publication and original directed intent.
+Supply the created entity ID, the complete set of its direct assertion
+IDs and the separate relationship assertion ID. The host must authorize
+the selection and current projection, supply the original source command
+and proof, and provide a current source projection and an assertion-local
+domain policy.
+
+In a single read snapshot Core checks the precise changed rows, verifies
+that the inherited endpoint existed before the child and remains open,
+and admits all direct facts and the directed edge at both the original
+child and the current revision. The result pairs the admitted creation
+with its relationship. It contains no labels or independent claims from
+the inherited endpoint. Read those separately under their own authority.
+A hidden claim suppresses the whole result. No result or a read error
+is never a reason to repeat a write under a new operation ID.
