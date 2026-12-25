@@ -1,0 +1,59 @@
+"""Internal search candidates. A match confers no visibility or authority."""
+
+import unicodedata
+from hashlib import sha256
+from typing import Any
+
+from psycopg import Connection
+
+from dungeonmind.application.vnext.search_normalize import tokenize_search_text
+
+_POLICY = f"python-lower-ascii-v1/{unicodedata.unidata_version}"
+_INTERVAL = """
+    WHERE space_id=%(space)s AND start_at<=%(event)s AND (end_at IS NULL OR end_at>%(event)s)
+"""
+_SEARCH = """
+    WITH candidates AS MATERIALIZED (
+        SELECT space_id, record_id, body
+        FROM dungeonmind.knowledge_record_versions
+        WHERE kind='assertions' AND start_at<=%(event)s AND (end_at IS NULL OR end_at>%(event)s)
+          AND dungeonmind.record_search_keys(space_id, body) && %(keys)s::bytea[]
+    )
+    SELECT record_id, body FROM candidates WHERE space_id=%(space)s
+"""
+
+
+def _keys(space: str, terms: set[str]) -> list[bytes]:
+    prefix = sha256(space.encode()).digest()
+    return sorted(sha256(prefix + term.encode()).digest() for term in terms)
+
+
+def _terms(body: dict[str, Any]) -> set[str]:
+    terms = {"p" + body["predicate"]}
+    value = body["value"]
+    if value["kind"] == "term_ref":
+        terms.add("t" + value["term"])
+    elif value["kind"] == "literal" and isinstance(value["value"], str):
+        terms.update("w" + token for token in tokenize_search_text(value["value"]))
+    return terms
+
+
+def _search_candidates(
+    conn: Connection[Any], space: str, event: int, normalized: str
+) -> list[dict[str, Any]]:
+    """Use Core's exact predicate and term semantics plus any lowercase ASCII token."""
+    terms = {"p" + normalized, "t" + normalized}
+    terms.update("w" + token for token in tokenize_search_text(normalized))
+    params = dict(space=space, event=event)
+    policy = conn.execute("SELECT dungeonmind.record_search_policy() AS policy").fetchone()
+    if policy["policy"] == _POLICY:
+        rows = conn.execute(_SEARCH, {**params, "keys": _keys(space, terms)})
+    else:
+        # Preserve exact matching across interpreter upgrades until index rebuild.
+        rows = conn.execute(
+            "SELECT record_id,body FROM dungeonmind.knowledge_record_versions "
+            + _INTERVAL
+            + " AND kind='assertions'",
+            params,
+        )
+    return [row for row in rows if not terms.isdisjoint(_terms(row["body"]))]
