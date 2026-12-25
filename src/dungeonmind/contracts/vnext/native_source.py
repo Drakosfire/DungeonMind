@@ -290,6 +290,25 @@ class NativeSourceEvidenceExtensionV1(DungeonMindModel):
         return self
 
 
+class NativeContextSupportGrantV1(NativeSourceEvidenceExtensionV1):
+    """Explicit trusted-host support grant for one original context interval.
+
+    The extension envelope and receipt stay compatible. The required grant
+    discriminator and exact original evidence identity are part of the intent.
+    """
+
+    grant_version: Literal["dm_native_context_support_grant_v1"]
+    context_evidence_ref_id: NonBlankId
+
+    @model_validator(mode="after")
+    def _grant(self) -> NativeContextSupportGrantV1:
+        if len(self.spans) != 1 or self.spans[0].evidence_role != "support":
+            raise ValueError("expected one explicit support interval")
+        if self.spans[0].domain_metadata:
+            raise ValueError("support grant cannot supply annotations")
+        return self
+
+
 class GovernedNativeSourceEvidenceExtensionV1(NativeSourceEvidenceExtensionV1):
     """An exact evidence extension committed with a governed graph change."""
 

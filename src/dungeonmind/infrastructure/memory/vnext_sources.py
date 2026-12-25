@@ -562,6 +562,7 @@ class InMemoryNativeSourceEvidenceRepository(InMemoryKnowledgeRevisionRepository
         from ...application.vnext.native_source_extension import (
             extension_plan,
             make_extension_receipt,
+            registered_root_intervals,
             snapshot_extension_inputs,
         )
 
@@ -572,8 +573,8 @@ class InMemoryNativeSourceEvidenceRepository(InMemoryKnowledgeRevisionRepository
 
         with self._lock:
             record = self._by_revision.get((request.space_id, request.source_revision_id))
-            intervals = (
-                set() if record is None else {(p.start_byte, p.end_byte) for p in record.proofs}
+            intervals = registered_root_intervals(
+                request, () if record is None else record.proofs
             )
             root = self.get_native_source_admission_receipt(
                 request.space_id, request.original_admission_id
