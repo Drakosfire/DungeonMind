@@ -257,3 +257,24 @@ access or function execution to interval writers.
 Downgrade restores the original invoker function and retains all rows.
 The restricted role will again be unable to insert intervals through that
 function. Stop those writers before downgrading.
+
+## Snapshot registration in 0036
+
+Core registers each native space in `knowledge_graph_storage`. The native
+space ID and its hashed lookup key are unique. All registrations start in
+snapshot mode. The validated activation constraint blocks record mode,
+including requests from the schema owner. Migration 0034 still requires
+snapshot bodies.
+
+Drain space creation and removal during upgrade. The migration locks
+`knowledge_spaces` against changes and backfills one row per existing space.
+The dedicated deletion guard registers new identities and releases only
+snapshot registrations on removal or rename. Existing writers need no
+direct registration privileges. Keep the registrar and schema owner
+separate from application logins. A missing registration or active record
+mode blocks legacy space removal.
+
+After restoring, verify exact space coverage, hashed keys, both trigger
+bindings and guard ownership. Downgrade refuses active registrations,
+missing registrations and header-only revisions. This migration does
+not convert data, change receipt invalidation or enable a record writer.
