@@ -23,6 +23,7 @@ from dungeonmind.infrastructure.postgres import (
     vnext_knowledge,
 )
 from dungeonmind.infrastructure.postgres.record_add import RecordAddCommand
+from dungeonmind.infrastructure.postgres.record_neighborhood import read_visible_record_endpoints
 from dungeonmind.infrastructure.postgres.record_object import (
     RecordObjectSelection,
     read_admitted_record_object,
@@ -289,6 +290,21 @@ def test_audience_projection_applies_both_source_and_claim_visibility(isolated, 
     assert authorized is not None
     assert isinstance(authorized.assertions[0].value, ParsedLiteralValue)
     assert authorized.assertions[0].value.value == "Scout"
+    ids = frozenset([authorized.entity_id])
+    endpoints = partial(
+        read_visible_record_endpoints,
+        db,
+        entity_ids=ids,
+        domain_contract=domain,
+        semantic_profile=profile,
+        domain_policy=AlwaysAdmitPolicy("lab.always"),
+        source_projection=lambda _, rows: [row[0] for row in rows],
+        authorize=lambda *_: True,
+    )
+    rid = authorized.current_revision_id
+    assert not endpoints(request=_projection(True, revision_id=rid)).entity_ids
+    allowed = _projection(True, revision_id=rid, audience_labels=["lab:hidden"])
+    assert endpoints(request=allowed).entity_ids == ids
     with pytest.raises(PersistenceIntegrityError):
         read(request=_projection())
 
