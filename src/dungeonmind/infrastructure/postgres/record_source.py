@@ -106,6 +106,8 @@ def _read_source(
     intent: RecordPublicationIntent,
     request: NativeTextSourceAdmissionV1,
     transition: RecordTransition,
+    *,
+    expected_receipt: NativeSourceAdmissionReceiptV2 | None = None,
 ) -> NativeSourceAdmissionReceiptV2 | None:
     row = conn.execute(
         """
@@ -177,6 +179,10 @@ def _read_source(
         for s in spans
     ):
         raise PersistenceIntegrityError("record admission span index drift")
+    if expected_receipt is not None and canonical_json(
+        expected_receipt.model_dump(mode="json")
+    ) != canonical_json(companion.model_dump(mode="json")):
+        raise PersistenceIntegrityError("source receipt differs from journal")
     withdrawn = _withdrawn_sources(
         conn, intent.space_id, [artifact.source_artifact_id], row["epoch"]
     )

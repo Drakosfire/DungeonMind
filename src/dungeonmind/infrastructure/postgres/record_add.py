@@ -20,6 +20,7 @@ from dungeonmind.application.vnext.record_revision import RecordRevision
 from dungeonmind.contracts.vnext.contribution import ContributionDisposition
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor, SemanticProfileDescriptorV2
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
+from dungeonmind.contracts.vnext.native_source import NativeSourceAdmissionReceiptV2
 from dungeonmind.contracts.vnext.prospective import (
     KnowledgeProspectivePublicationResult,
     ProspectiveKnowledgeContribution,
@@ -156,6 +157,35 @@ def _result(plan: RecordAdd, publication_id: str) -> KnowledgeProspectivePublica
     )
 
 
+def _verify_result(
+    conn: Connection[Any],
+    intent: RecordPublicationIntent,
+    stored: RecordTransition,
+    expected: KnowledgeProspectivePublicationResult,
+) -> KnowledgeProspectivePublicationResult:
+    row = _read_result_row(conn, intent.space_id, intent.publication_id)
+    if row is None:
+        raise PersistenceIntegrityError("missing prospective result")
+    fingerprint = row.pop("record_fingerprint")
+    row["results"] = row.pop("result_bindings")
+    if (
+        fingerprint != canonical_sha256(row)
+        or fingerprint != canonical_sha256(expected.model_dump(mode="json"))
+        or expected.published_revision_id != stored.revision.revision_id
+    ):
+        raise PersistenceIntegrityError("prospective result differs from prepared records")
+    return expected
+
+
+@dataclass(frozen=True, slots=True)
+class WithdrawnRecordCommit:
+    """Historical result for the authorized coordinator. No source bindings or visible facts."""
+
+    publication: RecordPublicationIntent
+    result: KnowledgeProspectivePublicationResult
+    withdrawal_epoch: int
+
+
 @dataclass(frozen=True)
 class RecordAddCommand:
     """Plan, dispatch and reconcile a creation with explicit access and evidence pins."""
@@ -173,12 +203,21 @@ class RecordAddCommand:
     # header on every plan, including locked dispatch and historical retry.
     expected_parent_header_sha256: str | None = None
 
-    def _plan(self, conn: Connection[Any]) -> RecordAdd:
+    def _authorized_contribution(self, conn: Connection[Any]) -> _Contribution:
         contribution = self.contribution.model_copy(deep=True)
         if self.authorize(conn, contribution.model_copy(deep=True)) is not True:
             raise PermissionError("record creation denied")
+        return contribution
+
+    def _plan(self, conn: Connection[Any]) -> RecordAdd:
+        contribution = self._authorized_contribution(conn)
+        source = _verified_source(conn, contribution.space_id, self.source, self.source_intent)
+        return self._plan_against(conn, contribution, source)
+
+    def _plan_against(
+        self, conn: Connection[Any], contribution: _Contribution, source: RecordTransition
+    ) -> RecordAdd:
         space = contribution.space_id
-        source = _verified_source(conn, space, self.source, self.source_intent)
         rid = self.publication.expected_parent_revision_id
         parent, step = _header(conn, space, rid)
         if self.expected_parent_header_sha256 is not None and (
@@ -250,19 +289,50 @@ class RecordAddCommand:
         def verify(
             conn: Connection[Any], stored: RecordTransition
         ) -> KnowledgeProspectivePublicationResult:
-            row = _read_result_row(conn, intent.space_id, intent.publication_id)
-            if row is None or expected is None:
-                raise PersistenceIntegrityError("missing prospective result")
-            fingerprint = row.pop("record_fingerprint")
-            row["results"] = row.pop("result_bindings")
-            if (
-                fingerprint != canonical_sha256(row)
-                or fingerprint != canonical_sha256(expected.model_dump(mode="json"))
-                or expected.published_revision_id != stored.revision.revision_id
-            ):
-                raise PersistenceIntegrityError("prospective result differs from prepared records")
-            return expected
+            if expected is None:
+                raise PersistenceIntegrityError("missing prospective plan")
+            return _verify_result(conn, intent, stored, expected)
 
         return read_record_append(
             database, intent=intent, check_access=check, verify_companion=verify
         )
+
+    def read_withdrawn_commit(
+        self, database: PostgresDatabase, *, source_receipt: NativeSourceAdmissionReceiptV2
+    ) -> WithdrawnRecordCommit | None:
+        """Reconcile a prior publication only after the original source was withdrawn.
+
+        Absence of the change is not authority to dispatch. No active-source
+        read, preparation or writer may use this recovery path.
+        """
+        receipt = source_receipt.model_copy(deep=True)
+        with database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            contribution = self._authorized_contribution(conn)
+            pin = self.source_intent
+            if pin.space_id != contribution.space_id:
+                raise PersistenceIntegrityError("foreign source admission")
+            request = self.source._pinned_request(pin)
+            self.source._check(conn, request)
+            source = _verify_transition(conn, pin)
+            if source is None:
+                raise PersistenceIntegrityError("missing source publication")
+            # None from _read_source is meaningful only after the transition,
+            # original receipt, bytes and span proofs have all been checked.
+            if _read_source(conn, pin, request, source, expected_receipt=receipt) is not None:
+                raise PermissionError("source is still active")
+            row = conn.execute(
+                """SELECT source_authority_epoch
+                   FROM dungeonmind.knowledge_native_source_withdrawals
+                   WHERE space_id=%s AND source_artifact_id=%s AND source_revision_id=%s""",
+                (pin.space_id, receipt.source_artifact_id, receipt.source_revision_id),
+            ).fetchone()
+            if row is None or row["source_authority_epoch"] <= receipt.source_authority_epoch:
+                raise PersistenceIntegrityError("invalid source withdrawal epoch")
+            plan = self._plan_against(conn, contribution, source)
+            intent = RecordPublicationIntent.from_plan(self.publication_id, plan.revision)
+            stored = _verify_transition(conn, intent)
+            if stored is None:
+                return None
+            result = _verify_result(conn, intent, stored, _result(plan, self.publication_id))
+            return WithdrawnRecordCommit(intent, result, row["source_authority_epoch"])
