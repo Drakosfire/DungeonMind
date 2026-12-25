@@ -77,3 +77,17 @@ under the same rules as the standalone read. The result carries only the
 admitted assertion and its revision and epoch pins. It grants no visibility
 into the endpoint names or other claims. Read those separately under their
 own scope. Combined object and link batches need a different selection.
+
+## Finding candidate assertions before a relationship edit
+
+Migration 0042 indexes current assertion subjects and entity-reference
+targets by World. An incoming reference can be the only admitted fact
+that makes an endpoint visible. Probe both directions, return a self-link
+once and preserve separately authored assertions with identical endpoints.
+Closed intervals stay available to historical readers.
+
+The internal query returns unverified candidates. Use it only inside a
+current, authorized read. Before making any visibility or duplicate
+decision, check dependencies, provenance and normal assertion admission.
+The work can grow with the number of claims touching the chosen entities.
+Removing these indexes changes access cost and leaves graph records intact.
