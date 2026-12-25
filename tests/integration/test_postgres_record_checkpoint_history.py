@@ -26,7 +26,7 @@ __all__ = ["admitted", "isolated"]
 pytestmark = pytest.mark.integration
 
 
-def _fixture_checkpoint(db, args, *, damage=None):
+def _fixture_checkpoint(db, args, *, damage=None, write=_insert):
     """Install a synthetic checkpoint in the disposable database only."""
     plan = _plan(db, args["request"])
     assert dict(plan.residuals) == args["retired"]
@@ -81,18 +81,7 @@ def _fixture_checkpoint(db, args, *, damage=None):
                 SPACE, "publish", child.parent_revision_id, child.revision_id, child.created_at
             ),
         )
-        # Simulate an already committed decision for recovery tests only.
-        # Leave the decision and identity triggers in place. Transactional
-        # DDL holds the table lock until the discard trigger is restored.
-        conn.execute(
-            "ALTER TABLE dungeonmind.knowledge_deletion_receipts "
-            "DISABLE TRIGGER discard_record_import"
-        )
-        _insert(conn, _proof(args, child), damage)
-        conn.execute(
-            "ALTER TABLE dungeonmind.knowledge_deletion_receipts "
-            "ENABLE TRIGGER discard_record_import"
-        )
+        write(conn, _proof(args, child), damage, checkpoint=True)
     return stored
 
 
@@ -155,7 +144,7 @@ def test_replan_across_two_checkpoints_and_a_new_relationship(admitted, unsorted
     )
 
 
-@pytest.mark.parametrize("damage", ["preview", "target", "child"])
+@pytest.mark.parametrize("damage", ["preview", "target"])
 def test_resealed_decision_blocks_second_plan(admitted, damage):
     db, _, _ = admitted
     _, person, ids = _person(admitted)

@@ -314,3 +314,27 @@ intervals. The unique identity claim still arbitrates absent reservations.
 Other receipts without a registration require read committed isolation.
 Recheck ownership, trigger binding, restricted grants and both outcomes
 after restore. Downgrade refuses record-backed history.
+
+## Checkpoint receipts in 0039
+
+Drain deletion writers for upgrade. Existing receipts keep their original
+JSON and a null checkpoint parent. Their inserts still run the legacy
+discard guard. When a receipt names a checkpoint parent, a separate
+invoker trigger checks the registered World, retired parent, current child,
+head event and operation. It locks the head and revision rows. The child
+must commit to the surviving parent graph. No permission row survives the
+transaction.
+
+The trigger checks EXECUTE on `dungeonmind.check_checkpoint_receipt()` at
+insert time. No application grant is included. Keep it unavailable to
+legacy and ordinary publication roles. A trusted deletion service also
+needs read access to the registration, event and header fields and lock
+privileges on heads and revisions. The restricted deletion guard gains no
+new privileges. Core must authorize the request, recompute the affected
+records, validate receipt and residual digests and verify both ledgers
+before commit. The database checks alone do not establish those semantics.
+
+After restore verify both receipt triggers, their complementary conditions,
+function ownership, invoker mode and grants. Probe the intended role and
+a receipt-only role before reopening writes. Downgrade refuses a stored
+checkpoint receipt. Storage activation remains blocked.
