@@ -16,7 +16,7 @@ from ...contracts.vnext.native_source import (
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_admission import RecordAdmissionSelection, _verify_selection
-from .record_append import _header, _verify_transition
+from .record_append import RecordTransition, _header, _verify_transition
 from .record_converted_passage import (
     ConvertedExtensionSelection,
     ConvertedPassage,
@@ -77,18 +77,78 @@ def read_record_extension_passage(
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         if authorize(conn, selection) is not True:
             raise PermissionError("extension passage access denied")
-        return _verified_extension_passage(conn, selection)
+        result = _verified_extension_passage(conn, selection)
+        if isinstance(result, ConvertedPassage):
+            return result
+        if result.extension is None:
+            raise PermissionError("extension passage withdrawn")
+        return RecordExtensionPassage(result.intent, result.receipt, result.extension)
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedExtension:
+    intent: RecordPublicationIntent
+    transition: RecordTransition
+    receipt: NativeSourceAdmissionReceiptV1 | NativeSourceAdmissionReceiptV2
+    extension: RecordExtensionReceipt | None
+
+
+@dataclass(frozen=True, slots=True)
+class RecordExtensionUse:
+    """Reference only the reviewed evidence. Cannot publish an admission or extension."""
+
+    selection: RecordExtensionLookup
+    authorize: Callable[[Connection[Any], RecordExtensionLookup], bool]
+    authorize_recovery: Callable[[Connection[Any], RecordExtensionLookup], bool] | None = None
+
+    def _transition(
+        self,
+        conn: Connection[Any],
+        space_id: str,
+        parent_revision_id: str,
+        intent: RecordPublicationIntent,
+        *,
+        withdrawn_receipt: NativeSourceAdmissionReceiptV1
+        | NativeSourceAdmissionReceiptV2
+        | None = None,
+    ) -> RecordTransition:
+        pin = self.selection
+        if (
+            pin.space_id != space_id
+            or pin.revision_id != parent_revision_id
+            or pin.extension_id != intent.publication_id
+            or intent.space_id != space_id
+        ):
+            raise PersistenceIntegrityError("extension differs from dependent edit")
+        check = self.authorize if withdrawn_receipt is None else self.authorize_recovery
+        if check is None or check(conn, pin) is not True:
+            raise PermissionError("extension passage use denied")
+        result = _verified_extension_passage(conn, pin, withdrawn_receipt=withdrawn_receipt)
+        if not isinstance(result, _VerifiedExtension) or result.intent != intent:
+            raise PersistenceIntegrityError("extension differs from reviewed publication")
+        if (result.extension is None) != (withdrawn_receipt is not None):
+            raise PermissionError("extension passage availability changed")
+        return result.transition
 
 
 def _verified_extension_passage(
-    conn: Connection[Any], pin: RecordExtensionLookup
-) -> RecordExtensionPassage | ConvertedPassage:
+    conn: Connection[Any],
+    pin: RecordExtensionLookup,
+    *,
+    withdrawn_receipt: NativeSourceAdmissionReceiptV1
+    | NativeSourceAdmissionReceiptV2
+    | None = None,
+) -> _VerifiedExtension | ConvertedPassage:
     space = pin.space_id
     selected = _retained_metadata(conn, space, pin.revision_id)
     if selected is None:
         raise PersistenceIntegrityError("extension passage requires record storage")
     _, at, metadata = selected
-    if type(pin.source_epoch) is not int or pin.source_epoch != metadata.source_epoch:
+    if (
+        type(pin.source_epoch) is not int
+        or pin.source_epoch > metadata.source_epoch
+        or (withdrawn_receipt is None and pin.source_epoch != metadata.source_epoch)
+    ):
         raise PermissionError("extension passage authority changed")
     # The lookup supplies no original admission ID. These joins only locate
     # candidates. Verify both publications independently before returning them.
@@ -110,6 +170,8 @@ def _verified_extension_passage(
         raise PersistenceIntegrityError("extension outside selected history")
     admission_id = row["original_admission_id"]
     if not isinstance(child, RecordRevision):
+        if withdrawn_receipt is not None:
+            raise PersistenceIntegrityError("converted extension requires its original proof")
         legacy = ConvertedExtensionSelection(
             space,
             pin.revision_id,
@@ -127,17 +189,24 @@ def _verified_extension_passage(
         conn, space, admission_id, other_table="knowledge_native_pdf_sources"
     )
     original = pin._root(admission_id, row["original_evidence"])
-    verified = _verify_selection(conn, original)
-    receipt = _verified_passage(conn, original).receipt if verified is None else verified[1]
+    # The original admission verifier checks the journal, source bytes and
+    # withdrawal independently of the extension. Recovery grants no bindings.
+    if isinstance(withdrawn_receipt, NativeSourceAdmissionReceiptV1):
+        receipt = _verified_passage(conn, original, withdrawn_receipt=withdrawn_receipt).receipt
+    else:
+        verified = _verify_selection(conn, original, withdrawn_receipt=withdrawn_receipt)
+        if verified is None and withdrawn_receipt is not None:
+            raise PersistenceIntegrityError("wrong extension admission journal")
+        receipt = _verified_passage(conn, original).receipt if verified is None else verified[1]
     intent = RecordPublicationIntent.from_plan(pin.extension_id, child)
     transition = _verify_transition(conn, intent)
     if transition is None or transition.revision != child:
         raise PersistenceIntegrityError("inconsistent extension publication")
     extension = _audit_extension(conn, intent, transition, introduced, row)
-    if extension is None:
-        raise PermissionError("extension passage withdrawn")
+    # The audit binds the stored epoch and all opened evidence even when
+    # withdrawal suppresses the companion. Only the transition is usable then.
     if (
-        extension.source_authority_epoch > pin.source_epoch
+        row["source_authority_epoch"] > pin.source_epoch
         or ("evidence", pin.evidence_ref_id) not in transition.opened
         or not conn.execute(
             """SELECT 1 FROM dungeonmind.knowledge_record_versions
@@ -147,4 +216,4 @@ def _verified_extension_passage(
         ).fetchone()
     ):
         raise PersistenceIntegrityError("extension evidence absent at selected revision")
-    return RecordExtensionPassage(intent, receipt, extension)
+    return _VerifiedExtension(intent, transition, receipt, extension)

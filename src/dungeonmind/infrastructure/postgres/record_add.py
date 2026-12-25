@@ -45,6 +45,7 @@ from .record_append import (
     read_record_append,
 )
 from .record_converted_passage import ConvertedPassage, _use_converted_passage
+from .record_extension_passage import RecordExtensionUse
 from .record_head import _current_record_parent, _registered_header
 from .record_source import RecordSourceCommand, _read_source
 from .vnext_knowledge import _insert_prospective_result, _read_head, _read_result_row
@@ -64,13 +65,13 @@ def _dependencies(
     lookup: AddLookup,
     source: RecordTransition | ConvertedPassage,
     step: int | None,
-    admission: RecordSourceCommand | RecordAdmissionUse,
+    admission: RecordSourceCommand | RecordAdmissionUse | RecordExtensionUse,
 ) -> AddDependencies:
     """Use current keys for an ordinary edit and exact historical membership for recovery."""
 
-    if isinstance(admission, RecordAdmissionUse) and lookup.evidence_ids != frozenset(
-        {admission.selection.evidence_ref_id}
-    ):
+    if isinstance(
+        admission, (RecordAdmissionUse, RecordExtensionUse)
+    ) and lookup.evidence_ids != frozenset({admission.selection.evidence_ref_id}):
         raise PermissionError("dependent edit must cite exactly the selected passage")
 
     def matches(kind: str, keys: frozenset[str]) -> dict[str, Any]:
@@ -131,14 +132,14 @@ def _edit_source(
     conn: Connection[Any],
     space: str,
     revision: str,
-    source: RecordSourceCommand | RecordAdmissionUse,
+    source: RecordSourceCommand | RecordAdmissionUse | RecordExtensionUse,
     intent: RecordPublicationIntent | ConvertedPassageIntent,
 ) -> RecordTransition | ConvertedPassage:
     if isinstance(intent, ConvertedPassageIntent):
         if not isinstance(source, RecordAdmissionUse):
             raise PersistenceIntegrityError("converted passage requires an existing selection")
         return _use_converted_passage(conn, space, revision, source, intent)
-    if isinstance(source, RecordAdmissionUse):
+    if isinstance(source, (RecordAdmissionUse, RecordExtensionUse)):
         return source._transition(conn, space, revision, intent)
     return _verified_source(conn, space, source, intent)
 
@@ -159,7 +160,7 @@ def read_record_preparation(
     expected_parent_revision_id: str,
     entity_ids: frozenset[str],
     evidence_ref_ids: frozenset[str],
-    source: RecordSourceCommand | RecordAdmissionUse,
+    source: RecordSourceCommand | RecordAdmissionUse | RecordExtensionUse,
     source_intent: RecordPublicationIntent | ConvertedPassageIntent,
     authorize: Callable[[Connection[Any], AddLookup], bool],
 ) -> RecordPreparation:
@@ -244,7 +245,7 @@ class RecordAddCommand:
     publication_id: str
     domain_contract: DomainContractDescriptor
     semantic_profile: SemanticProfileDescriptorV2
-    source: RecordSourceCommand | RecordAdmissionUse
+    source: RecordSourceCommand | RecordAdmissionUse | RecordExtensionUse
     source_intent: RecordPublicationIntent | ConvertedPassageIntent
     authorize: Callable[[Connection[Any], _Contribution], bool]
     # When a coordinator has reviewed a record parent, bind the complete
@@ -288,7 +289,7 @@ class RecordAddCommand:
             ):
                 raise PersistenceIntegrityError("converted edit requires one exact parent proof")
         elif (
-            isinstance(self.source, RecordAdmissionUse)
+            isinstance(self.source, (RecordAdmissionUse, RecordExtensionUse))
             and self.expected_parent_header_sha256 is None
         ):
             raise PersistenceIntegrityError("dependent edit requires a reviewed parent header")
@@ -405,6 +406,14 @@ class RecordAddCommand:
                     pin,
                     withdrawn_receipt=receipt,
                 )
+            elif isinstance(self.source, RecordExtensionUse):
+                source = self.source._transition(
+                    conn,
+                    contribution.space_id,
+                    self.publication.expected_parent_revision_id,
+                    pin,
+                    withdrawn_receipt=receipt,
+                )
             elif not isinstance(receipt, NativeSourceAdmissionReceiptV2):
                 raise PersistenceIntegrityError("expected record source journal")
             elif isinstance(self.source, RecordAdmissionUse):
@@ -433,7 +442,7 @@ class RecordAddCommand:
             ).fetchone()
             if row is None or row["source_authority_epoch"] <= receipt.source_authority_epoch:
                 raise PersistenceIntegrityError("invalid source withdrawal epoch")
-            if isinstance(self.source, RecordAdmissionUse) and (
+            if isinstance(self.source, (RecordAdmissionUse, RecordExtensionUse)) and (
                 self.source.selection.source_epoch >= row["source_authority_epoch"]
             ):
                 raise PersistenceIntegrityError("passage was not admitted before withdrawal")
