@@ -76,6 +76,7 @@ _SPACE = (
     "knowledge_revisions",
     "knowledge_spaces",
 )
+_RECORD_SPACE = (*_SPACE, "knowledge_record_versions", "knowledge_graph_storage")
 
 
 @dataclass(frozen=True)
@@ -264,7 +265,7 @@ def _check_ownership(conn: Connection[Any], space: str) -> None:
         WHERE t.relnamespace='dungeonmind'::regnamespace AND t.relname=ANY(%s)
         AND c.contype='f' AND c.confdeltype IN ('c','n','d') LIMIT 1
     """,
-        (list(_SPACE),),
+        (list(_RECORD_SPACE),),
     ).fetchone():
         raise DeletionRefused("unsupported_dependency")
 
@@ -418,9 +419,13 @@ def _plan(
         from .record_retirement import record_deletion_parent
 
         parent = record_deletion_parent(conn, request, lock=lock)
-        affected = [rid for rid, _ in parent.impact.residuals]
+        affected = (
+            list(parent.impact.world_revisions)
+            if world
+            else [rid for rid, _ in parent.impact.residuals]
+        )
         removed_versions = len(parent.impact.versions)
-        tables = (*_SPACE, "knowledge_record_versions", "knowledge_graph_storage")
+        tables = _RECORD_SPACE
     else:
         affected = _history(conn, request, lock=lock)
         protected_revisions = _source_proofs(conn, space, lock=lock)
@@ -842,6 +847,8 @@ class PostgresDeletionAuthority:
                 # the permanent claim. Never initialize a space or delete content.
                 if isinstance(plan, _Plan):
                     if intent.target_kind == "world":
+                        if not isinstance(plan.parent, StoredKnowledgeRevision):
+                            raise DeletionRefused("unsupported_target")
                         _purge(conn, plan, world=True)
                     elif intent.target_kind == "pdf_revision":
                         record_pdf = not isinstance(plan.parent, StoredKnowledgeRevision)
