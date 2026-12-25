@@ -99,6 +99,23 @@ admitted assertion and its revision and epoch pins. It grants no visibility
 into the endpoint names or other claims. Read those separately under their
 own scope. Combined object and link batches need a different selection.
 
+### Undo of an exclusive record relationship
+
+Use the journal's exact verified single-link binding and dedicated source.
+After active readback, pass the current admitted revision and source epoch
+to `withdraw_record_link`. Authorize the inverse for the actor, binding,
+edge and scope. Core acquires the same epoch and World locks as publication,
+verifies the unchanged directed assertion at its child and the pinned head,
+and checks the source admission directly precedes the edge. The source
+must have a single span with exactly this edge as its only open user.
+Another use, even a hidden one, prevents withdrawal.
+
+Recheck authority before commit. Denial rolls back the epoch and withdrawal.
+The original link remains in history. A lost reply or competing withdrawal
+requires independent `read_withdrawn_commit` verification through the original
+operation. Only an exact verified result and withdrawal epoch prove recovery.
+A missing or inactive source on its own cannot establish success.
+
 ## Finding candidate assertions before a relationship edit
 
 Migration 0042 indexes current assertion subjects and entity-reference
@@ -136,20 +153,3 @@ The result describes a pinned view. Compare directed links using the
 host's predicate presentation rules. Repeat the binding and authority
 checks before saving. This read does not prove a prior commit or authorize
 a new one.
-
-### Undo of an exclusive record relationship
-
-Use the journal's exact verified single-link binding and dedicated source.
-After active readback, pass the current admitted revision and source epoch
-to `withdraw_record_link`. Authorize the inverse for the actor, binding,
-edge and scope. Core acquires the same epoch and World locks as publication,
-verifies the unchanged directed assertion at its child and the pinned head,
-and checks the source admission directly precedes the edge. The source
-must have a single span with exactly this edge as its only open user.
-Another use, even a hidden one, prevents withdrawal.
-
-Recheck authority before commit. Denial rolls back the epoch and withdrawal.
-The original link remains in history. A lost reply or competing withdrawal
-requires independent `read_withdrawn_commit` verification through the original
-operation. Only an exact verified result and withdrawal epoch prove recovery.
-A missing or inactive source on its own cannot establish success.
