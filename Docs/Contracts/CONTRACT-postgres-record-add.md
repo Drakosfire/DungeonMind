@@ -91,3 +91,27 @@ current, authorized read. Before making any visibility or duplicate
 decision, check dependencies, provenance and normal assertion admission.
 The work can grow with the number of claims touching the chosen entities.
 Removing these indexes changes access cost and leaves graph records intact.
+
+### Current endpoint selection
+
+Call `read_visible_record_endpoints` with an exact current revision,
+a nonempty set of selected entity IDs, and the same projection, pinned
+descriptors and source policy used by the catalogue. The host must check
+the actor and binding for this selection before lookup. Its source policy
+must project each source independently. A policy depending on the entire
+catalogue needs a full read. The bounded path accepts only the built-in
+assertion-local domain policies.
+
+One read-only transaction checks the registered head and reads current
+claims that touch those IDs, the required entities, evidence and source
+metadata. Apply the ordinary audience, scope, lifecycle or standing,
+provenance and domain gates. Either side of an admitted relationship can
+establish endpoint visibility. Return only the requested visible IDs and
+the directed assertion IDs and native predicates between them. Exclude
+other neighbors, labels and evidence. An unknown or inaccessible endpoint
+is absent. An invalid selection, stale pin or missing dependency fails.
+
+The result describes a pinned view. Compare directed links using the
+host's predicate presentation rules. Repeat the binding and authority
+checks before saving. This read does not prove a prior commit or authorize
+a new one.

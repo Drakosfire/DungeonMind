@@ -83,21 +83,28 @@ def read_record_head(
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         if authorize(conn, space_id, expected_revision_id) is not True:
             raise PermissionError("record head access denied")
-        parent = _registered_header(conn, space_id, expected_revision_id)
-        row = conn.execute(
-            "SELECT epoch FROM dungeonmind.knowledge_native_source_authority WHERE singleton_id=1"
-        ).fetchone()
-        if row is None:
-            raise PersistenceIntegrityError("native source epoch missing")
-        return RecordHead(
-            parent.space_id,
-            parent.revision_id,
-            parent.graph_schema,
-            ParsedDomainContractRef(
-                **parent.domain_contract_ref.model_dump(exclude={"schema_version"})
-            ),
-            ParsedSemanticProfileRef(
-                **parent.semantic_profile_ref.model_dump(exclude={"schema_version"})
-            ),
-            row["epoch"],
-        )
+        return _read_record_head(conn, space_id, expected_revision_id)
+
+
+def _read_record_head(
+    conn: Connection[Any], space_id: str, expected_revision_id: str | None
+) -> RecordHead:
+    """The caller must first authorize the selection in this transaction."""
+    parent = _registered_header(conn, space_id, expected_revision_id)
+    row = conn.execute(
+        "SELECT epoch FROM dungeonmind.knowledge_native_source_authority WHERE singleton_id=1"
+    ).fetchone()
+    if row is None:
+        raise PersistenceIntegrityError("native source epoch missing")
+    return RecordHead(
+        parent.space_id,
+        parent.revision_id,
+        parent.graph_schema,
+        ParsedDomainContractRef(
+            **parent.domain_contract_ref.model_dump(exclude={"schema_version"})
+        ),
+        ParsedSemanticProfileRef(
+            **parent.semantic_profile_ref.model_dump(exclude={"schema_version"})
+        ),
+        row["epoch"],
+    )
