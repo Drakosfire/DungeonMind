@@ -37,6 +37,7 @@ from dungeonmind.contracts.vnext.source import EvidenceRefV3
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase, _ScopedReadTransactions
+from .record_connected import ConnectedCreation
 from .record_head import RecordHead, _read_record_head
 from .record_literal import _literal_candidates
 from .record_object import _Facts
@@ -382,4 +383,50 @@ class RecordLinkAdmission:
             authorize=self.authorize,
         )
         if selected.entity_ids != ids or self.allow_links(selected.links) is not True:
+            raise RecordLinkAdmissionDenied("record link no longer admitted")
+
+
+@dataclass(frozen=True, slots=True)
+class RecordConnectedAdmission:
+    """Admit the one existing endpoint of a reviewed creation under the writer locks."""
+
+    intent: ConnectedCreation
+    request: _Projection
+    domain_policy: DomainAdmissionPolicy
+    source_projection: NativeSourceReadProjection
+    authorize: Callable[[Connection[Any], frozenset[str], _Projection], bool]
+
+    def check_locked(
+        self,
+        conn: Connection[Any],
+        plan: RecordAdd,
+        domain: DomainContractDescriptor,
+        profile: SemanticProfileDescriptorV2,
+    ) -> None:
+        revision = plan.revision
+        if (
+            self.request.space_id != revision.space_id
+            or self.request.revision_id != revision.parent_revision_id
+        ):
+            raise ValueError("expected connected creation at the reviewed parent")
+        model = AssertionV2 if revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA else Assertion
+        entities = [key for kind, key, _ in plan.rows if kind == "entities"]
+        claims = [
+            model.model_validate_json(body) for kind, _, body in plan.rows if kind == "assertions"
+        ]
+        if len(entities) != 1 or len(claims) + 1 != len(plan.rows):
+            raise PersistenceIntegrityError("expected one new object and its claims")
+        self.intent.verify(entities[0], claims)
+        ids = frozenset({self.intent.existing_id})
+        selected = _selected_endpoints(
+            nullcontext(conn),
+            entity_ids=ids,
+            request=self.request,
+            domain_contract=domain,
+            semantic_profile=profile,
+            domain_policy=self.domain_policy,
+            source_projection=self.source_projection,
+            authorize=self.authorize,
+        )
+        if selected.entity_ids != ids:
             raise RecordLinkAdmissionDenied("record link no longer admitted")

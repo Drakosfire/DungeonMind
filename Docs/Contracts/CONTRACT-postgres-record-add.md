@@ -233,3 +233,23 @@ A verified prior publication can be reconciled without applying the
 new-link check to its own edge. Change and source authorization still
 apply. A historical proof alone gives no permission to display the edge
 or to create another link.
+
+### Creating one object with a directed link
+
+For an atomic creation with one existing endpoint, pass
+`RecordConnectedAdmission` as the command's `link_admission`. Supply
+`ConnectedCreation` with the existing ID, the native predicate and the
+new object's end (`source` or `target`). Bind the actor, World, role,
+source policy and exact parent projection to this review. Continue to
+authorize the complete contribution separately.
+
+Core resolves the new ID from the plan under the publication locks.
+The batch must create one entity, at least one direct fact on it and
+exactly one matching directed link. An extra edge, a fact about another
+entity or a changed direction rejects the entire batch. Core checks
+visibility of just the existing endpoint at the reviewed parent. The
+other endpoint is new and has no prior edge to deduplicate. A source
+withdrawal that removes the existing endpoint from view prevents the
+new publication. As with a standalone link, a retry reconciles a verified
+prior publication without applying a new edit. Showing the saved facts
+still requires separate admission.
