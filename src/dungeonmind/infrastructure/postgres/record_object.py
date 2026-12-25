@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
@@ -143,7 +144,13 @@ def read_admitted_record_object(
     if not isinstance(selection, RecordObjectSelection):
         raise PersistenceIntegrityError("expected an object selection")
     result = _read_creation(
-        database, selection, request, source, source_intent, domain_policy, authorize
+        _creation_snapshot(database),
+        selection,
+        request,
+        source,
+        source_intent,
+        domain_policy,
+        authorize,
     )
     if result is None:
         return None
@@ -167,7 +174,13 @@ def read_admitted_record_relationship(
     if not isinstance(selection, RecordRelationshipSelection):
         raise PersistenceIntegrityError("expected a relationship selection")
     result = _read_creation(
-        database, selection, request, source, source_intent, domain_policy, authorize
+        _creation_snapshot(database),
+        selection,
+        request,
+        source,
+        source_intent,
+        domain_policy,
+        authorize,
     )
     if result is None:
         return None
@@ -177,8 +190,15 @@ def read_admitted_record_relationship(
     )
 
 
+@contextmanager
+def _creation_snapshot(database: PostgresDatabase) -> Iterator[Connection[Any]]:
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        yield conn
+
+
 def _read_creation(
-    database: PostgresDatabase,
+    transaction: AbstractContextManager[Connection[Any]],
     selection: _Selection,
     request: _Projection,
     source: RecordSourceCommand,
@@ -197,8 +217,7 @@ def _read_creation(
     projection = type(request).model_validate(request.model_dump(mode="json"))
     if projection.space_id != pin.space_id or not assertion_ids:
         raise PersistenceIntegrityError("invalid creation selection")
-    with database.transaction() as conn:
-        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    with transaction as conn:
         if authorize(conn, selection, projection.model_copy(deep=True)) is not True:
             raise PermissionError("record creation read denied")
         current = _current_record_parent(conn, pin.space_id, projection.revision_id)

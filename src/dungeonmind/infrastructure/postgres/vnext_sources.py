@@ -392,6 +392,50 @@ def _lock_native_epoch(conn: Connection[Any]) -> None:
         raise PersistenceIntegrityError("native source authority epoch row missing")
 
 
+def _withdraw_locked(conn: Connection[Any], identity: tuple[str, str, str]) -> int:
+    """Caller holds the native source epoch lock until commit."""
+    existing = conn.execute(
+        """
+        SELECT source_authority_epoch
+        FROM dungeonmind.knowledge_native_source_withdrawals
+        WHERE space_id = %s AND source_artifact_id = %s AND source_revision_id = %s
+        """,
+        identity,
+    ).fetchone()
+    if existing is not None:
+        return existing["source_authority_epoch"]
+    admitted = conn.execute(
+        """
+        SELECT 1 FROM dungeonmind.knowledge_native_source_admissions
+        WHERE space_id = %s AND source_artifact_id = %s AND source_revision_id = %s
+        UNION ALL
+        SELECT 1 FROM dungeonmind.knowledge_native_pdf_sources
+        WHERE space_id = %s AND source_artifact ->> 'source_artifact_id' = %s
+          AND source_revision_id = %s
+        """,
+        identity + identity,
+    ).fetchall()
+    if not admitted:
+        raise ValueError("Native source identity is not admitted in this space")
+    if len(admitted) != 1:
+        raise PersistenceIntegrityError("Native source identity is ambiguous")
+    epoch = conn.execute(
+        """
+        UPDATE dungeonmind.knowledge_native_source_authority
+        SET epoch = epoch + 1 WHERE singleton_id = 1 RETURNING epoch
+        """
+    ).fetchone()["epoch"]
+    conn.execute(
+        """
+        INSERT INTO dungeonmind.knowledge_native_source_withdrawals
+            (space_id, source_artifact_id, source_revision_id, source_authority_epoch)
+        VALUES (%s, %s, %s, %s)
+        """,
+        (*identity, epoch),
+    )
+    return epoch
+
+
 def _reject_cross_format_admission(
     conn: Connection[Any],
     space_id: str,
@@ -1283,46 +1327,7 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
         identity = (space_id, source_artifact_id, source_revision_id)
         with self._database.transaction() as conn:
             _lock_native_epoch(conn)
-            existing = conn.execute(
-                """
-                SELECT source_authority_epoch
-                FROM dungeonmind.knowledge_native_source_withdrawals
-                WHERE space_id = %s AND source_artifact_id = %s AND source_revision_id = %s
-                """,
-                identity,
-            ).fetchone()
-            if existing is not None:
-                return existing["source_authority_epoch"]
-            admitted = conn.execute(
-                """
-                SELECT 1 FROM dungeonmind.knowledge_native_source_admissions
-                WHERE space_id = %s AND source_artifact_id = %s AND source_revision_id = %s
-                UNION ALL
-                SELECT 1 FROM dungeonmind.knowledge_native_pdf_sources
-                WHERE space_id = %s AND source_artifact ->> 'source_artifact_id' = %s
-                  AND source_revision_id = %s
-                """,
-                identity + identity,
-            ).fetchall()
-            if not admitted:
-                raise ValueError("Native source identity is not admitted in this space")
-            if len(admitted) != 1:
-                raise PersistenceIntegrityError("Native source identity is ambiguous")
-            epoch = conn.execute(
-                """
-                UPDATE dungeonmind.knowledge_native_source_authority
-                SET epoch = epoch + 1 WHERE singleton_id = 1 RETURNING epoch
-                """
-            ).fetchone()["epoch"]
-            conn.execute(
-                """
-                INSERT INTO dungeonmind.knowledge_native_source_withdrawals
-                    (space_id, source_artifact_id, source_revision_id, source_authority_epoch)
-                VALUES (%s, %s, %s, %s)
-                """,
-                (*identity, epoch),
-            )
-            return epoch
+            return _withdraw_locked(conn, identity)
 
     def prepare_native_span_terms(
         self, *, space_id: str, pins: Sequence[NativeTextSpanPin],
