@@ -241,58 +241,63 @@ def rehearse_history(database: PostgresDatabase, *, space_id: str) -> HistoryReh
     """Verify every retained export after all version intervals have been closed."""
     with database.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        positions = _lineage(conn, space_id)
-        _create_tables(conn)
-        retired: set[int] = set()
-        total = 0
-        previous: _Versions | None = {}
-        proofs: dict[int, _ChangeProof] = {}
-        for step, rid in positions:
-            stored = _read_revision(conn, space_id, rid)
-            if stored is None:
-                if step == positions[-1][0] or not _read_revision_header(
-                    conn, space_id, rid, retired_only=True
-                ):
-                    raise PersistenceIntegrityError("unavailable revision or retired head")
-                _load_graph(conn, space_id, rid)  # Verify the residual digest only.
-                retired.add(step)
-                previous = None
-                conn.execute(
-                    "UPDATE pg_temp.dm_versions SET end_at=%s WHERE end_at IS NULL", (step,)
-                )
-                continue
-            payload = stored.graph_payload
-            build_parsed_knowledge_revision(
-                stored.revision,
-                decoded_content=decode_native_graph_payload(
-                    payload, graph_schema=stored.revision.graph_schema
-                ),
-            )
-            current = _stage(conn, step, payload)
-            total += len(current)
-            # The first survivor after a gap is a fresh import. Never claim
-            # to verify a change against unavailable parent content.
-            if previous is not None:
-                proofs[step] = _expected(stored.revision, previous, current)
-            previous = current
+        return _rehearse(conn, space_id)
 
-        # Autovacuum cannot collect statistics for session-local tables.
-        conn.execute("ANALYZE pg_temp.dm_versions")
-        # Revisit earlier revisions after later edits. Checking only each current
-        # head as we import would miss damage to closed intervals.
-        for step, rid in positions:
-            if step in retired:
-                if any(_export(conn, step).values()):
-                    raise PersistenceIntegrityError("record interval spans retired history")
-                continue
-            original = _read_revision(conn, space_id, rid)
-            if original is None:
-                raise PersistenceIntegrityError("missing retained revision")
-            if step in proofs:
-                _verify_change(conn, step, original.revision, proofs[step])
-            if canonical_json(_export(conn, step)) != original._payload_json:
-                raise PersistenceIntegrityError("historical canonical export mismatch")
-        counts = conn.execute("SELECT count(*) AS n FROM pg_temp.dm_versions").fetchone()
-        if counts is None:
-            raise PersistenceIntegrityError("missing history version count")
-        return HistoryRehearsal(len(positions) - len(retired), len(retired), total, counts["n"])
+
+def _rehearse(conn: Connection[Any], space_id: str) -> HistoryRehearsal:
+    """Leave the verified intervals available until the owning transaction ends."""
+    positions = _lineage(conn, space_id)
+    _create_tables(conn)
+    retired: set[int] = set()
+    total = 0
+    previous: _Versions | None = {}
+    proofs: dict[int, _ChangeProof] = {}
+    for step, rid in positions:
+        stored = _read_revision(conn, space_id, rid)
+        if stored is None:
+            if step == positions[-1][0] or not _read_revision_header(
+                conn, space_id, rid, retired_only=True
+            ):
+                raise PersistenceIntegrityError("unavailable revision or retired head")
+            _load_graph(conn, space_id, rid)  # Verify the residual digest only.
+            retired.add(step)
+            previous = None
+            conn.execute(
+                "UPDATE pg_temp.dm_versions SET end_at=%s WHERE end_at IS NULL", (step,)
+            )
+            continue
+        payload = stored.graph_payload
+        build_parsed_knowledge_revision(
+            stored.revision,
+            decoded_content=decode_native_graph_payload(
+                payload, graph_schema=stored.revision.graph_schema
+            ),
+        )
+        current = _stage(conn, step, payload)
+        total += len(current)
+        # The first survivor after a gap is a fresh import. Never claim
+        # to verify a change against unavailable parent content.
+        if previous is not None:
+            proofs[step] = _expected(stored.revision, previous, current)
+        previous = current
+
+    # Autovacuum cannot collect statistics for session-local tables.
+    conn.execute("ANALYZE pg_temp.dm_versions")
+    # Revisit earlier revisions after later edits. Checking only each current
+    # head as we import would miss damage to closed intervals.
+    for step, rid in positions:
+        if step in retired:
+            if any(_export(conn, step).values()):
+                raise PersistenceIntegrityError("record interval spans retired history")
+            continue
+        original = _read_revision(conn, space_id, rid)
+        if original is None:
+            raise PersistenceIntegrityError("missing retained revision")
+        if step in proofs:
+            _verify_change(conn, step, original.revision, proofs[step])
+        if canonical_json(_export(conn, step)) != original._payload_json:
+            raise PersistenceIntegrityError("historical canonical export mismatch")
+    counts = conn.execute("SELECT count(*) AS n FROM pg_temp.dm_versions").fetchone()
+    if counts is None:
+        raise PersistenceIntegrityError("missing history version count")
+    return HistoryRehearsal(len(positions) - len(retired), len(retired), total, counts["n"])
