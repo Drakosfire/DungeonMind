@@ -212,8 +212,12 @@ One read-only transaction checks the complete linear v1 history against
 the pin. It verifies each reconstructed export or retired residual and,
 where present, compares the original snapshot. The digest includes the
 space, head, publication order and IDs, revision fingerprints, retirement
-markers, canonical graph digests, exact interval rows and publication and
-deletion receipt fingerprints. A missing receipt may only be detectable
+markers, canonical graph digests, exact interval rows, publication and deletion
+receipt fingerprints and prospective result fingerprints. For a World
+with prospective results, establish a fresh snapshot baseline with 0049
+before comparing digests. Conversion verifies the full original command
+and allocated records, then stores a proof for each retained result.
+Reversal verifies and clears each proof in the same transaction. A missing receipt may only be detectable
 by comparison with the independent original. This comparison cannot
 prove that the original was complete. Verify grants, source visibility
 and consumer behavior separately. After record publication or record
@@ -226,7 +230,7 @@ checkout with the locked PostgreSQL extra. This is a maintenance tool for
 an isolated, owner-preserving restore with writers stopped. Keep the
 backup, pins and reports private. The command never changes constraints,
 roles, source permissions or application bindings. A normal installation
-through migration 0046 refuses conversion. Do not remove those guards.
+through migration 0049 refuses conversion. Do not remove those guards.
 
 Set `DUNGEONMIND_OFFLINE_DATABASE_URL` privately to the direct PostgreSQL
 connection string for the copy, including the database name. Use a

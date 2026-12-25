@@ -13,6 +13,7 @@ from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_conversion import _verified_graph
 from .record_import import _require_head
+from .record_result_proof import _Mode, _result_index
 from .relational_history import HistoryRehearsal, _lineage
 from .vnext_deletion import _committed_receipt, _load_graph
 from .vnext_knowledge import _read_publication_receipts
@@ -28,10 +29,12 @@ class ConversionAudit:
 def _receipts(conn: Connection[Any], space: str) -> tuple[list[str], list[str]]:
     publications = conn.execute(
         """SELECT p.publication_id, p.record_fingerprint, r.parent_revision_id,
-                  r.graph_payload_sha256, r.revision_id
+                  r.graph_payload_sha256, r.revision_id, b.record_fingerprint AS result_digest
            FROM dungeonmind.knowledge_publication_receipts p
            LEFT JOIN dungeonmind.knowledge_revisions r
              ON p.space_id=r.space_id AND p.published_revision_id=r.revision_id
+           LEFT JOIN dungeonmind.knowledge_prospective_publication_results b
+             ON p.space_id=b.space_id AND p.publication_id=b.publication_id
            WHERE p.space_id=%s ORDER BY p.publication_id COLLATE "C" """,
         (space,),
     ).fetchall()
@@ -46,7 +49,10 @@ def _receipts(conn: Connection[Any], space: str) -> tuple[list[str], list[str]]:
             or receipt.expected_parent_revision_id != row["parent_revision_id"]
         ):
             raise PersistenceIntegrityError("conversion publication receipt drift")
-        published.append(row["record_fingerprint"])
+        fingerprint = row["record_fingerprint"]
+        if row["result_digest"] is not None:
+            fingerprint = canonical_sha256(["prospective", fingerprint, row["result_digest"]])
+        published.append(fingerprint)
 
     deleted = []
     key = sha256_text(space)
@@ -115,8 +121,10 @@ def _audit(conn: Connection[Any], space: str, expected: str) -> ConversionAudit:
     fingerprints = {h["revision_id"]: h["record_fingerprint"] for h in headers}
     exports = []
     retained_rows = residual_rows = 0
+    mode: _Mode = "records" if records else "snapshots"
+    index = _result_index(conn, space, retired, mode)
     for step, rid in positions:
-        graph = _verified_graph(conn, space, step, rid, retired)
+        graph = _verified_graph(conn, space, step, rid, retired, index.get(rid, {}), mode)
         payload = canonical_json(graph)
         if not records and payload != canonical_json(_load_graph(conn, space, rid)):
             raise PersistenceIntegrityError("conversion snapshot mismatch")
