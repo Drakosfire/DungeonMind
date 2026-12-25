@@ -83,13 +83,18 @@ def _dependencies(
 
 
 def _verified_source(
-    conn: Connection[Any], space: str, source: RecordSourceCommand, intent: RecordPublicationIntent
+    conn: Connection[Any],
+    space: str,
+    source: RecordSourceCommand,
+    intent: RecordPublicationIntent,
+    *,
+    require_open: bool = False,
 ) -> RecordTransition:
     if intent.space_id != space:
         raise PersistenceIntegrityError("foreign source admission")
     request = source._pinned_request(intent)
     source._check(conn, request)
-    transition = _verify_transition(conn, intent)
+    transition = _verify_transition(conn, intent, require_open=require_open)
     if transition is None or _read_source(conn, intent, request, transition) is None:
         raise PermissionError("source evidence unavailable")
     return transition
@@ -102,6 +107,37 @@ class RecordPreparation:
     parent: RecordRevision
     source_intent: RecordPublicationIntent
     dependencies: AddDependencies
+
+
+def _current_record_parent(
+    conn: Connection[Any], space_id: str, expected_parent_revision_id: str | None
+) -> RecordRevision:
+    head = _read_head(conn, space_id)
+    if expected_parent_revision_id is not None and (
+        head is None or head.head_revision_id != expected_parent_revision_id
+    ):
+        raise KnowledgeStaleParentRevisionError(
+            space_id=space_id,
+            expected_parent_revision_id=expected_parent_revision_id,
+            actual_head_revision_id=head.head_revision_id if head else None,
+        )
+    if head is None:
+        raise PersistenceIntegrityError("missing record head")
+    parent, step = _header(conn, space_id, head.head_revision_id)
+    if (
+        not isinstance(parent, RecordRevision)
+        or parent.created_at != head.updated_at
+        or not conn.execute(
+            """SELECT 1 FROM dungeonmind.knowledge_graph_storage g
+               WHERE g.space_id=%s AND g.record_backed AND NOT EXISTS (
+                   SELECT FROM dungeonmind.knowledge_head_events e
+                   WHERE e.space_id=g.space_id AND e.event_id>%s
+               )""",
+            (space_id, step),
+        ).fetchone()
+    ):
+        raise PersistenceIntegrityError("invalid current record parent")
+    return parent
 
 
 def read_record_preparation(
@@ -121,6 +157,8 @@ def read_record_preparation(
     Missing IDs remain absent. The writer repeats access and dependency checks
     under lock, including collision checks for identities allocated by Core.
     """
+    if not expected_parent_revision_id:
+        raise PersistenceIntegrityError("missing preparation parent")
     lookup = AddLookup(
         space_id,
         expected_parent_revision_id,
@@ -133,27 +171,7 @@ def read_record_preparation(
         if authorize(conn, lookup) is not True:
             raise PermissionError("record preparation denied")
         transition = _verified_source(conn, space_id, source, source_intent)
-        head = _read_head(conn, space_id)
-        if head is None or head.head_revision_id != expected_parent_revision_id:
-            raise KnowledgeStaleParentRevisionError(
-                space_id=space_id,
-                expected_parent_revision_id=expected_parent_revision_id,
-                actual_head_revision_id=head.head_revision_id if head else None,
-            )
-        parent, step = _header(conn, space_id, head.head_revision_id)
-        if (
-            not isinstance(parent, RecordRevision)
-            or parent.created_at != head.updated_at
-            or not conn.execute(
-                """SELECT 1 FROM dungeonmind.knowledge_graph_storage g
-                   WHERE g.space_id=%s AND g.record_backed AND NOT EXISTS (
-                       SELECT FROM dungeonmind.knowledge_head_events e
-                       WHERE e.space_id=g.space_id AND e.event_id>%s
-                   )""",
-                (space_id, step),
-            ).fetchone()
-        ):
-            raise PersistenceIntegrityError("invalid current record parent")
+        parent = _current_record_parent(conn, space_id, expected_parent_revision_id)
         return RecordPreparation(
             parent, source_intent, _dependencies(conn, lookup, transition, None)
         )

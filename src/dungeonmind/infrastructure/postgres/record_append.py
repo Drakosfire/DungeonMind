@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from psycopg import Connection
@@ -89,17 +89,23 @@ def _publication_header(
 
 
 def _endpoints(
-    conn: Connection[Any], space: str, step: int, opening: int, closing: int
+    conn: Connection[Any],
+    space: str,
+    step: int,
+    opening: int,
+    closing: int,
+    *,
+    current: dict[tuple[str, str], Any] | None = None,
 ) -> tuple[RecordVersions, RecordVersions]:
     opened: dict[tuple[str, str], tuple[int | None, str]] = {}
     closed: dict[tuple[str, str], tuple[int | None, str]] = {}
     for row in conn.execute(
         """
-        (SELECT true AS opening, kind, record_id, position_override, body
+        (SELECT true AS opening, kind, record_id, position_override, body, end_at
          FROM dungeonmind.knowledge_record_versions
          WHERE space_id=%s AND start_at=%s LIMIT %s)
         UNION ALL
-        (SELECT false, kind, record_id, position_override, body
+        (SELECT false, kind, record_id, position_override, body, end_at
          FROM dungeonmind.knowledge_record_versions
          WHERE space_id=%s AND end_at=%s LIMIT %s)
         """,
@@ -110,6 +116,10 @@ def _endpoints(
         if key in side:
             raise PersistenceIntegrityError("duplicate record endpoint")
         side[key] = (row["position_override"], canonical_sha256(row["body"]))
+        if current is not None and row["opening"]:
+            if row["end_at"] is not None:
+                raise PersistenceIntegrityError("original record interval is no longer current")
+            current[key] = row["body"]
     return opened, closed
 
 
@@ -121,6 +131,8 @@ class RecordTransition:
     revision: RecordRevision
     opened: RecordVersions
     closed: RecordVersions
+    # Only for a scoped current read. Historical recovery must accept closed intervals.
+    current: dict[tuple[str, str], Any] | None = field(default=None, repr=False, compare=False)
 
 
 def _append_receipt(
@@ -140,7 +152,7 @@ def _append_receipt(
 
 
 def _verify_transition(
-    conn: Connection[Any], intent: RecordPublicationIntent
+    conn: Connection[Any], intent: RecordPublicationIntent, *, require_open: bool = False
 ) -> RecordTransition | None:
     row = conn.execute(
         """
@@ -175,13 +187,15 @@ def _verify_transition(
     opened: RecordVersions = {}
     closed: RecordVersions = {}
 
+    current: dict[tuple[str, str], Any] | None = {} if require_open else None
+
     def read_change(opening: int, closing: int) -> tuple[RecordVersions, RecordVersions]:
         nonlocal opened, closed
-        opened, closed = _endpoints(conn, intent.space_id, step, opening, closing)
+        opened, closed = _endpoints(conn, intent.space_id, step, opening, closing, current=current)
         return opened, closed
 
     intent.verify(receipt=receipt, revision=revision, read_change=read_change)
-    return RecordTransition(receipt, revision, opened, closed)
+    return RecordTransition(receipt, revision, opened, closed, current)
 
 
 def read_record_append(
