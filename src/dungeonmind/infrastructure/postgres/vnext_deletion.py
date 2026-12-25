@@ -1,10 +1,12 @@
 """Atomic, explicitly confirmed deletion in one owner-authorized native space."""
 
+from __future__ import annotations
+
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from psycopg import Connection, sql
 
@@ -44,6 +46,9 @@ from .vnext_sources import (
     _verify_extension_row,
 )
 
+if TYPE_CHECKING:
+    from .record_retirement import RecordDeletionParent
+
 Guard = Callable[[DeletionRequest, DeletionAction], AbstractContextManager[DeletionScope]]
 Wire = dict[str, Any]
 # Ordered child first. Never cascade or infer ownership from a name prefix.
@@ -76,7 +81,7 @@ _SPACE = (
 @dataclass(frozen=True)
 class _Plan:
     preview: Wire
-    parent: StoredKnowledgeRevision
+    parent: StoredKnowledgeRevision | RecordDeletionParent
     affected: list[str]
     rows: dict[str, int]
     protected_digest: str
@@ -401,25 +406,45 @@ def _plan(
     if head is None or head.head_revision_id != request.expected_revision_id:
         raise DeletionRefused("stale_revision")
     _check_ownership(conn, space)
-    affected = _history(conn, request, lock=lock)
-    protected_revisions = _source_proofs(conn, space, lock=lock)
+    record_mode = conn.execute(
+        "SELECT 1 FROM dungeonmind.knowledge_revisions "
+        "WHERE space_id=%s AND revision_id=%s AND graph_payload IS NULL",
+        (space, request.expected_revision_id),
+    ).fetchone()
+    tables = _SPACE
+    removed_versions = 0
+    parent: StoredKnowledgeRevision | RecordDeletionParent
+    if record_mode:
+        from .record_retirement import record_deletion_parent
+
+        parent = record_deletion_parent(conn, request, lock=lock)
+        affected = [rid for rid, _ in parent.impact.residuals]
+        removed_versions = len(parent.impact.versions)
+        tables = (*_SPACE, "knowledge_record_versions", "knowledge_graph_storage")
+    else:
+        affected = _history(conn, request, lock=lock)
+        protected_revisions = _source_proofs(conn, space, lock=lock)
+        if not world and not pdf and protected_revisions.intersection(affected):
+            raise DeletionRefused("shared_source_proof")
+        stored = _read_revision(conn, space, request.expected_revision_id)
+        if stored is None:
+            raise PersistenceIntegrityError("missing current revision")
+        parent = stored
     artifact_key = None
     pdf_size = 0
     if pdf:
         artifact, pdf_size = check_pdf(conn, request, lock=lock, host_blockers=host_blockers)
         artifact_key = sha256_text(artifact)
-    parent = _read_revision(conn, space, request.expected_revision_id)
-    if parent is None:
-        raise PersistenceIntegrityError("missing current revision")
     graph = parent.graph_payload
     if set(graph) != {"entities", "aliases", "evidence", "assertions"}:
         raise DeletionRefused("unsupported_dependency")
-    build_parsed_knowledge_revision(
-        parent.revision,
-        decoded_content=decode_native_graph_payload(
-            graph, graph_schema=parent.revision.graph_schema
-        ),
-    )
+    if isinstance(parent, StoredKnowledgeRevision):
+        build_parsed_knowledge_revision(
+            parent.revision,
+            decoded_content=decode_native_graph_payload(
+                graph, graph_schema=parent.revision.graph_schema
+            ),
+        )
     if request.expected_revision_id not in affected:
         raise DeletionRefused("unavailable")
     allocation_key = None
@@ -436,8 +461,6 @@ def _plan(
             if allocation is None or allocation.space_id != space:
                 raise PersistenceIntegrityError("world allocation identity drift")
             allocation_key = sha256_text(allocation.allocation_id)
-    elif not pdf and protected_revisions.intersection(affected):
-        raise DeletionRefused("shared_source_proof")
     sizes = conn.execute(
         """
         SELECT coalesce(sum(octet_length(body_bytes)),0) AS n
@@ -448,7 +471,9 @@ def _plan(
     if sizes is None:
         raise PersistenceIntegrityError("missing PDF inventory")
     pdf_bytes = int(sizes["n"])
-    rows, state, protected_digest = _inventory(conn, space, None if world or pdf else affected)
+    rows, state, protected_digest = _inventory(
+        conn, space, None if world or pdf else affected, tables
+    )
     if pdf:
         _, protected_digest, _ = _inventory(conn, space, None, exclude_pdf=request.target_id)
         affected = []
@@ -486,7 +511,7 @@ def _plan(
         if world
         else 1
         if pdf
-        else len(affected) + sum(rows[t] for t in _DERIVED) + 1,
+        else len(affected) + removed_versions + sum(rows[t] for t in _DERIVED) + 1,
     )
     preview = {
         "schema_version": "dm_deletion_preview_v1",
@@ -521,6 +546,8 @@ def _purge(conn: Connection[Any], plan: _Plan, *, world: bool) -> None:
 
 
 def _publish_survivors(conn: Connection[Any], request: DeletionRequest, plan: _Plan) -> str:
+    if not isinstance(plan.parent, StoredKnowledgeRevision):
+        raise DeletionRefused("unsupported_target")
     parent = plan.parent.revision
     space = request.space_id
     command = PublishKnowledgeRevisionCommand(

@@ -7,6 +7,7 @@ from typing import Any
 
 from psycopg import Connection
 
+from ...application.vnext.builder import validate_record_graph
 from ...application.vnext.deletion import DeletionRefused, survivors
 from ...application.vnext.materialization import decode_native_graph_payload
 from ...application.vnext.record_checkpoint import verify_latest_residuals
@@ -222,3 +223,44 @@ def plan_record_retirement(
     return RetirementPlan(
         space, canonical_sha256(request.wire()), tuple(sorted(seen)), tuple(residuals)
     )
+
+
+@dataclass(frozen=True)
+class RecordDeletionParent:
+    revision: KnowledgeRevision | RecordRevision
+    graph_payload: dict[str, Any]
+    impact: RetirementPlan
+
+
+def record_deletion_parent(
+    conn: Connection[Any], request: DeletionRequest, *, lock: bool
+) -> RecordDeletionParent:
+    """Use after scope, ownership and expected head checks under the normal deletion locks."""
+    if request.target_kind not in ("entity", "assertion") or not request.expected_revision_id:
+        raise DeletionRefused("unsupported_target")
+    space = request.space_id
+    if not conn.execute(
+        "SELECT 1 FROM dungeonmind.knowledge_graph_storage WHERE space_id=%s AND record_backed",
+        (space,),
+    ).fetchone():
+        raise PersistenceIntegrityError("missing record storage registration")
+    if lock:
+        # The space lock excludes new publications and intervals. Hold the
+        # existing versions and artifact parents through confirmation too.
+        conn.execute(
+            "SELECT 1 FROM dungeonmind.knowledge_revisions "
+            "WHERE space_id=%s ORDER BY revision_id FOR UPDATE",
+            (space,),
+        )
+        conn.execute(
+            "SELECT 1 FROM dungeonmind.knowledge_record_versions "
+            "WHERE space_id=%s ORDER BY kind, record_id, start_at FOR UPDATE",
+            (space,),
+        )
+    impact = plan_record_retirement(conn, request, lock_sources=lock)
+    header, step = _header(conn, space, request.expected_revision_id)
+    graph, _ = _graph_at(conn, space, step, header.revision_id, {})
+    validate_record_graph(
+        header.graph_schema, decode_native_graph_payload(graph, graph_schema=header.graph_schema)
+    )
+    return RecordDeletionParent(header, graph, impact)

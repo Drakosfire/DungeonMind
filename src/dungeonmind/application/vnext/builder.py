@@ -159,7 +159,33 @@ def _decode_records(
         raw_aliases = aliases
         raw_evidence = evidence
 
-    audience_schema = revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA
+    records = _decode_graph_records(
+        revision.graph_schema, raw_entities, raw_assertions, raw_aliases, raw_evidence
+    )
+    return _parse_revision_identity(revision), *records
+
+
+def validate_record_graph(graph_schema: str, content: DecodedKnowledgeContent) -> None:
+    """Validate a complete graph without manufacturing a snapshot revision identity."""
+    if content.graph_schema != graph_schema:
+        raise RevisionStructuralIntegrityError("Record graph schema mismatch")
+    entities, assertions, aliases, evidence = _decode_graph_records(
+        graph_schema, content.entities, content.assertions, content.aliases, content.evidence
+    )
+    _validated_records(entities=entities, assertions=assertions, aliases=aliases, evidence=evidence)
+
+
+def _decode_graph_records(
+    graph_schema: str,
+    raw_entities: Sequence[Entity],
+    raw_assertions: Sequence[Assertion | AssertionV2],
+    raw_aliases: Sequence[IdentityAlias | IdentityAliasV2],
+    raw_evidence: Sequence[EvidenceRefV3],
+) -> tuple[
+    dict[str, ParsedEntity], dict[str, ParsedAssertion],
+    dict[str, ParsedIdentityAlias], dict[str, ParsedEvidenceRef],
+]:
+    audience_schema = graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA
 
     # --- 1. Entities ---
     entities_dict: dict[str, ParsedEntity] = {}
@@ -203,8 +229,7 @@ def _decode_records(
     assertions_dict = _parse_assertion_rows(
         raw_assertions, entities_dict, evidence_dict, audience_schema=audience_schema
     )
-    identity = _parse_revision_identity(revision)
-    return identity, entities_dict, assertions_dict, aliases_dict, evidence_dict
+    return entities_dict, assertions_dict, aliases_dict, evidence_dict
 
 
 def _parse_assertion_rows(
