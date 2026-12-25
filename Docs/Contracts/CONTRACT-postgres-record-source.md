@@ -91,3 +91,26 @@ verifier. An invalid or withdrawn record admission cannot fall back. The
 returned companion establishes correspondence for a read. It grants no
 publication or retry authority. Keep the original request and intent for
 reconciliation of an interrupted write.
+
+## Using one previously admitted passage in a dependent edit
+
+For a v2 text admission, the coordinator can pass a `RecordAdmissionUse`
+to `read_record_preparation` and `RecordAddCommand`. Supply a selection
+at the edit's parent, the original source publication intent, and fresh
+authorization for this passage. Keep the source header distinct from the
+reviewed parent header. The latter is required even when the admission
+itself is the parent. The host must authorize the exact operation, endpoints
+and evidence separately. A successful proposal read grants no edit rights.
+
+Core reopens the stored request internally, verifies publication and
+membership at the parent and allows exactly the selected evidence ID.
+This repeats under the source and World locks before publication.
+The caller receives no source command, source text or permission to use
+other passages. Ordinary authored Graph edits retain their original command.
+
+After withdrawal, active use fails. Only `read_withdrawn_commit` accepts a
+separate recovery callback and the exact journaled receipt with a selection
+from before withdrawal. Recovery verifies a historical outcome without
+returning the passage or authorizing dispatch. An absent result cannot
+justify a retry against withdrawn evidence. This path cannot convert an
+original v1 admission or supply a missing journal.

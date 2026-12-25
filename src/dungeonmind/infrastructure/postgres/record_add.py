@@ -31,6 +31,7 @@ from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase
+from .record_admission import RecordAdmissionUse
 from .record_append import (
     RecordAppend,
     RecordTransition,
@@ -54,8 +55,14 @@ def _dependencies(
     lookup: AddLookup,
     source: RecordTransition,
     step: int | None,
+    admission: RecordSourceCommand | RecordAdmissionUse,
 ) -> AddDependencies:
     """Use current keys for an ordinary edit and exact historical membership for recovery."""
+
+    if isinstance(admission, RecordAdmissionUse) and lookup.evidence_ids != frozenset(
+        {admission.selection.evidence_ref_id}
+    ):
+        raise PermissionError("dependent edit must cite exactly the selected passage")
 
     def matches(kind: str, keys: frozenset[str]) -> dict[str, Any]:
         if not keys:
@@ -120,7 +127,7 @@ def read_record_preparation(
     expected_parent_revision_id: str,
     entity_ids: frozenset[str],
     evidence_ref_ids: frozenset[str],
-    source: RecordSourceCommand,
+    source: RecordSourceCommand | RecordAdmissionUse,
     source_intent: RecordPublicationIntent,
     authorize: Callable[[Connection[Any], AddLookup], bool],
 ) -> RecordPreparation:
@@ -143,10 +150,15 @@ def read_record_preparation(
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         if authorize(conn, lookup) is not True:
             raise PermissionError("record preparation denied")
-        transition = _verified_source(conn, space_id, source, source_intent)
+        if isinstance(source, RecordAdmissionUse):
+            transition = source._transition(
+                conn, space_id, expected_parent_revision_id, source_intent
+            )
+        else:
+            transition = _verified_source(conn, space_id, source, source_intent)
         parent = _current_record_parent(conn, space_id, expected_parent_revision_id)
         return RecordPreparation(
-            parent, source_intent, _dependencies(conn, lookup, transition, None)
+            parent, source_intent, _dependencies(conn, lookup, transition, None, source)
         )
 
 
@@ -199,7 +211,7 @@ class RecordAddCommand:
     publication_id: str
     domain_contract: DomainContractDescriptor
     semantic_profile: SemanticProfileDescriptorV2
-    source: RecordSourceCommand
+    source: RecordSourceCommand | RecordAdmissionUse
     source_intent: RecordPublicationIntent
     authorize: Callable[[Connection[Any], _Contribution], bool]
     # When a coordinator has reviewed a record parent, bind the complete
@@ -215,7 +227,15 @@ class RecordAddCommand:
 
     def _plan(self, conn: Connection[Any]) -> RecordAdd:
         contribution = self._authorized_contribution(conn)
-        source = _verified_source(conn, contribution.space_id, self.source, self.source_intent)
+        if isinstance(self.source, RecordAdmissionUse):
+            source = self.source._transition(
+                conn,
+                contribution.space_id,
+                self.publication.expected_parent_revision_id,
+                self.source_intent,
+            )
+        else:
+            source = _verified_source(conn, contribution.space_id, self.source, self.source_intent)
         return self._plan_against(conn, contribution, source)
 
     def _plan_against(
@@ -224,6 +244,11 @@ class RecordAddCommand:
         space = contribution.space_id
         rid = self.publication.expected_parent_revision_id
         parent, step = _header(conn, space, rid)
+        if (
+            isinstance(self.source, RecordAdmissionUse)
+            and self.expected_parent_header_sha256 is None
+        ):
+            raise PersistenceIntegrityError("dependent edit requires a reviewed parent header")
         if self.expected_parent_header_sha256 is not None and (
             not isinstance(parent, RecordRevision)
             or parent.header_sha256 != self.expected_parent_header_sha256
@@ -241,7 +266,7 @@ class RecordAddCommand:
             publication_id=self.publication_id,
             domain_contract=self.domain_contract,
             semantic_profile=self.semantic_profile,
-            read=lambda lookup: _dependencies(conn, lookup, source, historical),
+            read=lambda lookup: _dependencies(conn, lookup, source, historical, self.source),
         )
 
     def _pinned_plan(self, conn: Connection[Any], intent: RecordPublicationIntent) -> RecordAdd:
@@ -320,15 +345,24 @@ class RecordAddCommand:
             pin = self.source_intent
             if pin.space_id != contribution.space_id:
                 raise PersistenceIntegrityError("foreign source admission")
-            request = self.source._pinned_request(pin)
-            self.source._check(conn, request)
-            source = _verify_transition(conn, pin)
-            if source is None:
-                raise PersistenceIntegrityError("missing source publication")
-            # None from _read_source is meaningful only after the transition,
-            # original receipt, bytes and span proofs have all been checked.
-            if _read_source(conn, pin, request, source, expected_receipt=receipt) is not None:
-                raise PermissionError("source is still active")
+            if isinstance(self.source, RecordAdmissionUse):
+                source = self.source._transition(
+                    conn,
+                    contribution.space_id,
+                    self.publication.expected_parent_revision_id,
+                    pin,
+                    withdrawn_receipt=receipt,
+                )
+            else:
+                request = self.source._pinned_request(pin)
+                self.source._check(conn, request)
+                source = _verify_transition(conn, pin)
+                if source is None:
+                    raise PersistenceIntegrityError("missing source publication")
+                # None from _read_source is meaningful only after the transition,
+                # original receipt, bytes and span proofs have all been checked.
+                if _read_source(conn, pin, request, source, expected_receipt=receipt) is not None:
+                    raise PermissionError("source is still active")
             row = conn.execute(
                 """SELECT source_authority_epoch
                    FROM dungeonmind.knowledge_native_source_withdrawals
@@ -337,6 +371,10 @@ class RecordAddCommand:
             ).fetchone()
             if row is None or row["source_authority_epoch"] <= receipt.source_authority_epoch:
                 raise PersistenceIntegrityError("invalid source withdrawal epoch")
+            if isinstance(self.source, RecordAdmissionUse) and (
+                self.source.selection.source_epoch >= row["source_authority_epoch"]
+            ):
+                raise PersistenceIntegrityError("passage was not admitted before withdrawal")
             plan = self._plan_against(conn, contribution, source)
             intent = RecordPublicationIntent.from_plan(self.publication_id, plan.revision)
             stored = _verify_transition(conn, intent)
