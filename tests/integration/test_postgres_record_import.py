@@ -1,8 +1,10 @@
 """Offline imports and fresh-transaction audits of immutable history."""
 
 from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 
 import pytest
+from psycopg import errors, sql
 
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import record_import as records
@@ -100,7 +102,7 @@ def test_stale_and_partial_imports_fail_without_overwriting_durable_rows(pg):
             "DELETE FROM dungeonmind.knowledge_record_versions WHERE end_at IS NOT NULL"
         ).rowcount == 1
     damaged = _rows(db)
-    with pytest.raises(PersistenceIntegrityError, match="stored historical canonical export"):
+    with pytest.raises(PersistenceIntegrityError, match="record_fingerprint drift"):
         records.verify_record_import(db, **pin)
     with pytest.raises(PersistenceIntegrityError, match="differ from rehearsal"):
         records.import_record_history(db, **pin)
@@ -124,3 +126,71 @@ def test_reimport_after_permanent_deletion_verifies_gap_without_resurrection(pg)
     assert report == records.verify_record_import(db, **pin) == HistoryRehearsal(2, 1, 6, 6)
     assert all(row["record_id"] != "ent:bob" for row in _rows(db))
     assert repo.get_revision(SPACE, retired.revision.revision_id) is None
+    assert (
+        records.read_imported_revision(db, space_id=SPACE, revision_id=retired.revision.revision_id)
+        is None
+    )
+
+
+def test_original_revision_verified_with_snapshot_column_denied(pg):
+    db = pg.database
+    repo = PostgresKnowledgeRevisionRepository(db)
+    graph = genesis_command().graph_payload
+    graph["entities"].append({"schema_version": "dm_entity_v1", "entity_id": "ent:00"})
+    original = _publish(repo, graph)
+    graph["entities"].reverse()
+    graph["assertions"][0]["value"]["value"] = "changed"
+    latest = _publish(repo, graph)
+    records.import_record_history(db, **_pin(repo))
+    other = "space:other"
+    repo.publish_revision(genesis_command().model_copy(update={"space_id": other}))
+    assert (
+        records.read_imported_revision(
+            db, space_id=other, revision_id=original.revision.revision_id
+        )
+        is None
+    )
+    with db.connect() as conn, conn.transaction(force_rollback=True):
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        role = sql.Identifier(f"export_{uuid4().hex}")
+        conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(role))
+        conn.execute(
+            sql.SQL("""
+            GRANT USAGE ON SCHEMA dungeonmind TO {role};
+            GRANT SELECT (space_id, revision_id, parent_revision_id, created_at, graph_schema,
+                graph_payload_sha256, schema_version, record_fingerprint, revision_payload,
+                retired_payload_sha256) ON dungeonmind.knowledge_revisions TO {role};
+            GRANT SELECT ON dungeonmind.knowledge_head_events,
+                dungeonmind.knowledge_record_versions TO {role};
+            SET LOCAL ROLE {role}
+        """).format(role=role)
+        )
+        with pytest.raises(errors.InsufficientPrivilege), conn.transaction():
+            conn.execute("SELECT graph_payload FROM dungeonmind.knowledge_revisions LIMIT 0")
+        for stored in (original, latest):
+            result = records._read_imported_revision(conn, SPACE, stored.revision.revision_id)
+            assert result[0] == stored
+            assert result[0]._payload_json == stored._payload_json
+            assert result[1] == 4
+
+
+@pytest.mark.parametrize(
+    ("statement", "error"),
+    [
+        ("UPDATE dungeonmind.knowledge_head_events SET event_kind='rollback'", "event"),
+        ("UPDATE dungeonmind.knowledge_revisions SET record_fingerprint='bad'", "fingerprint"),
+        ("DELETE FROM dungeonmind.knowledge_record_versions WHERE kind='evidence'", "fingerprint"),
+        ("UPDATE dungeonmind.knowledge_revisions SET graph_payload_sha256='bad'", "payload hash"),
+    ],
+)
+def test_exact_imported_read_rejects_corruption_without_snapshot_fallback(pg, statement, error):
+    db = pg.database
+    repo = PostgresKnowledgeRevisionRepository(db)
+    original = repo.publish_revision(genesis_command())
+    records.import_record_history(db, **_pin(repo))
+    rid = original.revision.revision_id
+    assert records.read_imported_revision(db, space_id=SPACE, revision_id=rid) == original
+    with db.transaction() as conn:
+        conn.execute(statement)
+    with pytest.raises(PersistenceIntegrityError, match=error):
+        records.read_imported_revision(db, space_id=SPACE, revision_id=rid)

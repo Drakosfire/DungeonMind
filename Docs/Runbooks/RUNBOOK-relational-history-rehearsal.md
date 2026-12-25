@@ -113,3 +113,19 @@ transaction. Both functions are in dungeonmind.infrastructure.postgres.record_im
 These operations do not grant read authority, switch writers or remove the
 original snapshots. A later snapshot edit can make staged records stale.
 Complete the audit on the pinned copy before allowing any other work there.
+
+## Prove a retained revision is readable without the old snapshot column
+
+On the isolated import, call `read_imported_revision(database, space_id=space,
+revision_id=revision)` from the record_import module. The read-only transaction
+selects the exact retained header and publication event, reconstructs records
+at that position, then verifies the original revision ID, canonical graph hash
+and envelope fingerprint. Missing or retired revisions return no result.
+An invalid event or conflicting payload raises an integrity error. There is
+no fallback to the old snapshot or to a different revision.
+
+The full audit also compares this result against the original snapshot.
+The integration test exercises reconstruction with SELECT on the snapshot
+column denied. The test role is temporary. Do not grant staging access to
+runtime roles. This full export performs work proportional to graph size
+and does not provide a scoped interaction read.

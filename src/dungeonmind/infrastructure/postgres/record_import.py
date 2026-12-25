@@ -6,12 +6,13 @@ from typing import Any
 
 from psycopg import Connection
 
-from ...domain.canonical import canonical_json, sha256_text
+from ...application.vnext.records import StoredKnowledgeRevision
+from ...domain.canonical import sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .relational_history import _KEYS, HistoryRehearsal, _lineage, _rehearse
 from .vnext_deletion import _load_graph
-from .vnext_knowledge import _read_head, _read_revision, _read_revision_header
+from .vnext_knowledge import _read_head, _read_revision, _read_revision_header, _reconstruct
 
 
 def _require_head(conn: Connection[Any], space_id: str, expected: str) -> None:
@@ -93,6 +94,43 @@ def _export_import(conn: Connection[Any], space_id: str, step: int) -> dict[str,
     return graph
 
 
+def _read_imported_revision(
+    conn: Connection[Any], space_id: str, revision_id: str
+) -> tuple[StoredKnowledgeRevision, int] | None:
+    # Resolve only the pinned publication. A missing event for a retained
+    # header indicates damage, not an absent revision.
+    row = conn.execute(
+        """
+        SELECT r.space_id, r.revision_id, r.parent_revision_id, r.created_at, r.graph_schema,
+               r.graph_payload_sha256, r.schema_version, r.record_fingerprint, r.revision_payload,
+               e.event_id, e.event_kind, e.previous_revision_id
+        FROM dungeonmind.knowledge_revisions r
+        LEFT JOIN dungeonmind.knowledge_head_events e
+          ON e.space_id=r.space_id AND e.target_revision_id=r.revision_id
+        WHERE r.space_id=%s AND r.revision_id=%s AND r.retired_payload_sha256 IS NULL
+        """,
+        (space_id, revision_id),
+    ).fetchone()
+    if row is None:
+        return None
+    if row["event_kind"] != "publish" or row["previous_revision_id"] != row["parent_revision_id"]:
+        raise PersistenceIntegrityError("invalid imported revision event")
+    graph = _export_import(conn, space_id, row["event_id"])
+    # Preserve original v1 verification, including the full canonical digest
+    # and the envelope fingerprint. This is deliberately a full export.
+    return _reconstruct({**row, "graph_payload": graph}), sum(map(len, graph.values()))
+
+
+def read_imported_revision(
+    database: PostgresDatabase, *, space_id: str, revision_id: str
+) -> StoredKnowledgeRevision | None:
+    """Offline compatibility check for one exact v1 revision without snapshot access."""
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        result = _read_imported_revision(conn, space_id, revision_id)
+        return None if result is None else result[0]
+
+
 def verify_record_import(
     database: PostgresDatabase, *, space_id: str, expected_head_revision_id: str
 ) -> HistoryRehearsal:
@@ -103,7 +141,6 @@ def verify_record_import(
         positions = _lineage(conn, space_id)
         total = retired = 0
         for step, rid in positions:
-            graph = _export_import(conn, space_id, step)
             original = _read_revision(conn, space_id, rid)
             if original is None:
                 if step == positions[-1][0] or not _read_revision_header(
@@ -111,13 +148,14 @@ def verify_record_import(
                 ):
                     raise PersistenceIntegrityError("unavailable revision or retired head")
                 _load_graph(conn, space_id, rid)
-                if any(graph.values()):
+                if any(_export_import(conn, space_id, step).values()):
                     raise PersistenceIntegrityError("stored record spans retired history")
                 retired += 1
             else:
-                if canonical_json(graph) != original._payload_json:
+                imported = _read_imported_revision(conn, space_id, rid)
+                if imported is None or imported[0] != original:
                     raise PersistenceIntegrityError("stored historical canonical export mismatch")
-                total += sum(map(len, graph.values()))
+                total += imported[1]
         count = conn.execute(
             "SELECT count(*) AS n FROM dungeonmind.knowledge_record_versions WHERE space_id=%s",
             (space_id,),
