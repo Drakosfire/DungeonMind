@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +22,7 @@ from dungeonmind.application.vnext.builder import (
 )
 from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
+from dungeonmind.application.vnext.record_add import RecordAdd, RecordLinkAdmissionDenied
 from dungeonmind.application.vnext.records import ParsedAssertion, ParsedEntityRefValue
 from dungeonmind.contracts.vnext.domain import (
     Assertion,
@@ -134,8 +136,15 @@ def _candidate_facts(
 _Projection = ProjectionRequest | ProjectionRequestV2
 
 
+@contextmanager
+def _read_snapshot(database: PostgresDatabase) -> Iterator[Connection[Any]]:
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        yield conn
+
+
 def _admitted_candidates(
-    database: PostgresDatabase,
+    transaction: AbstractContextManager[Connection[Any]],
     *,
     select: Callable[[Connection[Any], str], list[dict[str, Any]]],
     authorize: Callable[[Connection[Any], _Projection], bool],
@@ -158,8 +167,7 @@ def _admitted_candidates(
         raise ValueError("selection requires an assertion-local policy")
     if not callable(source_projection):
         raise ValueError("source projection required")
-    with database.transaction() as conn:
-        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    with transaction as conn:
         if authorize(conn, projection.model_copy(deep=True)) is not True:
             raise PermissionError("record selection denied")
         head = _read_record_head(conn, projection.space_id, projection.revision_id)
@@ -206,7 +214,7 @@ def read_visible_record_literal(
     if any(not isinstance(x, str) or not x.strip() or x != x.strip() for x in (predicate, value)):
         raise ValueError("expected a predicate and trimmed literal")
     head, claims = _admitted_candidates(
-        database,
+        _read_snapshot(database),
         select=lambda conn, space: _literal_candidates(conn, space, predicate, value),
         authorize=lambda conn, projection: authorize(conn, predicate, value, projection),
         request=request,
@@ -230,11 +238,34 @@ def read_visible_record_endpoints(
     authorize: Callable[[Connection[Any], frozenset[str], _Projection], bool],
 ) -> VisibleRecordEndpoints:
     """Return only requested visible IDs and admitted links wholly inside the selection."""
+    return _selected_endpoints(
+        _read_snapshot(database),
+        entity_ids=entity_ids,
+        request=request,
+        domain_contract=domain_contract,
+        semantic_profile=semantic_profile,
+        domain_policy=domain_policy,
+        source_projection=source_projection,
+        authorize=authorize,
+    )
+
+
+def _selected_endpoints(
+    transaction: AbstractContextManager[Connection[Any]],
+    *,
+    entity_ids: frozenset[str],
+    request: _Projection,
+    domain_contract: DomainContractDescriptor,
+    semantic_profile: SemanticProfileDescriptorV2,
+    domain_policy: DomainAdmissionPolicy,
+    source_projection: NativeSourceReadProjection,
+    authorize: Callable[[Connection[Any], frozenset[str], _Projection], bool],
+) -> VisibleRecordEndpoints:
     ids = frozenset(entity_ids)
     if not ids or any(not isinstance(x, str) or not x.strip() for x in ids):
         raise ValueError("expected pinned endpoint selection")
     head, claims = _admitted_candidates(
-        database,
+        transaction,
         select=lambda conn, space: _incident_assertions(conn, space, ids),
         authorize=lambda conn, projection: authorize(conn, ids, projection),
         request=request,
@@ -260,3 +291,48 @@ def read_visible_record_endpoints(
                         )
                     )
     return VisibleRecordEndpoints(head, frozenset(visible), tuple(links))
+
+
+@dataclass(frozen=True, slots=True)
+class RecordLinkAdmission:
+    """Host scope and duplicate policy for a single new directed relationship."""
+
+    request: _Projection
+    domain_policy: DomainAdmissionPolicy
+    source_projection: NativeSourceReadProjection
+    authorize: Callable[[Connection[Any], frozenset[str], _Projection], bool]
+    allow_links: Callable[[tuple[DirectedRecordLink, ...]], bool]
+
+    def check_locked(
+        self,
+        conn: Connection[Any],
+        plan: RecordAdd,
+        domain: DomainContractDescriptor,
+        profile: SemanticProfileDescriptorV2,
+    ) -> None:
+        """Only called for an absent publication under the epoch and space locks."""
+        revision = plan.revision
+        if (
+            self.request.space_id != revision.space_id
+            or self.request.revision_id != revision.parent_revision_id
+            or len(plan.rows) != 1
+            or plan.rows[0][0] != "assertions"
+        ):
+            raise ValueError("expected one link at the reviewed parent")
+        model = AssertionV2 if revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA else Assertion
+        claim = model.model_validate_json(plan.rows[0][2])
+        if not isinstance(claim.value, EntityRefValue):
+            raise ValueError("expected a directed link")
+        ids = frozenset((claim.subject_entity_id, claim.value.entity_id))
+        selected = _selected_endpoints(
+            nullcontext(conn),
+            entity_ids=ids,
+            request=self.request,
+            domain_contract=domain,
+            semantic_profile=profile,
+            domain_policy=self.domain_policy,
+            source_projection=self.source_projection,
+            authorize=self.authorize,
+        )
+        if selected.entity_ids != ids or self.allow_links(selected.links) is not True:
+            raise RecordLinkAdmissionDenied("record link no longer admitted")

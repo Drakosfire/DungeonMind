@@ -136,3 +136,26 @@ The result describes a pinned view. Compare directed links using the
 host's predicate presentation rules. Repeat the binding and authority
 checks before saving. This read does not prove a prior commit or authorize
 a new one.
+
+### Link admission during publication
+
+For a reviewed link that requires two currently visible endpoints, pass
+`RecordLinkAdmission` on the internal `RecordAddCommand`. Supply the exact
+parent projection, domain and source policies, an actor and binding check
+for that selection, and a rule for existing directed links. The host owns
+predicate presentation and duplicate policy. Other creation commands
+retain their existing authorization contract.
+
+Core selects the endpoints from the single planned assertion under the
+native epoch and World locks. It applies the same admission rules as the
+current endpoint reader in the publication transaction. A hidden endpoint,
+denied selection, mismatched projection or rejected link set prevents
+insertion. Only an explicit positive decision permits the new link.
+A missing visible endpoint or refused link set raises
+`RecordLinkAdmissionDenied` without identifying which condition failed.
+A failure of the actor or binding check remains an access error.
+
+A verified prior publication can be reconciled without applying the
+new-link check to its own edge. Change and source authorization still
+apply. A historical proof alone gives no permission to display the edge
+or to create another link.
