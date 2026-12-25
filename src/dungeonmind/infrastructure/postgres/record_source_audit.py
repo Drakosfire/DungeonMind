@@ -95,8 +95,8 @@ def _audit_extension(
     transition: RecordTransition,
     step: int,
     row: dict[str, Any],
-) -> None:
-    """Every original admission is also independently audited by the inventory."""
+) -> RecordExtensionReceipt | None:
+    """The caller must independently verify the original admission."""
     space = intent.space_id
     root_id = row["original_admission_id"]
     stored = conn.execute(
@@ -141,7 +141,7 @@ def _audit_extension(
     except ValueError as exc:
         raise PersistenceIntegrityError("invalid extension evidence") from exc
     # A withdrawn result has no readable bindings but the introduction remains protected.
-    verify_record_extension(
+    return verify_record_extension(
         intent=intent,
         revision=transition.revision,
         publication=transition.receipt,
