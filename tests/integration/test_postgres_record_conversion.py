@@ -2,6 +2,7 @@
 
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ from dungeonmind.application.vnext.native_source_access import (
 from dungeonmind.domain.canonical import canonical_json
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import record_conversion as transition
+from dungeonmind.infrastructure.postgres.database import PostgresDatabase
 from dungeonmind.infrastructure.postgres.record_import import (
     import_record_history,
     verify_record_import,
@@ -388,3 +390,32 @@ def test_borrowed_transaction_keeps_its_role_and_needs_stable_record_reads(copy_
     transition.convert_record_history(copy_db, **pin)
     with pytest.raises(PersistenceIntegrityError, match="stable snapshot"):
         borrowed.get_revision(SPACE, rid)
+
+
+def test_owned_read_cannot_bypass_a_host_transaction_guard(copy_db):
+    repo = PostgresKnowledgeRevisionRepository(copy_db)
+    rid = repo.publish_revision(genesis_command()).revision.revision_id
+
+    class Guarded(PostgresDatabase):
+        @contextmanager
+        def transaction(self):
+            with super().transaction() as conn:
+                assert conn.execute("SELECT current_user AS actor").fetchone()["actor"]
+                yield conn
+                raise PermissionError("host denied read")
+
+    guarded = PostgresKnowledgeRevisionRepository(Guarded(copy_db._database_url))
+
+    def denied():
+        with pytest.raises(PermissionError, match="host denied read"):
+            guarded.get_revision(SPACE, rid)
+        with pytest.raises(PermissionError, match="host denied read"):
+            guarded.get_revision_for_native_read(SPACE, rid)
+        with pytest.raises(PermissionError, match="host denied read"):
+            guarded.get_head_revision_for_native_read(SPACE)
+
+    denied()
+    pin = _pin(repo)
+    import_record_history(copy_db, **pin)
+    transition.convert_record_history(copy_db, **pin)
+    denied()

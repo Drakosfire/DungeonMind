@@ -104,6 +104,7 @@ class PostgresDatabase:
         if not database_url:
             raise ValueError("database_url must be a non-empty PostgreSQL DSN")
         self._database_url = database_url
+        self._revision_read: ContextVar[bool] = ContextVar("revision_read", default=False)
         self._read_session: ContextVar[_ScopedReadTransactions | None] = ContextVar(
             "postgres_read_session", default=None
         )
@@ -119,24 +120,27 @@ class PostgresDatabase:
     @contextmanager
     def transaction(self) -> Iterator[Connection[Any]]:
         try:
-            with self.connect() as conn, conn.transaction():
-                yield conn
+            with self.connect() as conn:
+                if self._revision_read.get():
+                    # Consume the request once. Nested work owns its own connection.
+                    self._revision_read.set(False)
+                    conn.read_only = True
+                    conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+                with conn.transaction():
+                    yield conn
         except Exception as exc:
             _map_driver_error(exc)
             raise
 
     @contextmanager
     def _revision_snapshot(self) -> Iterator[Connection[Any]]:
-        """Choose isolation before beginning an owned, possibly multi-query revision read."""
+        """Keep host transaction guards and choose isolation before the first statement."""
+        token = self._revision_read.set(True)
         try:
-            with self.connect() as conn:
-                conn.read_only = True
-                conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
-                with conn.transaction():
-                    yield conn
-        except Exception as exc:
-            _map_driver_error(exc)
-            raise
+            with self.transaction() as conn:
+                yield conn
+        finally:
+            self._revision_read.reset(token)
 
     @contextmanager
     def _new_read_scope(self) -> Iterator[_ScopedReadTransactions]:
