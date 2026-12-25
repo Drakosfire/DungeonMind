@@ -253,3 +253,18 @@ Both converted and record admissions are supported.
 
 Existing snapshot APIs and governed contributions retain their own contracts.
 This internal command does not select the live writer or activate a World.
+
+### Selecting an existing extension for a later statement
+
+After independently admitting the selected evidence, call
+`read_record_extension_passage` with its authorized source identity,
+body digest, extension ID, retained revision and current authority epoch.
+The reader follows that exact publication to the original admission. It
+verifies both receipts and requires the evidence introduced by the extension
+to remain present at the selected revision. Missing or damaged records fail
+closed. After withdrawal, a historical pin cannot restore source access.
+
+A converted extension retains its original snapshot proof. For an extension
+published on record storage, the returned intent identifies the extension
+and its receipt binds the original admission. This is a provenance read.
+It does not replay the extension or authorize a dependent edit.
