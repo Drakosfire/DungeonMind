@@ -91,11 +91,12 @@ def _candidate_facts(
     *,
     audience: bool,
     event: int | None = None,
+    extra_evidence: frozenset[str] = frozenset(),
 ) -> _Facts:
     model = AssertionV2 if audience else Assertion
     claims = []
     entities = set()
-    refs = set()
+    refs = set(extra_evidence)
     for row in rows:
         claim = model.model_validate(row["body"])
         if claim.assertion_id != row["record_id"]:

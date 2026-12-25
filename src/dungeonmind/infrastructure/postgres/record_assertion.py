@@ -21,7 +21,9 @@ from dungeonmind.application.vnext.native_source_access import (
     _AssertionSupportMembership,
 )
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
+from dungeonmind.application.vnext.record_revision import RecordRevision
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor, SemanticProfileDescriptorV2
+from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
 from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
@@ -94,33 +96,13 @@ def open_record_assertion_if_active(
     with _read_snapshot(database) as conn:
         if authorize(conn, space_id, revision_id, assertion_id) is not True:
             raise PermissionError("record assertion access denied")
-        row = conn.execute(
-            """SELECT schema_version, graph_payload IS NOT NULL AS has_snapshot
-               FROM dungeonmind.knowledge_revisions
-               WHERE space_id=%s AND revision_id=%s AND retired_payload_sha256 IS NULL""",
-            (space_id, revision_id),
-        ).fetchone()
-        if row is None:
-            raise KnowledgeReadContextIntegrityError("missing retained graph revision")
-        if row["has_snapshot"]:
-            if row["schema_version"] != "dm_knowledge_revision_v1":
-                raise PersistenceIntegrityError("unexpected snapshot revision")
+        selection = _retained_selection(conn, space_id, revision_id, project, source_projection)
+        if selection is None:
             yield None
             return
-        _registered_header(conn, space_id, None)
-        revision, event = _header(conn, space_id, revision_id)
-        pin = _record_metadata(conn, revision)
-        projection = project(pin)
+        revision, event, pin, projection = selection
         request = projection.request
         audience = isinstance(request, ProjectionRequestV2)
-        schema = NATIVE_AUDIENCE_GRAPH_SCHEMA if audience else NATIVE_VNEXT_GRAPH_SCHEMA
-        if (request.space_id, request.revision_id, schema) != (
-            space_id,
-            revision_id,
-            pin.graph_schema,
-        ):
-            raise PersistenceIntegrityError("record assertion projection mismatch")
-        _require_local_policy(projection.domain_policy, source_projection)
         rows = conn.execute(
             """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
                WHERE space_id=%s AND kind='assertions' AND record_id=%s
@@ -166,3 +148,40 @@ def open_record_assertion_if_active(
                 source_annotation_schemas=frozenset(domain.source_annotation_schemas),
             ),
         )
+
+
+def _retained_selection(
+    conn: Connection[Any],
+    space_id: str,
+    revision_id: str,
+    project: Callable[[RecordHead], RecordAssertionProjection],
+    source_projection: NativeSourceReadProjection,
+) -> tuple[KnowledgeRevision | RecordRevision, int, RecordHead, RecordAssertionProjection] | None:
+    """After the caller authorizes the selected IDs, resolve the exact publication."""
+    row = conn.execute(
+        """SELECT schema_version, graph_payload IS NOT NULL AS has_snapshot
+           FROM dungeonmind.knowledge_revisions
+           WHERE space_id=%s AND revision_id=%s AND retired_payload_sha256 IS NULL""",
+        (space_id, revision_id),
+    ).fetchone()
+    if row is None:
+        raise KnowledgeReadContextIntegrityError("missing retained graph revision")
+    if row["has_snapshot"]:
+        if row["schema_version"] != "dm_knowledge_revision_v1":
+            raise PersistenceIntegrityError("unexpected snapshot revision")
+        return None
+    _registered_header(conn, space_id, None)
+    revision, event = _header(conn, space_id, revision_id)
+    pin = _record_metadata(conn, revision)
+    projection = project(pin)
+    request = projection.request
+    audience = isinstance(request, ProjectionRequestV2)
+    schema = NATIVE_AUDIENCE_GRAPH_SCHEMA if audience else NATIVE_VNEXT_GRAPH_SCHEMA
+    if (request.space_id, request.revision_id, schema) != (
+        space_id,
+        revision_id,
+        pin.graph_schema,
+    ):
+        raise PersistenceIntegrityError("record assertion projection mismatch")
+    _require_local_policy(projection.domain_policy, source_projection)
+    return revision, event, pin, projection
