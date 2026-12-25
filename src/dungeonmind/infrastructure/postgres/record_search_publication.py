@@ -9,6 +9,7 @@ from ...application.vnext.record_publication import RecordPublicationIntent
 from ...application.vnext.record_revision import RecordRevision
 from ...application.vnext.search import SearchHit
 from ...contracts.vnext.prospective import KnowledgeProspectivePublicationResult
+from ...contracts.vnext.publication import KnowledgePublicationReceiptV2
 from ...domain.errors import PersistenceIntegrityError
 from .database import _ScopedReadTransactions
 from .record_append import _header, _verify_transition
@@ -38,6 +39,17 @@ def _publication(
     event: int,
     publication: str,
 ) -> KnowledgeProspectivePublicationResult | None:
+    checked = _checked_allocation(conn, space, event, publication)
+    return None if checked is None else checked[0]
+
+
+def _checked_allocation(
+    conn: Connection[Any],
+    space: str,
+    event: int,
+    publication: str,
+) -> tuple[KnowledgeProspectivePublicationResult, KnowledgePublicationReceiptV2 | None] | None:
+    """Retain the verified native receipt alongside the result, if record-authored."""
     row = conn.execute(
         """SELECT p.published_revision_id,r.conversion_sha256,r.publication_id AS companion
            FROM dungeonmind.knowledge_publication_receipts p
@@ -71,11 +83,12 @@ def _publication(
             or result.prospective_request_sha256 != child.command_sha256
         ):
             raise PersistenceIntegrityError("search publication bindings differ from append")
-    elif row["conversion_sha256"] != _legacy_proof(
+        return result, stored.receipt
+    if row["conversion_sha256"] != _legacy_proof(
         conn, child, result, _result_bodies(conn, result, step)
     ):
         raise PersistenceIntegrityError("search publication conversion proof mismatch")
-    return result
+    return result, None
 
 
 def _publication_reader(
