@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from psycopg import Connection
+from psycopg import Connection, sql
 
 from dungeonmind.application.vnext.deletion import DeletionRefused
 from dungeonmind.application.vnext.native_source_admission import allocate_native_source_id
@@ -12,7 +12,12 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 
 
 def check_pdf(
-    conn: Connection[Any], request: DeletionRequest, *, lock: bool, host_blockers: dict[str, int]
+    conn: Connection[Any],
+    request: DeletionRequest,
+    *,
+    lock: bool,
+    host_blockers: dict[str, int],
+    record_backed: bool,
 ) -> tuple[str, int]:
     """Match list_public_native_pdf_revisions and verify the exact immutable body."""
     row = conn.execute(
@@ -58,24 +63,12 @@ def check_pdf(
         raise DeletionRefused("stale_pdf")
     if artifact.foreign_refs:
         raise DeletionRefused("shared_source_bytes")
-    _check_dependents(conn, request, artifact.source_artifact_id, host_blockers)
+    _check_dependents(conn, request, artifact.source_artifact_id, host_blockers, record_backed)
     return artifact.source_artifact_id, row["n"]
 
 
-def _check_dependents(
-    conn: Connection[Any], request: DeletionRequest, artifact: str, host_blockers: dict[str, int]
-) -> None:
-    # Count identities once across all snapshots, including residual records.
-    # A registered region is evidence even before a fact is published.
-    row = conn.execute(
-        """
-        WITH citations AS (
-            SELECT admission_id FROM dungeonmind.knowledge_native_source_admissions
-            WHERE space_id=%(space)s AND (
-                origin->>'revision_id'=%(revision)s OR origin->>'object_id'=%(artifact)s
-                OR source_artifact->'foreign_refs' ?| ARRAY[%(revision)s,%(artifact)s]
-            )
-        ), refs AS (
+_SNAPSHOT_REFS = sql.SQL("""
+        refs AS (
             SELECT r.revision_id, e->>'evidence_ref_id' AS evidence_id
             FROM dungeonmind.knowledge_revisions r
             CROSS JOIN LATERAL jsonb_array_elements(r.graph_payload->'evidence') e
@@ -97,6 +90,51 @@ def _check_dependents(
                 FROM jsonb_array_elements(r.graph_payload->'aliases') v
             ) a WHERE a.ids ? ref.evidence_id
         )
+""")
+
+# An interval can cover several graph revisions. Count only claims and
+# aliases that coexisted with matching evidence at the same publication.
+_RECORD_REFS = sql.SQL("""
+    refs AS (
+        SELECT e.target_revision_id AS revision_id, e.event_id, v.record_id AS evidence_id
+        FROM dungeonmind.knowledge_record_versions v
+        JOIN dungeonmind.knowledge_head_events e
+          ON e.space_id=v.space_id AND e.event_kind='publish'
+         AND e.event_id>=v.start_at AND (v.end_at IS NULL OR e.event_id<v.end_at)
+        WHERE v.space_id=%(space)s AND v.kind='evidence' AND (
+            v.body->>'source_revision_id'=%(revision)s
+            OR v.body->>'source_artifact_id'=%(artifact)s
+            OR strpos(v.body->>'source_locator',%(revision)s)>0
+        )
+    ), graph_citations AS (
+        SELECT 1 FROM refs ref
+        JOIN dungeonmind.knowledge_record_versions v
+          ON v.space_id=%(space)s AND ref.event_id>=v.start_at
+         AND (v.end_at IS NULL OR ref.event_id<v.end_at)
+        WHERE (v.kind='assertions' AND v.body->'metadata'->'evidence_ref_ids' ? ref.evidence_id)
+           OR (v.kind='aliases' AND v.body->'evidence_ref_ids' ? ref.evidence_id)
+    )
+""")
+
+
+def _check_dependents(
+    conn: Connection[Any],
+    request: DeletionRequest,
+    artifact: str,
+    host_blockers: dict[str, int],
+    record_backed: bool,
+) -> None:
+    # Count identities across all positions, including residual records.
+    # A registered region is evidence even before a fact is published.
+    row = conn.execute(
+        sql.SQL("""
+        WITH citations AS (
+            SELECT admission_id FROM dungeonmind.knowledge_native_source_admissions
+            WHERE space_id=%(space)s AND (
+                origin->>'revision_id'=%(revision)s OR origin->>'object_id'=%(artifact)s
+                OR source_artifact->'foreign_refs' ?| ARRAY[%(revision)s,%(artifact)s]
+            )
+        ), {graph_refs}
         SELECT (SELECT count(*) FROM citations) + (SELECT count(*) FROM graph_citations)
                 AS dependent_citations,
             (SELECT count(DISTINCT revision_id) FROM refs) AS dependent_revisions,
@@ -106,7 +144,7 @@ def _check_dependents(
                 p.published_revision_id IN (SELECT revision_id FROM refs)
                 OR p.publication_id IN (SELECT admission_id FROM citations)
              )) AS publication_dependency
-    """,
+    """).format(graph_refs=_RECORD_REFS if record_backed else _SNAPSHOT_REFS),
         {"space": request.space_id, "revision": request.target_id, "artifact": artifact},
     ).fetchone()
     if row is None:
