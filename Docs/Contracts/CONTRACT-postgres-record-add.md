@@ -62,3 +62,18 @@ withdrawal, stale pins and corrupt proofs fail closed. None of these results
 authorizes another write. Recovery must consult the original operation.
 Relationship changes, historical browsing and complete object reads use
 their own contracts. No live routing or storage setting changes here.
+
+## Scoped read after linking two existing entities
+
+For a separately committed relationship, call
+`read_admitted_record_relationship` with its verified publication and
+assertion ID, source entity, exact native predicate and target entity.
+The relationship needs its own evidence and current read authorization.
+The original person receipt cannot stand in for a later link.
+
+Both endpoints must have existed before the relationship and their original
+intervals must remain open. Check the edge at its child and the current head
+under the same rules as the standalone read. The result carries only the
+admitted assertion and its revision and epoch pins. It grants no visibility
+into the endpoint names or other claims. Read those separately under their
+own scope. Combined object and link batches need a different selection.
