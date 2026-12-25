@@ -395,3 +395,22 @@ After restore check function ownership, grants and the deferred trigger.
 Test a release without a receipt and verify the registration survives
 rollback. Downgrade removes this capability and leaves historical receipts
 and identity claims intact. Recheck permissions after re-upgrade.
+
+## Current string lookup (0043)
+
+On UTF8 databases, 0043 builds a partial expression index on open string
+assertions. Budget an offline index build, including a write lock on the
+version table. The index stores fixed-size keys for the exact predicate
+and stripped, case-folded value within a World. Neither the digest nor a
+candidate row establishes a match or confers visibility. Core checks the
+actual value before the caller applies policy and source admission.
+
+The two SQL functions use only their inputs and constants. The migration
+freezes Python's Unicode tables so subsequent writes and restored indexes
+use the same rules. Verify the result of
+`SELECT dungeonmind.record_literal_policy()` against the reader's Unicode
+version after restore or interpreter upgrades. On mismatch the reader
+checks the current strings for that predicate in Python. To change Unicode
+tables rebuild both functions and the index together in a migration.
+Reindexing alone keeps the old mapping. Downgrade drops these objects only.
+Neither direction changes World storage mode or publication permissions.
