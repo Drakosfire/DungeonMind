@@ -153,3 +153,19 @@ After withdrawal use only the separately authorized historical lookup
 with the original v1 receipt and pre-withdrawal selection. A successful
 lookup proves a past commit. It cannot make the passage visible or
 authorize retrying the write. Treat a missing result as unresolved.
+
+### Passages added before conversion
+
+For a retained v1 extension, use `ConvertedExtensionSelection` with
+`read_converted_passage`. Supply both the original admission ID and the
+extension ID. The extension must belong to that source and have introduced
+the selected evidence after the original admission and no later than the
+selected parent. The evidence must still be visible at that parent.
+
+The returned `ConvertedExtensionIntent` keeps the original publication
+ID and receipt digest and adds the extension ID and receipt digest.
+Keep all four through review and use the same selection for
+`RecordAdmissionUse`. Core checks both publications and the exact UTF-8
+span again before writing. Historical recovery uses the original admission
+receipt with the reviewed extension intent and separate authorization.
+This path does not create new extensions.
