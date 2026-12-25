@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, NoReturn
@@ -80,6 +80,7 @@ from .builder import (
 from .errors import GovernedMaterializationIntegrityError, RevisionStructuralIntegrityError
 from .frozen_json import thaw_json_value
 from .model import ParsedKnowledgeRevision
+from .record_revision import RecordRevision
 from .records import (
     ParsedAssertion,
     ParsedDomainTemporalScope,
@@ -324,7 +325,7 @@ def decode_native_graph_payload(
 
 
 def _validate_preconditions(
-    parent: ParsedKnowledgeRevision,
+    parent: ParsedKnowledgeRevision | KnowledgeRevision | RecordRevision,
     contribution: KnowledgeContribution | KnowledgeContributionV2,
     dispositions: Sequence[ContributionDisposition],
     publication: GovernedPublicationIdentity,
@@ -386,7 +387,7 @@ def _validate_preconditions(
 
 
 def _pin_descriptors(
-    parent: ParsedKnowledgeRevision,
+    parent: ParsedKnowledgeRevision | KnowledgeRevision | RecordRevision,
     *,
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2,
@@ -492,7 +493,20 @@ def _validate_child_vocabulary(
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2,
 ) -> None:
-    for assertion in child.assertions_by_id.values():
+    _validate_assertion_vocabulary(
+        child.assertions_by_id.values(),
+        domain_contract=domain_contract,
+        semantic_profile=semantic_profile,
+    )
+
+
+def _validate_assertion_vocabulary(
+    assertions: Iterable[ParsedAssertion],
+    *,
+    domain_contract: DomainContractDescriptor,
+    semantic_profile: SemanticProfileDescriptorV2,
+) -> None:
+    for assertion in assertions:
         reason = domain_declaration_passes(
             assertion,
             domain_contract=domain_contract,
