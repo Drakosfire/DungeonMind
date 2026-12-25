@@ -99,6 +99,18 @@ admitted assertion and its revision and epoch pins. It grants no visibility
 into the endpoint names or other claims. Read those separately under their
 own scope. Combined object and link batches need a different selection.
 
+### Historical string candidates
+
+Migration 0045 indexes string assertions by subject, World and opening
+event. For labels at a committed child, resolve the verified revision to
+its publication event in the same read transaction. Select the requested
+subjects and exact predicate at that event, including intervals closed
+since then. A replacement at the event supersedes the old value.
+
+These candidates are private to the adapter. Check their dependencies at
+that event and apply the caller's projection and current source authority
+before returning any values. Downgrading removes only the index.
+
 ### Undo of an exclusive record relationship
 
 Use the journal's exact verified single-link binding and dedicated source.
