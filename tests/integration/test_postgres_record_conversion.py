@@ -375,3 +375,16 @@ def test_restoring_during_a_read_keeps_one_consistent_view(copy_db, monkeypatch)
     monkeypatch.setattr(record_import, "_read_imported_revision", restore_after_header)
     assert repo.get_head_revision_for_native_read(SPACE)[0] == original
     assert transition.history_storage(copy_db, **pin) == "snapshots"
+
+
+def test_borrowed_transaction_keeps_its_role_and_needs_stable_record_reads(copy_db):
+    repo = PostgresKnowledgeRevisionRepository(copy_db)
+    original = repo.publish_revision(genesis_command())
+    rid = original.revision.revision_id
+    borrowed = PostgresKnowledgeRevisionRepository(SimpleNamespace(transaction=copy_db.transaction))
+    assert borrowed.get_revision(SPACE, rid) == original
+    pin = _pin(repo)
+    import_record_history(copy_db, **pin)
+    transition.convert_record_history(copy_db, **pin)
+    with pytest.raises(PersistenceIntegrityError, match="stable snapshot"):
+        borrowed.get_revision(SPACE, rid)

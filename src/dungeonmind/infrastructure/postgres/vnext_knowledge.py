@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from datetime import datetime
 from threading import Lock
 from typing import Any, Literal
@@ -91,9 +92,14 @@ class PostgresKnowledgeRevisionRepository:
         with self._database.transaction() as conn:
             return _read_head(conn, space_id)
 
+    def _revision_read(self) -> AbstractContextManager[Connection[Any]]:
+        # Borrowed transaction providers retain their own isolation and role.
+        # Multi-statement record reads separately require a stable snapshot.
+        snapshot = getattr(self._database, "_revision_snapshot", self._database.transaction)
+        return snapshot()
+
     def get_revision(self, space_id: str, revision_id: str) -> StoredKnowledgeRevision | None:
-        with self._database.transaction() as conn:
-            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        with self._revision_read() as conn:
             if self._verification_cache is not None:
                 result = _read_verified_revision(
                     conn, space_id, revision_id, self._verification_cache
@@ -113,16 +119,14 @@ class PostgresKnowledgeRevisionRepository:
         self, space_id: str, revision_id: str,
     ) -> tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None]:
         """Expose verified decoded rows to one read without adding them to the proof cache."""
-        with self._database.transaction() as conn:
-            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        with self._revision_read() as conn:
             return self._read_revision_for_native_read(conn, space_id, revision_id)
 
     def get_head_revision_for_native_read(
         self, space_id: str,
     ) -> tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None]:
         """Pin the head and verify its exact revision on one owned connection."""
-        with self._database.transaction() as conn:
-            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        with self._revision_read() as conn:
             head = _read_head(conn, space_id)
             if head is None:
                 return None, None
@@ -591,10 +595,12 @@ def _read_revision(
         if not conn.execute(
             """SELECT 1 FROM dungeonmind.knowledge_graph_storage g
                JOIN dungeonmind.knowledge_revisions r USING (space_id,record_backed)
-               WHERE g.space_id=%s AND g.record_backed AND r.revision_id=%s""",
+               WHERE g.space_id=%s AND g.record_backed AND r.revision_id=%s
+                 AND current_setting('transaction_isolation') IN ('repeatable read','serializable')
+            """,
             (space_id, revision_id),
         ).fetchone():
-            raise PersistenceIntegrityError("missing registered record storage")
+            raise PersistenceIntegrityError("record storage and stable snapshot required")
         imported = _read_imported_revision(conn, space_id, revision_id)
         if imported is None:
             raise PersistenceIntegrityError("missing imported revision")

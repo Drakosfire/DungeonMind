@@ -126,6 +126,19 @@ class PostgresDatabase:
             raise
 
     @contextmanager
+    def _revision_snapshot(self) -> Iterator[Connection[Any]]:
+        """Choose isolation before beginning an owned, possibly multi-query revision read."""
+        try:
+            with self.connect() as conn:
+                conn.read_only = True
+                conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+                with conn.transaction():
+                    yield conn
+        except Exception as exc:
+            _map_driver_error(exc)
+            raise
+
+    @contextmanager
     def _new_read_scope(self) -> Iterator[_ScopedReadTransactions]:
         try:
             with self.connect() as connection:
