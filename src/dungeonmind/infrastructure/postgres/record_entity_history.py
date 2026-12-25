@@ -8,6 +8,10 @@ _SUBJECT = """
     SELECT record_id,body FROM dungeonmind.knowledge_record_versions
     WHERE kind='assertions' AND (body->>'subject_entity_id') COLLATE "C"=%(entity)s
 """
+_RELATED = """
+    SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+    WHERE kind='assertions' AND (body->>'subject_entity_id') COLLATE "C"=ANY(%(ids)s::text[])
+"""
 _INCOMING = """
     SELECT record_id,body FROM dungeonmind.knowledge_record_versions
     WHERE kind='assertions' AND body#>>'{value,kind}'='entity_ref'
@@ -33,3 +37,13 @@ def _entity_candidates(
         return claims, []
     claims.extend(conn.execute(_INCOMING + _INTERVAL, params).fetchall())
     return claims, conn.execute(_ALIASES + _INTERVAL, params).fetchall()
+
+
+def _related_subjects(
+    conn: Connection[Any], space: str, event: int, ids: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    if not ids:
+        return []
+    return conn.execute(
+        _RELATED + _INTERVAL, dict(space=space, event=event, ids=list(ids))
+    ).fetchall()

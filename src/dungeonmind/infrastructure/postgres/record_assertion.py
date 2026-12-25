@@ -18,7 +18,7 @@ from dungeonmind.application.vnext.frozen_json import FrozenDict
 from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
 from dungeonmind.application.vnext.native_source_access import (
     NativeTextSourceAccessContext,
-    _AssertionSupportMembership,
+    _AdmittedSupportMembership,
 )
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.application.vnext.record_revision import RecordRevision
@@ -74,7 +74,7 @@ def read_record_assertion_if_active(
 @dataclass(frozen=True, slots=True)
 class RecordAssertionRead:
     result: AssertionEvidenceResult
-    support: NativeTextSourceAccessContext[_AssertionSupportMembership]
+    support: NativeTextSourceAccessContext[_AdmittedSupportMembership]
 
 
 @contextmanager
@@ -141,7 +141,7 @@ def open_record_assertion_if_active(
             NativeTextSourceAccessContext(
                 space_id=space_id,
                 revision_id=revision_id,
-                parsed=_AssertionSupportMembership(revision, members),
+                parsed=_AdmittedSupportMembership(revision, members),
                 source_view=view,
                 audience_labels=frozenset(context.request.audience_labels),
                 declared_visibility_labels=frozenset(domain.visibility_labels),
