@@ -69,3 +69,25 @@ command. Exact text reads check the bytes. Projection and withdrawal
 still determine the returned artifact status. A view cannot prove that
 an operation committed or authorize another edit. Use exact reconciliation
 for that purpose. Snapshot extensions cannot add spans to a record receipt.
+
+## Reopening an admission for an authorized text read
+
+After admitting text at a retained revision, a host can use
+`read_record_admission_if_active` to verify the source of that evidence.
+Supply the exact World, revision, source epoch, admission, seed evidence,
+artifact, source revision and body digest from the authorized read. The
+authorization callback must approve that selection inside Core's read-only
+transaction before any lookup. The host must separately admit each sibling
+span before using it.
+
+Core verifies the source introduction against the original publication,
+source bytes, withdrawal state, ordered bindings and mirrored spans. Every
+binding must still belong to the selected revision. A later close does not
+change an earlier revision's membership. A withdrawal prevents reuse even
+at an earlier revision. A stale epoch requires fresh admission.
+
+Only snapshot storage or an original v1 admission delegates to the v1
+verifier. An invalid or withdrawn record admission cannot fall back. The
+returned companion establishes correspondence for a read. It grants no
+publication or retry authority. Keep the original request and intent for
+reconciliation of an interrupted write.
