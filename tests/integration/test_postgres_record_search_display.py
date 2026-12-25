@@ -15,7 +15,10 @@ from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.application.vnext.search import SearchReadService
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres.record_assertion import RecordAssertionProjection
-from dungeonmind.infrastructure.postgres.record_search_display import open_record_search_if_active
+from dungeonmind.infrastructure.postgres.record_search_display import (
+    open_record_search_if_active,
+    read_record_search_subjects_if_active,
+)
 from tests.integration.conftest import TRUNCATE_SQL
 from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_postgres_record_add import admitted
@@ -158,3 +161,55 @@ def test_retained_snapshot_and_selection_limits(isolated):
             pytest.fail("widened selection")
     with read() as result:
         assert not result.matches.hits and not result.complete
+
+
+def _navigation(db, rid, query, monkeypatch, **scope):
+    options = _open(db, rid, query, (), **scope).keywords.copy()
+    del options["seed_ids"], options["select_display"]
+    options["authorize"] = lambda c, s, r, q, n, k: (s, r, q, n, k) == (SPACE, rid, query, 20, 1)
+    read = partial(read_record_search_subjects_if_active, db, subject_limit=1, **options)
+    full = _compare(db, rid, query, (), monkeypatch, **scope)
+    witnessed = tuple(hit for hit in full.matches.hits if hit.admitted_match_assertions)
+    execute = Connection.execute
+    displays = []
+
+    def observe(conn, sql, *args, **kwargs):
+        if "knowledge_record_versions" in str(sql):
+            assert "kind='aliases'" not in sql and "body#>>'{value,entity_id}'" not in sql
+            if "body->>'subject_entity_id'" in sql:
+                displays.append(args[0]["ids"])
+            assert "start_at<=" in sql and "end_at>" in sql
+        return execute(conn, sql, *args, **kwargs)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(Connection, "execute", observe)
+        result = read()
+        with pytest.raises(PermissionError):
+            read(subject_limit=2)
+    assert result.matches.hits == witnessed
+    assert result.matches.identity == full.matches.identity
+    assert result.matches.completeness == full.matches.completeness
+    expected = {row.identity.entity_id: row for row in full.subjects}
+    assert result.subjects == tuple(expected[hit.entity.entity_id] for hit in witnessed[:1])
+    assert displays == ([[witnessed[0].entity.entity_id]] if witnessed else [])
+    return result
+
+
+def test_navigation_only_loads_first_witnessed_subject(admitted, edge, monkeypatch):
+    db, _, make = admitted
+    _, _, read, undo = edge
+    key = read.keywords["selection"]
+    rid = read().child_revision_id
+    later = _publish(db, make("another", rid)).published_revision_id
+    assert not _navigation(db, rid, key.source_id, monkeypatch).subjects
+    assert _navigation(db, rid, "lab:reports_to", monkeypatch).subjects
+    assert len(_navigation(db, later, "Scout", monkeypatch).matches.hits) == 2
+    undo()
+    assert not _navigation(db, rid, "lab:reports_to", monkeypatch).subjects
+
+
+def test_navigation_requires_visible_source(isolated, monkeypatch):
+    rid = _publish(isolated, _audience_creation(isolated, True)).published_revision_id
+    args = isolated, rid, "Scout", monkeypatch
+    assert not _navigation(*args, audience=True).subjects
+    assert _navigation(*args, audience=True, audience_labels=["lab:hidden"]).subjects
