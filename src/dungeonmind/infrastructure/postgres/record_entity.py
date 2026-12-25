@@ -1,13 +1,23 @@
 """Read one entity and its admitted dependencies at an exact publication."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 from psycopg import Connection
 
 from dungeonmind.application.vnext.builder import _parse_alias
-from dungeonmind.application.vnext.entity_reads import EntityLookupResult, EntityReadService
+from dungeonmind.application.vnext.entity_reads import (
+    CompleteEntityLookupResult,
+    EntityLookupResult,
+    EntityReadService,
+)
+from dungeonmind.application.vnext.frozen_json import FrozenDict
+from dungeonmind.application.vnext.native_source_access import (
+    NativeTextSourceAccessContext,
+    _AdmittedSupportMembership,
+)
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.application.vnext.records import (
     ParsedEntity,
@@ -21,7 +31,7 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_assertion import RecordAssertionProjection, _retained_selection
-from .record_entity_history import _entity_candidates
+from .record_entity_history import _entity_candidates, _related_subjects
 from .record_head import RecordHead
 from .record_neighborhood import _candidate_facts, _read_snapshot
 from .record_object import _Facts
@@ -32,6 +42,7 @@ from .vnext_sources import NativeSourceReadProjection, _PostgresNativeTextSource
 class _EntityFacts(_Facts):
     entity_ids: frozenset[str]
     aliases: tuple[ParsedIdentityAlias, ...]
+    by_subject: Mapping[str, tuple[str, ...]]
 
     def get_entity(self, entity_id: str) -> ParsedEntity | None:
         return ParsedEntity(entity_id) if entity_id in self.entity_ids else None
@@ -40,13 +51,13 @@ class _EntityFacts(_Facts):
         return tuple(row for row in self.aliases if row.entity_id == entity_id)
 
     def get_subject_assertion_ids(self, entity_id: str) -> tuple[str, ...]:
-        return tuple(k for k, a in self.assertions.items() if a.subject_entity_id == entity_id)
+        return self.by_subject.get(entity_id, ())
 
     def get_outgoing_entity_ref_assertion_ids(self, entity_id: str) -> tuple[str, ...]:
         return tuple(
             k
-            for k, a in self.assertions.items()
-            if a.subject_entity_id == entity_id and isinstance(a.value, ParsedEntityRefValue)
+            for k in self.get_subject_assertion_ids(entity_id)
+            if isinstance(self.assertions[k].value, ParsedEntityRefValue)
         )
 
     def get_incoming_entity_ref_assertion_ids(self, entity_id: str) -> tuple[str, ...]:
@@ -109,6 +120,15 @@ def _entity_facts(
         elif aliases:
             raise PersistenceIntegrityError("missing alias owner")
 
+    return _with_entities(facts, frozenset(ids), tuple(aliases[key] for key in sorted(aliases)))
+
+
+def _with_entities(
+    facts: _Facts, ids: frozenset[str], aliases: tuple[ParsedIdentityAlias, ...] = ()
+) -> _EntityFacts:
+    subjects: dict[str, list[str]] = {}
+    for key, claim in facts.assertions.items():
+        subjects.setdefault(claim.subject_entity_id, []).append(key)
     return _EntityFacts(
         facts.space_id,
         facts.revision_id,
@@ -116,8 +136,9 @@ def _entity_facts(
         facts.semantic_profile_ref,
         facts.assertions,
         facts.evidence,
-        frozenset(ids),
-        tuple(aliases[key] for key in sorted(aliases)),
+        ids,
+        aliases,
+        {key: tuple(values) for key, values in subjects.items()},
     )
 
 
@@ -148,17 +169,91 @@ def read_record_entity_if_active(
             complete=complete,
             audience=isinstance(projection.request, ProjectionRequestV2),
         )
-        context = KnowledgeReadContext(
-            parsed=facts,
-            request=projection.request,
-            domain_contract=projection.domain_contract,
-            semantic_profile=projection.semantic_profile,
-            domain_policy=projection.domain_policy,
-            source_reader=_PostgresNativeTextSourceView(
-                _ScopedReadTransactions(conn), space_id, pin.source_epoch, source_projection
-            ),
+        view = _PostgresNativeTextSourceView(
+            _ScopedReadTransactions(conn), space_id, pin.source_epoch, source_projection
         )
+        context = _context(facts, projection, view)
         reader = EntityReadService()
         if complete:
             return reader.get_complete_entity(context, entity_id)
         return reader.get_entity(context, entity_id)
+
+
+def _context(
+    facts: _EntityFacts, projection: RecordAssertionProjection, view: _PostgresNativeTextSourceView
+) -> KnowledgeReadContext[_EntityFacts]:
+    return KnowledgeReadContext(
+        parsed=facts,
+        request=projection.request,
+        domain_contract=projection.domain_contract,
+        semantic_profile=projection.semantic_profile,
+        domain_policy=projection.domain_policy,
+        source_reader=view,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RecordObjectRead:
+    complete: CompleteEntityLookupResult
+    related: tuple[EntityLookupResult, ...]
+    support: NativeTextSourceAccessContext[_AdmittedSupportMembership]
+
+
+@contextmanager
+def open_record_object_if_active(
+    database: PostgresDatabase,
+    *,
+    space_id: str,
+    revision_id: str,
+    entity_id: str,
+    authorize: Callable[[Connection[Any], str, str, str], bool],
+    project: Callable[[RecordHead], RecordAssertionProjection],
+    source_projection: NativeSourceReadProjection,
+) -> Iterator[RecordObjectRead | None]:
+    """Admit the selected entity before expanding its links. Open excerpts only in scope."""
+    with _read_snapshot(database) as conn:
+        if authorize(conn, space_id, revision_id, entity_id) is not True:
+            raise PermissionError("record object access denied")
+        selection = _retained_selection(conn, space_id, revision_id, project, source_projection)
+        if selection is None:
+            yield None
+            return
+        revision, event, pin, projection = selection
+        audience = isinstance(projection.request, ProjectionRequestV2)
+        view = _PostgresNativeTextSourceView(
+            _ScopedReadTransactions(conn), space_id, pin.source_epoch, source_projection
+        )
+        facts = _entity_facts(conn, pin, event, entity_id, complete=True, audience=audience)
+        context = _context(facts, projection, view)
+        reader = EntityReadService()
+        complete = reader.get_complete_entity(context, entity_id)
+        ids = tuple(item.entity_id for item in complete.related_entities)
+        related: tuple[EntityLookupResult, ...] = ()
+        if ids:
+            # Every endpoint was checked with its incident claim, even if it has
+            # no claims of its own. Do not expand any second-hop neighbors.
+            rows = _related_subjects(conn, space_id, event, ids)
+            subjects = _candidate_facts(conn, pin, rows, audience=audience, event=event)
+            related = reader.get_entities(
+                _context(_with_entities(subjects, frozenset(ids)), projection, view), ids
+            )
+        admitted = {
+            ref.evidence_ref_id: ref
+            for result in (complete, *related)
+            if result.found and result.completeness.status == "complete"
+            for ref in result.evidence
+        }
+        domain = context.domain_contract
+        yield RecordObjectRead(
+            complete,
+            related,
+            NativeTextSourceAccessContext(
+                space_id=space_id,
+                revision_id=revision_id,
+                parsed=_AdmittedSupportMembership(revision, FrozenDict(list(admitted.items()))),
+                source_view=view,
+                audience_labels=frozenset(context.request.audience_labels),
+                declared_visibility_labels=frozenset(domain.visibility_labels),
+                source_annotation_schemas=frozenset(domain.source_annotation_schemas),
+            ),
+        )
