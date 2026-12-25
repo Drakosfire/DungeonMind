@@ -1,17 +1,23 @@
 """Exercise reversible conversion only in the disposable append database."""
 
 import re
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
 
+from dungeonmind.application.vnext.deletion import DeletionRefused
 from dungeonmind.domain.canonical import canonical_json
 from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.infrastructure.postgres import record_conversion as transition
 from dungeonmind.infrastructure.postgres.record_import import (
     import_record_history,
     verify_record_import,
 )
+from dungeonmind.infrastructure.postgres.record_retirement import _graph_at
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
+from dungeonmind.infrastructure.postgres.relational_history import _lineage
 from dungeonmind.infrastructure.postgres.vnext_knowledge import PostgresKnowledgeRevisionRepository
 from tests.integration.conftest import TRUNCATE_SQL
 from tests.integration.record_conversion import _convert, _restore
@@ -19,7 +25,7 @@ from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_export import _export
 from tests.integration.test_postgres_record_import import _pin, _retired_history
 from tests.integration.test_postgres_relational_history import _publish
-from tests.unit.test_vnext_cas_publication import SPACE, genesis_command
+from tests.unit.test_vnext_cas_publication import SPACE, _origin, genesis_command
 from tests.unit.test_vnext_governed_materialization import _lab_descriptors
 from tests.unit.test_vnext_native_source_admission import _request
 
@@ -66,13 +72,11 @@ def test_restore_reconstructs_each_retained_pin_without_touching_other_space(cop
     pin = _pin(repo)
     report = import_record_history(db, **pin)
     before = _saved(db)
-    with db.transaction() as conn:
-        assert _convert(conn, **pin) == report
+    assert transition.convert_record_history(db, **pin) == report
     for original in (first, second):
         assert _export(db, original.revision.revision_id) == original._payload_json.encode()
     assert repo.get_revision("other", other.revision.revision_id) == other
-    with db.transaction() as conn:
-        assert _restore(conn, **pin) == report
+    assert transition.restore_snapshot_history(db, **pin) == report
     assert _saved(db) == before
     assert verify_record_import(db, **pin) == report
 
@@ -84,11 +88,9 @@ def test_recover_residuals_without_reopening_deleted_history(copy_db):
     report = import_record_history(db, **pin)
     assert report.retired_revisions == 2
     before = _saved(db)
-    with db.transaction() as conn:
-        assert _convert(conn, **pin) == report
+    assert transition.convert_record_history(db, **pin) == report
     assert _export(db, first) is _export(db, second) is None
-    with db.transaction() as conn:
-        assert _restore(conn, **pin) == report
+    assert transition.restore_snapshot_history(db, **pin) == report
     assert _saved(db) == before
     assert repo.get_revision(SPACE, first) is repo.get_revision(SPACE, second) is None
 
@@ -149,8 +151,8 @@ def test_first_record_append_requires_forward_recovery(copy_db):
     current = _pin(repo)
     assert current["expected_head_revision_id"] == saved.publication_receipt.published_revision_id
     before = _saved(db)
-    with pytest.raises(PersistenceIntegrityError, match="cannot reverse"), db.transaction() as conn:
-        _restore(conn, **current)
+    with pytest.raises(PersistenceIntegrityError, match="cannot reverse"):
+        transition.restore_snapshot_history(db, **current)
     assert _saved(db) == before
     assert _export(db, parent) == canonical_json(original.graph_payload).encode()
     assert _export(db, current["expected_head_revision_id"])
@@ -185,3 +187,88 @@ def test_empty_graph_still_requires_complete_snapshot_state(copy_db):
             )
             action(conn, **pin)
         assert _saved(db) == before
+
+
+def test_current_schema_blocks_a_real_transition(pg):
+    db = pg.database
+    repo = PostgresKnowledgeRevisionRepository(db)
+    repo.publish_revision(genesis_command())
+    pin = _pin(repo)
+    import_record_history(db, **pin)
+    before = _saved(db)
+    with pytest.raises(PersistenceIntegrityError, match="graph_storage_activation_pending"):
+        transition.convert_record_history(db, **pin)
+    assert transition.history_storage(db, **pin) == "snapshots"
+    assert _saved(db) == before
+
+
+def test_migration_origin_survives_without_changing_deletion_authority(copy_db):
+    repo = PostgresKnowledgeRevisionRepository(copy_db)
+    original = repo.publish_revision(genesis_command(origin=_origin()))
+    pin = _pin(repo)
+    report = import_record_history(copy_db, **pin)
+    before = _saved(copy_db)
+    assert transition.convert_record_history(copy_db, **pin) == report
+    assert transition.history_storage(copy_db, **pin) == "records"
+    assert _export(copy_db, original.revision.revision_id) == original._payload_json.encode()
+    with copy_db.transaction() as conn:
+        (position,) = _lineage(conn, SPACE)
+        with pytest.raises(DeletionRefused, match="external_authority"):
+            _graph_at(conn, SPACE, *position, {})
+    assert transition.restore_snapshot_history(copy_db, **pin) == report
+    assert transition.history_storage(copy_db, **pin) == "snapshots"
+    assert _saved(copy_db) == before
+
+
+@pytest.mark.parametrize("restoring", [False, True])
+def test_command_rolls_back_if_verification_fails_after_switch(copy_db, monkeypatch, restoring):
+    repo = PostgresKnowledgeRevisionRepository(copy_db)
+    repo.publish_revision(genesis_command())
+    pin = _pin(repo)
+    import_record_history(copy_db, **pin)
+    if restoring:
+        transition.convert_record_history(copy_db, **pin)
+    before = _saved(copy_db)
+
+    def fail_after_switch(conn, *args):
+        state = conn.execute(
+            "SELECT record_backed FROM dungeonmind.knowledge_graph_storage WHERE space_id=%s",
+            (SPACE,),
+        ).fetchone()
+        assert state["record_backed"] is not restoring
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(transition, "_verified_graph", fail_after_switch)
+    command = (
+        transition.restore_snapshot_history if restoring else transition.convert_record_history
+    )
+    with pytest.raises(RuntimeError, match="interrupted"):
+        command(copy_db, **pin)
+    assert _saved(copy_db) == before
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_reconciliation_waits_for_outcome_then_reads_committed_mode(copy_db, monkeypatch, commit):
+    repo = PostgresKnowledgeRevisionRepository(copy_db)
+    repo.publish_revision(genesis_command())
+    pin = _pin(repo)
+    import_record_history(copy_db, **pin)
+    with ThreadPoolExecutor(1) as pool, copy_db.connect() as switch, copy_db.connect() as observer:
+        _convert(switch, **pin)
+        probe = copy_db.connect()
+        probe.execute("SET statement_timeout='8s'")
+        probe.commit()
+        monkeypatch.setattr(copy_db, "connect", lambda: probe)
+        pending = pool.submit(transition.history_storage, copy_db, **pin)
+        deadline = monotonic() + 4
+        while not observer.execute(
+            "SELECT %s=ANY(pg_blocking_pids(%s)) AS waiting",
+            (switch.info.backend_pid, probe.info.backend_pid),
+        ).fetchone()["waiting"]:
+            assert not pending.done() and monotonic() < deadline
+            sleep(0.01)
+        if commit:
+            switch.commit()
+        else:
+            switch.rollback()
+        assert pending.result() == ("records" if commit else "snapshots")

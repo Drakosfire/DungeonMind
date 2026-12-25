@@ -13,6 +13,7 @@ from dungeonmind.infrastructure.postgres import (
     PostgresNativeSourceEvidenceRepository,
     vnext_deletion,
 )
+from dungeonmind.infrastructure.postgres.record_conversion import restore_snapshot_history
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_checkpoint_history import _person
@@ -128,6 +129,19 @@ def test_failed_confirmation_rolls_back_bytes_epoch_and_ledgers(pending, monkeyp
     assert snapshot(pg) == before
     assert host.api.receipt(**fence) is None
     assert host.api.confirm(**fence, confirmed=True)["counts"]["pdf_sources"] == 1
+
+
+def test_pdf_receipt_requires_forward_recovery_even_if_the_head_did_not_move(pending):
+    pg, host, revision = pending
+    fence = _fence(host, revision)
+    saved = host.api.confirm(**fence, confirmed=True)
+    before = snapshot(pg)
+    with pytest.raises(PersistenceIntegrityError, match="cannot reverse a record deletion"):
+        restore_snapshot_history(
+            pg.database, space_id=SPACE, expected_head_revision_id=saved["result_revision_id"]
+        )
+    assert snapshot(pg) == before
+    assert host.api.confirm(**fence, confirmed=True) == saved
 
 
 def test_cancelled_pdf_cannot_be_removed(pending):
