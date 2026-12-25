@@ -13,7 +13,11 @@ from dungeonmind.application.vnext.errors import (
 )
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
-from dungeonmind.infrastructure.postgres.record_head import read_record_head
+from dungeonmind.infrastructure.postgres.record_conversion import restore_snapshot_history
+from dungeonmind.infrastructure.postgres.record_head import (
+    read_record_head,
+    read_record_head_if_active,
+)
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.conftest import TRUNCATE_SQL
 from tests.integration.record_conversion import convert_fixture
@@ -108,6 +112,7 @@ def test_first_write_recovery_requires_original_parent_and_reservation_time(isol
     with pytest.raises(KnowledgeStaleParentRevisionError):
         _head(db, before.revision_id)
     after = _head(db)
+    assert _select(db) == after
     assert after == replace(
         before, revision_id=pin.expected_published_revision_id, source_epoch=before.source_epoch + 1
     )
@@ -151,7 +156,8 @@ def test_missing_epoch_is_not_zero(isolated, root):
             )
 
 
-def test_authorization_and_metadata_share_a_snapshot(isolated, root):
+@pytest.mark.parametrize("reader", [read_record_head, read_record_head_if_active])
+def test_authorization_and_metadata_share_a_snapshot(isolated, root, reader):
     convert_fixture(isolated, root)
     before = _head(isolated)
     request = _request(space_id=SPACE, parent_revision_id=root.revision_id)
@@ -164,8 +170,88 @@ def test_authorization_and_metadata_share_a_snapshot(isolated, root):
         source.dispatch(isolated, pin)
         return True
 
-    observed = read_record_head(
-        isolated, space_id=SPACE, expected_revision_id=None, authorize=allow
-    )
+    observed = reader(isolated, space_id=SPACE, expected_revision_id=None, authorize=allow)
     assert observed == before
     assert _head(isolated).revision_id == pin.expected_published_revision_id
+
+
+def _select(db, expected=None, *, authorize=lambda *_: True, space_id=SPACE):
+    return read_record_head_if_active(
+        db, space_id=space_id, expected_revision_id=expected, authorize=authorize
+    )
+
+
+def test_selector_rechecks_storage_even_at_same_revision(isolated, root):
+    db = isolated
+    rid = root.revision_id
+    assert _select(db, rid) is None
+    convert_fixture(db, root)
+    assert _select(db, rid) == _head(db, rid)
+    restore_snapshot_history(db, space_id=SPACE, expected_head_revision_id=rid)
+    assert _select(db, rid) is None
+
+
+def test_selector_authorizes_before_any_result(isolated, root):
+    def deny(conn, space, rid):
+        assert space == SPACE and rid == "wrong"
+        assert (
+            conn.execute("SHOW transaction_read_only").fetchone()["transaction_read_only"] == "on"
+        )
+        assert conn.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"] == (
+            "repeatable read"
+        )
+        return 1
+
+    with pytest.raises(PermissionError, match="record head access denied"):
+        _select(isolated, "wrong", authorize=deny)
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        _select(isolated, "wrong")
+    with pytest.raises(PersistenceIntegrityError, match="missing graph head"):
+        _select(isolated, space_id="missing")
+    convert_fixture(isolated, root)
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        _select(isolated, "wrong")
+    with isolated.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_head_events SET occurred_at=occurred_at + "
+            "interval '1 second' WHERE space_id=%s",
+            (SPACE,),
+        )
+    with pytest.raises(PersistenceIntegrityError, match="invalid current record parent"):
+        _select(isolated)
+
+
+@pytest.mark.parametrize("converted", [False, True])
+def test_selector_does_not_lock_or_transfer_graph(isolated, root, monkeypatch, converted):
+    if converted:
+        convert_fixture(isolated, root)
+    execute: Any = Connection.execute
+    queries = []
+
+    def observe(conn, query, *args, **kwargs):
+        queries.append(query if isinstance(query, str) else query.as_string(conn))
+        return execute(conn, query, *args, **kwargs)
+
+    def authorize(conn, space, rid):
+        conn.execute("SET LOCAL lock_timeout='300ms'")
+        return True
+
+    with isolated.transaction() as writer:
+        writer.execute(
+            "SELECT FROM dungeonmind.knowledge_spaces WHERE space_id=%s FOR UPDATE", (SPACE,)
+        )
+        writer.execute(
+            "SELECT FROM dungeonmind.knowledge_heads WHERE space_id=%s FOR UPDATE", (SPACE,)
+        )
+        monkeypatch.setattr(Connection, "execute", observe)
+        assert (_select(isolated, authorize=authorize) is not None) == converted
+    if not converted:
+        assert sum("select" in q.lower() for q in queries) == 1
+    for query in queries:
+        sql = (
+            query.lower()
+            .replace("graph_payload_sha256", "")
+            .replace("graph_payload is not null", "")
+        )
+        assert "graph_payload" not in sql and "knowledge_record_versions" not in sql
+        assert "select *" not in sql and "artifact" not in sql
