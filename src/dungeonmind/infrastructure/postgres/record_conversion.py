@@ -17,6 +17,7 @@ from .record_import import (
     _read_imported_revision,
     _require_head,
 )
+from .record_result_proof import _check_results, _Mode, _result_index
 from .relational_history import HistoryRehearsal, _lineage, _rehearse
 from .vnext_knowledge import _read_revision_header
 
@@ -104,7 +105,13 @@ def _lock_history(
 
 
 def _verified_graph(
-    conn: Connection[Any], space: str, step: int, rid: str, retired: dict[str, str]
+    conn: Connection[Any],
+    space: str,
+    step: int,
+    rid: str,
+    retired: dict[str, str],
+    publications: dict[str, str | None],
+    mode: _Mode,
 ) -> dict[str, Any]:
     # Migration preserves original provenance. Deletion has separate authority
     # rules and cannot be used as a general-purpose export operation.
@@ -118,7 +125,9 @@ def _verified_graph(
     stored = _read_imported_revision(conn, space, rid)
     if stored is None:
         raise PersistenceIntegrityError("missing retained record history")
-    return stored[0].graph_payload
+    graph = stored[0].graph_payload
+    _check_results(conn, stored[0], graph, publications, mode)
+    return graph
 
 
 def _convert(
@@ -136,8 +145,9 @@ def _convert(
     )
     if changed.rowcount != len(positions):
         raise PersistenceIntegrityError("incomplete conversion")
+    index = _result_index(conn, space_id, retired, "convert")
     for step, rid in positions:
-        _verified_graph(conn, space_id, step, rid, retired)
+        _verified_graph(conn, space_id, step, rid, retired, index.get(rid, {}), "convert")
     _require_head(conn, space_id, expected_head_revision_id)
     return report
 
@@ -147,8 +157,9 @@ def _restore(
 ) -> HistoryRehearsal:
     positions, retired = _lock_history(conn, space_id, expected_head_revision_id, restoring=True)
     _switch(conn, space_id, False)
+    index = _result_index(conn, space_id, retired, "restore")
     for step, rid in positions:
-        graph = _verified_graph(conn, space_id, step, rid, retired)
+        graph = _verified_graph(conn, space_id, step, rid, retired, index.get(rid, {}), "restore")
         changed = conn.execute(
             """UPDATE dungeonmind.knowledge_revisions SET graph_payload=%s
                WHERE space_id=%s AND revision_id=%s AND graph_payload IS NULL""",

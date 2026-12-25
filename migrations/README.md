@@ -454,3 +454,22 @@ and index together in a migration. Reindexing keeps the frozen rules.
 Roll back readers that call the new functions before downgrading. Downgrade
 removes the index and its three functions. It leaves records, history,
 permissions and storage selection unchanged.
+
+## Converted publication results (0049)
+
+Schedule the table change with publication and conversion writers paused.
+The nullable proof column starts empty. Existing receipts, snapshots and
+native record writes retain their original form. The migration leaves both
+activation guards in place.
+
+Offline conversion verifies each retained prospective publication against
+its full legacy command, revision, result and allocated records. It binds
+those inputs in a digest for later scoped reads. The conversion audit
+rechecks the proof. A retired revision cannot supply a readable original.
+
+Use a fresh isolated restore for rehearsal. If a test copy was converted
+before this migration, repeat conversion from its original backup.
+Never fill in missing digests from an unverified result. Before downgrading,
+reverse each eligible conversion and verify its snapshot audit. Downgrade
+refuses to discard any remaining proof. After a record edit or deletion,
+use forward recovery or the verified backup under the recovery procedure.
