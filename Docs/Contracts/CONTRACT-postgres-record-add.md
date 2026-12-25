@@ -168,6 +168,25 @@ A prepared statement uses scoped word keys to find possible matches.
 Recheck the World, predicate and token overlap before passing candidates
 to normal evidence and projection checks.
 
+### Admitted matches and direct facts
+
+Use `read_visible_record_matches` to resolve names at one current head.
+Authorize the World, exact revision, projection, message and all three
+predicates. Require an assertion-local domain policy and the caller's
+current source projection. Core admits the matching name claims before
+selecting any related terms or details.
+
+The host selects subjects needing disambiguation from the admitted
+name pairs. A subject outside that set is an error. Core reads terms
+only for admitted matches and detail strings only for the selected
+subset. Both reads use the original transaction and admission rules.
+No raw witnesses or neighboring relationships are returned.
+
+The result includes the revision and source epoch of that read snapshot.
+Recheck the current head, source epoch and access before displaying a
+result across an interruption or using it for a later command. An
+unchanged graph revision alone does not guarantee unchanged visibility.
+
 ### Current endpoint selection
 
 Call `read_visible_record_endpoints` with an exact current revision,
