@@ -71,6 +71,50 @@ def _current_record_parent(
     return parent
 
 
+def read_record_head_if_active(
+    database: PostgresDatabase,
+    *,
+    space_id: str,
+    expected_revision_id: str | None,
+    authorize: Callable[[Connection[Any], str, str | None], bool],
+) -> RecordHead | None:
+    """Select a current read path. Only a retained v1 snapshot can return None.
+
+    Migration 0037 ties the payload null bit to the registered storage
+    format. Checking it on the pinned row also works on older snapshot
+    schemas. No graph bytes cross the connection. Conversion can preserve
+    a revision ID, so callers must not cache this decision by revision.
+    """
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if authorize(conn, space_id, expected_revision_id) is not True:
+            raise PermissionError("record head access denied")
+        row = conn.execute(
+            """SELECT h.head_revision_id, r.schema_version,
+                      r.graph_payload IS NOT NULL AS has_snapshot
+               FROM dungeonmind.knowledge_heads h
+               JOIN dungeonmind.knowledge_revisions r
+                 ON r.space_id=h.space_id AND r.revision_id=h.head_revision_id
+               WHERE h.space_id=%s AND h.schema_version='dm_knowledge_head_v1'
+                 AND r.retired_payload_sha256 IS NULL""",
+            (space_id,),
+        ).fetchone()
+        if row is None:
+            raise PersistenceIntegrityError("missing graph head or current revision")
+        current = row["head_revision_id"]
+        if expected_revision_id is not None and current != expected_revision_id:
+            raise KnowledgeStaleParentRevisionError(
+                space_id=space_id,
+                expected_parent_revision_id=expected_revision_id,
+                actual_head_revision_id=current,
+            )
+        if row["has_snapshot"]:
+            if row["schema_version"] != "dm_knowledge_revision_v1":
+                raise PersistenceIntegrityError("unexpected snapshot revision")
+            return None
+        return _read_record_head(conn, space_id, current)
+
+
 def read_record_head(
     database: PostgresDatabase,
     *,

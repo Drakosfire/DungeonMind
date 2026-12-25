@@ -6,6 +6,16 @@ mandatory authorization check bound to the caller and scope. The check runs
 inside each transaction before resolving a parent or looking up a publication
 receipt. It must grant access explicitly. Its connection belongs to Core.
 
+When the host serves both formats, call `read_record_head_if_active` with
+the same authorization and pin. It checks the current retained revision in
+a read-only transaction. A v1 revision with a stored payload returns `None`
+for the snapshot reader. A converted v1 revision without that payload must
+pass the same checks as a record head. Missing, stale, denied or inconsistent
+reads fail without selecting another path. A concurrent conversion can keep
+the revision ID unchanged. Never cache this result across transactions or
+use it to bypass the writer's own checks. Offline transition reconciliation
+continues to use the locking `history_storage` operation.
+
 Before reserving a new source operation, a host can call `read_record_head`
 with the expected revision or an explicit `None` for the latest head. A
 trusted check must authorize the space and requested pin before lookup in
