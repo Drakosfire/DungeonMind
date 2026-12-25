@@ -209,6 +209,73 @@ def extension_plan(
     return plan
 
 
+@dataclass(frozen=True, slots=True)
+class ExtensionParts:
+    evidence: tuple[EvidenceRefV3, ...]
+    proofs: tuple[NativeUtf8SpanProofV1, ...]
+    bindings: tuple[NativeTextSourceAdmissionBindingV1, ...]
+
+
+def _extension_parts(
+    *,
+    request: NativeSourceEvidenceExtensionV1,
+    domain_contract: DomainContractDescriptor,
+    body: bytes | None,
+    registered_intervals: set[tuple[int, int]],
+) -> ExtensionParts:
+    """Allocate only the requested spans. Historical snapshot audits may lack bytes."""
+    evidence: dict[str, EvidenceRefV3] = {}
+    proofs, bindings = [], []
+    for span in request.spans:
+        if (span.start_byte, span.end_byte) in registered_intervals:
+            _fail("extension_interval_already_registered")
+        if body is not None:
+            selected = _span_slice(body, span)
+            if hashlib.sha256(selected).hexdigest() != span.expected_slice_sha256:
+                _fail("extension_slice_digest_mismatch")
+        if not _metadata_declared(
+            span.domain_metadata, declared=frozenset(domain_contract.source_annotation_schemas)
+        ):
+            _fail("extension_source_annotation_undeclared")
+        ids = {
+            kind: allocate_native_source_id(
+                space_id=request.space_id,
+                admission_id=request.extension_id,
+                identity_kind=kind,
+                client_ref=span.client_ref,
+            )
+            for kind in ("span", "evidence")
+        }
+        if ids["evidence"] in evidence:
+            _fail("extension_evidence_identity_collision")
+        evidence[ids["evidence"]] = EvidenceRefV3(
+            evidence_ref_id=ids["evidence"],
+            source_artifact_id=request.source_artifact_id,
+            source_revision_id=request.source_revision_id,
+            evidence_role=span.evidence_role,
+            can_open_source=True,
+            can_highlight_span=True,
+            source_span_ref_id=ids["span"],
+            domain_metadata=span.domain_metadata,
+        )
+        proofs.append(
+            NativeUtf8SpanProofV1(
+                span_id=ids["span"],
+                source_revision_id=request.source_revision_id,
+                evidence_ref_id=ids["evidence"],
+                start_byte=span.start_byte,
+                end_byte=span.end_byte,
+                slice_sha256=span.expected_slice_sha256,
+            )
+        )
+        bindings.append(
+            NativeTextSourceAdmissionBindingV1(
+                client_ref=span.client_ref, span_id=ids["span"], evidence_ref_id=ids["evidence"]
+            )
+        )
+    return ExtensionParts(tuple(evidence.values()), tuple(proofs), tuple(bindings))
+
+
 def _reconstruct_extension_plan(
     *,
     repository: Any,
@@ -256,54 +323,16 @@ def _reconstruct_extension_plan(
     evidence = {e.evidence_ref_id: e for e in content.evidence}
     if len(evidence) != len(content.evidence):
         _fail("extension_parent_evidence_duplicate")
-    proofs, bindings = [], []
-    for span in request.spans:
-        if prior is None and (span.start_byte, span.end_byte) in registered_intervals:
-            _fail("extension_interval_already_registered")
-        if body is not None:
-            selected = _span_slice(body, span)
-            if hashlib.sha256(selected).hexdigest() != span.expected_slice_sha256:
-                _fail("extension_slice_digest_mismatch")
-        if not _metadata_declared(
-            span.domain_metadata, declared=frozenset(domain_contract.source_annotation_schemas)
-        ):
-            _fail("extension_source_annotation_undeclared")
-        ids = {
-            kind: allocate_native_source_id(
-                space_id=request.space_id,
-                admission_id=request.extension_id,
-                identity_kind=kind,
-                client_ref=span.client_ref,
-            )
-            for kind in ("span", "evidence")
-        }
-        if ids["evidence"] in evidence:
+    parts = _extension_parts(
+        request=request,
+        domain_contract=domain_contract,
+        body=body,
+        registered_intervals=registered_intervals if prior is None else set(),
+    )
+    for item in parts.evidence:
+        if item.evidence_ref_id in evidence:
             _fail("extension_evidence_identity_collision")
-        evidence[ids["evidence"]] = EvidenceRefV3(
-            evidence_ref_id=ids["evidence"],
-            source_artifact_id=request.source_artifact_id,
-            source_revision_id=request.source_revision_id,
-            evidence_role=span.evidence_role,
-            can_open_source=True,
-            can_highlight_span=True,
-            source_span_ref_id=ids["span"],
-            domain_metadata=span.domain_metadata,
-        )
-        proofs.append(
-            NativeUtf8SpanProofV1(
-                span_id=ids["span"],
-                source_revision_id=request.source_revision_id,
-                evidence_ref_id=ids["evidence"],
-                start_byte=span.start_byte,
-                end_byte=span.end_byte,
-                slice_sha256=span.expected_slice_sha256,
-            )
-        )
-        bindings.append(
-            NativeTextSourceAdmissionBindingV1(
-                client_ref=span.client_ref, span_id=ids["span"], evidence_ref_id=ids["evidence"]
-            )
-        )
+        evidence[item.evidence_ref_id] = item
     command = PublishKnowledgeRevisionCommand(
         space_id=request.space_id,
         parent_revision_id=request.expected_parent_revision_id,
@@ -342,10 +371,10 @@ def _reconstruct_extension_plan(
             ),
             domain_contract=domain_contract,
             semantic_profile=semantic_profile,
-            admitted_evidence=tuple(evidence[binding.evidence_ref_id] for binding in bindings),
+            admitted_evidence=parts.evidence,
         )
         result_bindings = resolved.committed_result_bindings
-    return ExtensionPlan(command, root, tuple(proofs), tuple(bindings), intent, result_bindings)
+    return ExtensionPlan(command, root, parts.proofs, parts.bindings, intent, result_bindings)
 
 
 def make_extension_receipt(
