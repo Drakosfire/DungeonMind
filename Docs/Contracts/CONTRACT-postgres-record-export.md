@@ -1,0 +1,32 @@
+# Auditing a pinned native graph
+
+Use the internal `record_export.export_record_graph` only on an isolated
+copy. Supply a space and an independently retained revision ID. Missing,
+retired and other-space pins yield no bytes. A retained revision with
+damaged proofs fails verification. The function returns canonical UTF-8
+graph bytes. No new digest is persisted.
+
+## What the audit verifies
+
+One read-only repeatable-read transaction sees the headers, publication
+events, receipts and record intervals. A v1 pin reconstructs its original
+array order and verifies the full graph digest, envelope fingerprint and
+revision identity without reading the snapshot column.
+
+For a v2 pin, check the single publication chain and walk the pinned parent
+links back to a retained v1 anchor. Each record header must match its ID,
+event and parent descriptors. Check one receipt per child and authenticate
+both sets of changed rows, including unexpected closes. Verify the anchor
+against its original v1 proof. Together these checks cover inherited rows
+as well as the requested transition. The final graph uses the same native
+encoder as a source publication, including model defaults and ID ordering.
+An imported snapshot's array order remains specific to that snapshot.
+
+This audit scans history and materializes complete graphs. Keep it out of
+preparation, dispatch, operation reconciliation and ordinary queries. Its
+scope is graph integrity. It cannot establish a user's current permissions,
+visibility, evidence availability or agreement with independently prepared
+intent. Those checks remain with the command owners. The current audit
+covers imported snapshots and the append-only record path. Retiring an
+ancestor of a retained record child will require a verified replacement
+anchor before enabling permanent deletion on record-backed Worlds.

@@ -8,6 +8,7 @@ from psycopg import errors, sql
 
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import record_import as records
+from dungeonmind.infrastructure.postgres.record_export import export_record_graph
 from dungeonmind.infrastructure.postgres.relational_history import HistoryRehearsal
 from dungeonmind.infrastructure.postgres.vnext_knowledge import PostgresKnowledgeRevisionRepository
 from tests.integration.test_postgres_relational_history import _publish
@@ -126,6 +127,7 @@ def test_reimport_after_permanent_deletion_verifies_gap_without_resurrection(pg)
     assert report == records.verify_record_import(db, **pin) == HistoryRehearsal(2, 1, 6, 6)
     assert all(row["record_id"] != "ent:bob" for row in _rows(db))
     assert repo.get_revision(SPACE, retired.revision.revision_id) is None
+    assert export_record_graph(db, space_id=SPACE, revision_id=retired.revision.revision_id) is None
     assert (
         records.read_imported_revision(db, space_id=SPACE, revision_id=retired.revision.revision_id)
         is None
