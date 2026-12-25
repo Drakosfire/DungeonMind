@@ -69,6 +69,10 @@ def _publication_header(
         if parent is None:
             raise PersistenceIntegrityError("missing snapshot parent")
         return parent, row["event_id"]
+    return _verify_record_header(row, space, rid), row["event_id"]
+
+
+def _verify_record_header(row: dict[str, Any], space: str, rid: str) -> RecordRevision:
     try:
         child = RecordRevision.model_validate(row["revision_payload"])
     except ValueError as exc:
@@ -85,7 +89,7 @@ def _publication_header(
         or canonical_sha256(child.model_dump(mode="json")) != row["record_fingerprint"]
     ):
         raise PersistenceIntegrityError("record header or event drift")
-    return child, row["event_id"]
+    return child
 
 
 def _endpoints(

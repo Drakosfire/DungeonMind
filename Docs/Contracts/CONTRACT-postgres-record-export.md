@@ -43,3 +43,18 @@ snapshot reader. A missing or retired pin fails closed.
 The revision can be historical. The source epoch is current. This lookup
 does not authorize fact reads, verify an export or establish an expected
 parent for a write. Each of those operations keeps its own checks.
+
+## Proving retained ancestry
+
+Use `read_retained_record_lineage_if_active` when the caller needs the
+chain from one revision to a particular ancestor. Authorize the entire
+interval in one World. The reader verifies publication headers in a
+read-only repeatable read and returns both endpoints, newest first.
+The selected revision may itself be historical. A missing, reversed,
+damaged or retired link fails the read. Snapshot storage delegates to
+the existing reader.
+
+A v1 link carries its original graph payload digest. A v2 link carries
+its record header digest in a separate field. Neither proves that a
+source can still be opened. The caller verifies the original receipt
+and current visibility separately. No graph or record body is read.

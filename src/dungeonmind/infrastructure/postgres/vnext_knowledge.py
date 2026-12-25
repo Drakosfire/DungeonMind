@@ -1006,6 +1006,12 @@ def _read_revision_header(
     ).fetchone()
     if row is None:
         return None
+    return _verify_revision_header(row, space_id, revision_id)
+
+
+def _verify_revision_header(
+    row: dict[str, Any], space_id: str, revision_id: str,
+) -> KnowledgeRevision:
     try:
         revision = KnowledgeRevision.model_validate(row["revision_payload"])
     except Exception as exc:
