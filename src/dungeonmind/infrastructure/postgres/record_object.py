@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, TypeVar
 
 from psycopg import Connection
 
@@ -62,6 +62,52 @@ class AdmittedRecordObject:
 
 
 @dataclass(frozen=True, slots=True)
+class RecordRelationshipSelection:
+    """One verified relationship binding and its exact directed intent."""
+
+    publication: RecordPublicationIntent
+    assertion_id: str
+    source_id: str
+    predicate: str
+    target_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedRecordRelationship:
+    space_id: str
+    child_revision_id: str
+    current_revision_id: str
+    source_epoch: int
+    assertion: ParsedAssertion
+
+
+_Selection = TypeVar("_Selection", RecordObjectSelection, RecordRelationshipSelection)
+
+
+def _existing_endpoints(conn: Connection[Any], selection: RecordRelationshipSelection) -> set[str]:
+    # Both identities must have existed before the edge and still be open.
+    # Read no labels or other claims from either endpoint.
+    pin = selection.publication
+    keys = {selection.source_id, selection.target_id}
+    rows = conn.execute(
+        """SELECT record_id, body FROM dungeonmind.knowledge_record_versions
+           WHERE space_id=%s AND kind='entities' AND record_id=ANY(%s::text[])
+             AND end_at IS NULL AND start_at < (
+                 SELECT event_id FROM dungeonmind.knowledge_head_events
+                 WHERE space_id=%s AND target_revision_id=%s AND event_kind='publish'
+             )""",
+        (pin.space_id, sorted(keys), pin.space_id, pin.expected_published_revision_id),
+    ).fetchall()
+    if (
+        len(rows) != len(keys)
+        or {r["record_id"] for r in rows} != keys
+        or any(Entity.model_validate(r["body"]).entity_id != r["record_id"] for r in rows)
+    ):
+        raise PersistenceIntegrityError("relationship endpoint membership changed")
+    return keys
+
+
+@dataclass(frozen=True, slots=True)
 class _Facts:
     space_id: str
     revision_id: str
@@ -93,21 +139,72 @@ def read_admitted_record_object(
     supplies a read-scoped source verifier. Return no partial result when any
     of the original facts is hidden. A missing receipt is not proof of failure.
     """
+    if not isinstance(selection, RecordObjectSelection):
+        raise PersistenceIntegrityError("expected an object selection")
+    result = _read_creation(
+        database, selection, request, source, source_intent, domain_policy, authorize
+    )
+    if result is None:
+        return None
+    child, current, epoch, assertions = result
+    return AdmittedRecordObject(
+        selection.publication.space_id, child, current, epoch, selection.entity_id, assertions
+    )
+
+
+def read_admitted_record_relationship(
+    database: PostgresDatabase,
+    *,
+    selection: RecordRelationshipSelection,
+    request: _Projection,
+    source: RecordSourceCommand,
+    source_intent: RecordPublicationIntent,
+    domain_policy: DomainAdmissionPolicy,
+    authorize: Callable[[Connection[Any], RecordRelationshipSelection, _Projection], bool],
+) -> AdmittedRecordRelationship | None:
+    """Read one exact edge between existing entities, without disclosing endpoint labels."""
+    if not isinstance(selection, RecordRelationshipSelection):
+        raise PersistenceIntegrityError("expected a relationship selection")
+    result = _read_creation(
+        database, selection, request, source, source_intent, domain_policy, authorize
+    )
+    if result is None:
+        return None
+    child, current, epoch, (assertion,) = result
+    return AdmittedRecordRelationship(
+        selection.publication.space_id, child, current, epoch, assertion
+    )
+
+
+def _read_creation(
+    database: PostgresDatabase,
+    selection: _Selection,
+    request: _Projection,
+    source: RecordSourceCommand,
+    source_intent: RecordPublicationIntent,
+    domain_policy: DomainAdmissionPolicy,
+    authorize: Callable[[Connection[Any], _Selection, _Projection], bool],
+) -> tuple[str, str, int, tuple[ParsedAssertion, ...]] | None:
     pin = selection.publication
+    if isinstance(selection, RecordObjectSelection):
+        assertion_ids = selection.assertion_ids
+        expected = {("entities", selection.entity_id)}
+    else:
+        assertion_ids = frozenset({selection.assertion_id})
+        expected = set()
+    expected.update(("assertions", key) for key in assertion_ids)
     projection = type(request).model_validate(request.model_dump(mode="json"))
-    if projection.space_id != pin.space_id or not selection.assertion_ids:
-        raise PersistenceIntegrityError("invalid record object selection")
+    if projection.space_id != pin.space_id or not assertion_ids:
+        raise PersistenceIntegrityError("invalid creation selection")
     with database.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         if authorize(conn, selection, projection.model_copy(deep=True)) is not True:
-            raise PermissionError("record object read denied")
+            raise PermissionError("record creation read denied")
         current = _current_record_parent(conn, pin.space_id, projection.revision_id)
         stored = _verify_transition(conn, pin, require_open=True)
         if stored is None:
             return None
         child = stored.revision
-        expected = {("entities", selection.entity_id)}
-        expected.update(("assertions", key) for key in selection.assertion_ids)
         audience = isinstance(projection, ProjectionRequestV2)
         if (
             stored.closed
@@ -122,28 +219,32 @@ def read_admitted_record_object(
         bodies = stored.current
         if bodies is None:
             raise PersistenceIntegrityError("missing current creation records")
-        if (
-            Entity.model_validate(bodies["entities", selection.entity_id]).entity_id
-            != selection.entity_id
-        ):
-            raise PersistenceIntegrityError("creation entity identity drift")
         _verified_source(conn, pin.space_id, source, source_intent, require_open=True)
         parts = build_native_source_write_parts(request=source._pinned_request(source_intent))
         evidence = {row.evidence_ref_id: _parse_evidence(row) for row in parts.evidence}
         model = AssertionV2 if audience else Assertion
-        claims = [
-            model.model_validate(bodies["assertions", key])
-            for key in sorted(selection.assertion_ids)
-        ]
-        if any(
-            isinstance(row.value, EntityRefValue) or not row.metadata.evidence_ref_ids
-            for row in claims
-        ):
-            raise PersistenceIntegrityError("expected standalone evidence-backed facts")
-        assertions = _parse_assertion_rows(
-            claims, {selection.entity_id}, evidence, audience_schema=audience
-        )
-        if assertions.keys() != selection.assertion_ids:
+        claims = [model.model_validate(bodies["assertions", key]) for key in sorted(assertion_ids)]
+        if any(not row.metadata.evidence_ref_ids for row in claims):
+            raise PersistenceIntegrityError("expected evidence-backed claims")
+        if isinstance(selection, RecordObjectSelection):
+            entity = Entity.model_validate(bodies["entities", selection.entity_id])
+            if entity.entity_id != selection.entity_id or any(
+                isinstance(row.value, EntityRefValue) for row in claims
+            ):
+                raise PersistenceIntegrityError("expected standalone object facts")
+            entities = {entity.entity_id}
+        else:
+            (edge,) = claims
+            if (
+                not isinstance(edge.value, EntityRefValue)
+                or edge.subject_entity_id != selection.source_id
+                or edge.predicate != selection.predicate
+                or edge.value.entity_id != selection.target_id
+            ):
+                raise PersistenceIntegrityError("relationship differs from directed intent")
+            entities = _existing_endpoints(conn, selection)
+        assertions = _parse_assertion_rows(claims, entities, evidence, audience_schema=audience)
+        if assertions.keys() != assertion_ids:
             raise PersistenceIntegrityError("creation assertion identity drift")
         epoch = conn.execute(
             "SELECT epoch FROM dungeonmind.knowledge_native_source_authority WHERE singleton_id=1"
@@ -190,11 +291,4 @@ def read_admitted_record_object(
             child.revision_id != current.revision_id and visible_at(child.revision_id) != visible
         ):
             return None
-        return AdmittedRecordObject(
-            pin.space_id,
-            child.revision_id,
-            current.revision_id,
-            epoch,
-            selection.entity_id,
-            visible,
-        )
+        return child.revision_id, current.revision_id, epoch, visible
