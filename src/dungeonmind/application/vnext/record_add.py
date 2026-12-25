@@ -45,6 +45,10 @@ from .record_revision import RecordRevision, change_digest
 _Contribution = ProspectiveKnowledgeContribution | ProspectiveKnowledgeContributionV2
 
 
+class RecordLinkAdmissionDenied(PermissionError):
+    """No publication existed and the locked endpoint check refused a new link."""
+
+
 @dataclass(frozen=True, slots=True)
 class AddLookup:
     space_id: str

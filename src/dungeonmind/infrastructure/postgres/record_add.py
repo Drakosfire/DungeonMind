@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from psycopg import Connection
 
@@ -42,6 +42,9 @@ from .record_append import (
 from .record_head import _current_record_parent
 from .record_source import RecordSourceCommand, _read_source
 from .vnext_knowledge import _insert_prospective_result, _read_head, _read_result_row
+
+if TYPE_CHECKING:
+    from .record_neighborhood import RecordLinkAdmission
 
 _Contribution = ProspectiveKnowledgeContribution | ProspectiveKnowledgeContributionV2
 
@@ -202,6 +205,7 @@ class RecordAddCommand:
     # When a coordinator has reviewed a record parent, bind the complete
     # header on every plan, including locked dispatch and historical retry.
     expected_parent_header_sha256: str | None = None
+    link_admission: RecordLinkAdmission | None = None
 
     def _authorized_contribution(self, conn: Connection[Any]) -> _Contribution:
         contribution = self.contribution.model_copy(deep=True)
@@ -264,6 +268,10 @@ class RecordAddCommand:
         ) -> RecordAppend:
             if plan is None or parent.revision_id != plan.revision.parent_revision_id:
                 raise PersistenceIntegrityError("record creation parent drift")
+            if self.link_admission is not None:
+                self.link_admission.check_locked(
+                    conn, plan, self.domain_contract, self.semantic_profile
+                )
             result = _result(plan, self.publication_id)
             return RecordAppend(
                 plan.revision, plan.rows, lambda c, _: _insert_prospective_result(c, result)
