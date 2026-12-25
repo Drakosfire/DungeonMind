@@ -88,7 +88,7 @@ def test_schema_migration_and_rollback_preserve_receipts_and_other_space(pg):
     assert repo.get_revision(SPACE, unrelated.revision.revision_id) == unrelated
 
 
-def test_retirement_cuts_history_without_resurrecting_content(pg, monkeypatch):
+def test_retirement_breaks_transition_proof_without_resurrecting_content(pg, monkeypatch):
     repo = PostgresKnowledgeRevisionRepository(pg.database)
     graph = genesis_command().graph_payload
     first = _publish(repo, graph)
@@ -109,7 +109,7 @@ def test_retirement_cuts_history_without_resurrecting_content(pg, monkeypatch):
     result = history.rehearse_history(pg.database, space_id=SPACE)
     # The next available revision has an unavailable parent despite the gap in event IDs.
     assert verified == [first.revision.revision_id]
-    assert result == history.HistoryRehearsal(2, 1, 6, 6)
+    assert result == history.HistoryRehearsal(2, 1, 6, 3, residual_records=3)
     assert repo.get_revision(SPACE, retired.revision.revision_id) is None
     with pg.database.transaction() as conn:
         conn.execute(

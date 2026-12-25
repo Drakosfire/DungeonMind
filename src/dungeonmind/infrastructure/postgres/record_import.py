@@ -7,7 +7,7 @@ from typing import Any
 from psycopg import Connection
 
 from ...application.vnext.records import StoredKnowledgeRevision
-from ...domain.canonical import sha256_text
+from ...domain.canonical import canonical_json, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .relational_history import _KEYS, HistoryRehearsal, _lineage, _rehearse
@@ -139,7 +139,7 @@ def verify_record_import(
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         _require_head(conn, space_id, expected_head_revision_id)
         positions = _lineage(conn, space_id)
-        total = retired = 0
+        total = retired = residual_records = 0
         for step, rid in positions:
             original = _read_revision(conn, space_id, rid)
             if original is None:
@@ -147,9 +147,11 @@ def verify_record_import(
                     conn, space_id, rid, retired_only=True
                 ):
                     raise PersistenceIntegrityError("unavailable revision or retired head")
-                _load_graph(conn, space_id, rid)
-                if any(_export_import(conn, space_id, step).values()):
-                    raise PersistenceIntegrityError("stored record spans retired history")
+                original_residual = _load_graph(conn, space_id, rid)
+                restored = _export_import(conn, space_id, step)
+                if canonical_json(restored) != canonical_json(original_residual):
+                    raise PersistenceIntegrityError("stored historical residual mismatch")
+                residual_records += sum(map(len, restored.values()))
                 retired += 1
             else:
                 imported = _read_imported_revision(conn, space_id, rid)
@@ -162,4 +164,6 @@ def verify_record_import(
         ).fetchone()
         if count is None:
             raise PersistenceIntegrityError("missing stored record count")
-        return HistoryRehearsal(len(positions) - retired, retired, total, count["n"])
+        return HistoryRehearsal(
+            len(positions) - retired, retired, total, count["n"], residual_records
+        )

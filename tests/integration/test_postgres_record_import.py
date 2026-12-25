@@ -110,7 +110,7 @@ def test_stale_and_partial_imports_fail_without_overwriting_durable_rows(pg):
     assert _rows(db) == damaged
 
 
-def test_reimport_after_permanent_deletion_verifies_gap_without_resurrection(pg):
+def test_reimport_after_permanent_deletion_verifies_residual_without_resurrection(pg):
     db = pg.database
     repo = PostgresKnowledgeRevisionRepository(db)
     graph = genesis_command().graph_payload
@@ -124,7 +124,8 @@ def test_reimport_after_permanent_deletion_verifies_gap_without_resurrection(pg)
     assert not _rows(db)
     pin = _pin(repo)
     report = records.import_record_history(db, **pin)
-    assert report == records.verify_record_import(db, **pin) == HistoryRehearsal(2, 1, 6, 6)
+    assert report == records.verify_record_import(db, **pin)
+    assert report == HistoryRehearsal(2, 1, 6, 3, residual_records=3)
     assert all(row["record_id"] != "ent:bob" for row in _rows(db))
     assert repo.get_revision(SPACE, retired.revision.revision_id) is None
     assert export_record_graph(db, space_id=SPACE, revision_id=retired.revision.revision_id) is None
@@ -196,3 +197,68 @@ def test_exact_imported_read_rejects_corruption_without_snapshot_fallback(pg, st
         conn.execute(statement)
     with pytest.raises(PersistenceIntegrityError, match=error):
         records.read_imported_revision(db, space_id=SPACE, revision_id=rid)
+
+
+def _retired_history(pg):
+    repo = PostgresKnowledgeRevisionRepository(pg.database)
+    graph = genesis_command().graph_payload
+    for key in ("ent:bob", "ent:historical"):
+        graph["entities"].insert(0, {"schema_version": "dm_entity_v1", "entity_id": key})
+    first = _publish(repo, graph)
+    graph["entities"].pop(0)
+    second = _publish(repo, graph)
+    host = Host(pg)
+    host.api.confirm(
+        **host.fence(host.api.preview(request=host.request("entity", "ent:alice"))),
+        confirmed=True,
+    )
+    return repo, first.revision.revision_id, second.revision.revision_id
+
+
+def test_historical_only_record_survives_two_purges_without_a_readable_retired_pin(pg):
+    db = pg.database
+    repo, first, second = _retired_history(pg)
+    pin = _pin(repo)
+    report = records.import_record_history(db, **pin)
+    assert report == records.verify_record_import(db, **pin)
+    assert report == records.import_record_history(db, **pin)
+    assert report.retired_revisions == 2 and report.residual_records == 5
+    assert {r["record_id"] for r in _rows(db)} == {"ent:historical", "ent:bob", "ev:lab"}
+    previous = pin["expected_head_revision_id"]
+    host = Host(pg)
+    host.api.confirm(
+        **host.fence(host.api.preview(request=host.request("entity", "ent:bob"))),
+        confirmed=True,
+    )
+    assert not _rows(db)
+    pin = _pin(repo)
+    report = records.import_record_history(db, **pin)
+    assert report == records.verify_record_import(db, **pin)
+    assert report.retired_revisions == 3 and report.residual_records == 4
+    assert {r["record_id"] for r in _rows(db)} == {"ent:historical", "ev:lab"}
+    for rid in (first, second, previous):
+        assert records.read_imported_revision(db, space_id=SPACE, revision_id=rid) is None
+        assert export_record_graph(db, space_id=SPACE, revision_id=rid) is None
+    current = records.read_imported_revision(
+        db, space_id=SPACE, revision_id=pin["expected_head_revision_id"]
+    )
+    assert current.graph_payload["entities"] == []
+
+
+def test_damaged_closed_residual_detected_even_when_all_retained_exports_match(pg):
+    db = pg.database
+    repo, _, _ = _retired_history(pg)
+    pin = _pin(repo)
+    records.import_record_history(db, **pin)
+    with db.transaction() as conn:
+        assert conn.execute(
+            """DELETE FROM dungeonmind.knowledge_record_versions
+               WHERE record_id='ent:historical' AND end_at IS NOT NULL"""
+        ).rowcount == 1
+    head = pin["expected_head_revision_id"]
+    restored = records.read_imported_revision(db, space_id=SPACE, revision_id=head)
+    assert restored == repo.get_revision(SPACE, head)
+    with pytest.raises(PersistenceIntegrityError, match="stored historical residual mismatch"):
+        records.verify_record_import(db, **pin)
+    with pytest.raises(PersistenceIntegrityError, match="stored record intervals differ"):
+        records.import_record_history(db, **pin)
