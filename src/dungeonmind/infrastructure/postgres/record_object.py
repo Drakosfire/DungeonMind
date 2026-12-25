@@ -1,4 +1,4 @@
-"""Read the still-visible claims of one verified standalone creation."""
+"""Read the still-visible claims of one verified creation."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_add import _verified_source
 from .record_append import _verify_transition
+from .record_connected import ConnectedCreation
 from .record_head import _current_record_parent
 from .record_source import RecordSourceCommand
 from .vnext_sources import NativeSourceReadProjection, _PostgresNativeTextSourceView
@@ -84,14 +85,30 @@ class AdmittedRecordRelationship:
     assertion: ParsedAssertion
 
 
-_Selection = TypeVar("_Selection", RecordObjectSelection, RecordRelationshipSelection)
+@dataclass(frozen=True, slots=True)
+class RecordConnectedSelection:
+    publication: RecordPublicationIntent
+    entity_id: str
+    assertion_ids: frozenset[str]
+    relationship_id: str
+    intent: ConnectedCreation
 
 
-def _existing_endpoints(conn: Connection[Any], selection: RecordRelationshipSelection) -> set[str]:
-    # Both identities must have existed before the edge and still be open.
-    # Read no labels or other claims from either endpoint.
-    pin = selection.publication
-    keys = {selection.source_id, selection.target_id}
+@dataclass(frozen=True, slots=True)
+class AdmittedConnectedCreation:
+    creation: AdmittedRecordObject
+    relationship: ParsedAssertion
+
+
+_Selection = TypeVar(
+    "_Selection", RecordObjectSelection, RecordRelationshipSelection, RecordConnectedSelection
+)
+
+
+def _existing_endpoints(
+    conn: Connection[Any], pin: RecordPublicationIntent, keys: set[str]
+) -> set[str]:
+    # Only the inherited IDs must already have existed. Never read their labels.
     rows = conn.execute(
         """SELECT record_id, body FROM dungeonmind.knowledge_record_versions
            WHERE space_id=%s AND kind='entities' AND record_id=ANY(%s::text[])
@@ -191,6 +208,58 @@ def read_admitted_record_relationship(
     )
 
 
+def read_admitted_connected_creation(
+    database: PostgresDatabase,
+    *,
+    selection: RecordConnectedSelection,
+    request: _Projection,
+    source: RecordSourceCommand,
+    source_intent: RecordPublicationIntent,
+    domain_policy: DomainAdmissionPolicy,
+    source_projection: NativeSourceReadProjection,
+    authorize: Callable[[Connection[Any], RecordConnectedSelection, _Projection], bool],
+) -> AdmittedConnectedCreation | None:
+    """Return all admitted direct facts and the exact edge together or neither."""
+    # The endpoint reader also depends on this module's shared fact index.
+    from .record_neighborhood import _require_local_policy
+
+    _require_local_policy(domain_policy, source_projection)
+    if (
+        not isinstance(selection, RecordConnectedSelection)
+        or not isinstance(selection.intent, ConnectedCreation)
+        or not isinstance(selection.assertion_ids, frozenset)
+        or not selection.assertion_ids
+        or selection.relationship_id in selection.assertion_ids
+    ):
+        raise PersistenceIntegrityError("invalid connected creation selection")
+    result = _read_creation(
+        _creation_snapshot(database),
+        selection,
+        request,
+        source,
+        source_intent,
+        domain_policy,
+        authorize,
+        source_projection=source_projection,
+    )
+    if result is None:
+        return None
+    child, current, epoch, assertions = result
+    claims = {row.assertion_id: row for row in assertions}
+    edge = claims.pop(selection.relationship_id, None)
+    if edge is None or claims.keys() != selection.assertion_ids:
+        raise PersistenceIntegrityError("incomplete connected creation result")
+    creation = AdmittedRecordObject(
+        selection.publication.space_id,
+        child,
+        current,
+        epoch,
+        selection.entity_id,
+        tuple(claims.values()),
+    )
+    return AdmittedConnectedCreation(creation, edge)
+
+
 @contextmanager
 def _creation_snapshot(database: PostgresDatabase) -> Iterator[Connection[Any]]:
     with database.transaction() as conn:
@@ -210,8 +279,10 @@ def _read_creation(
     source_projection: NativeSourceReadProjection | None = None,
 ) -> tuple[str, str, int, tuple[ParsedAssertion, ...]] | None:
     pin = selection.publication
-    if isinstance(selection, RecordObjectSelection):
+    if isinstance(selection, (RecordObjectSelection, RecordConnectedSelection)):
         assertion_ids = selection.assertion_ids
+        if isinstance(selection, RecordConnectedSelection):
+            assertion_ids = assertion_ids | {selection.relationship_id}
         expected = {("entities", selection.entity_id)}
     else:
         assertion_ids = frozenset({selection.assertion_id})
@@ -249,13 +320,18 @@ def _read_creation(
         claims = [model.model_validate(bodies["assertions", key]) for key in sorted(assertion_ids)]
         if any(not row.metadata.evidence_ref_ids for row in claims):
             raise PersistenceIntegrityError("expected evidence-backed claims")
-        if isinstance(selection, RecordObjectSelection):
+        if isinstance(selection, (RecordObjectSelection, RecordConnectedSelection)):
             entity = Entity.model_validate(bodies["entities", selection.entity_id])
-            if entity.entity_id != selection.entity_id or any(
-                isinstance(row.value, EntityRefValue) for row in claims
-            ):
-                raise PersistenceIntegrityError("expected standalone object facts")
+            if entity.entity_id != selection.entity_id:
+                raise PersistenceIntegrityError("creation entity identity drift")
             entities = {entity.entity_id}
+            if isinstance(selection, RecordConnectedSelection):
+                link = selection.intent.verify(entity.entity_id, claims)
+                if link != selection.relationship_id:
+                    raise PersistenceIntegrityError("connected creation relationship ID drift")
+                entities.update(_existing_endpoints(conn, pin, {selection.intent.existing_id}))
+            elif any(isinstance(row.value, EntityRefValue) for row in claims):
+                raise PersistenceIntegrityError("expected standalone object facts")
         else:
             (edge,) = claims
             if (
@@ -265,7 +341,7 @@ def _read_creation(
                 or edge.value.entity_id != selection.target_id
             ):
                 raise PersistenceIntegrityError("relationship differs from directed intent")
-            entities = _existing_endpoints(conn, selection)
+            entities = _existing_endpoints(conn, pin, {selection.source_id, selection.target_id})
         assertions = _parse_assertion_rows(claims, entities, evidence, audience_schema=audience)
         if assertions.keys() != assertion_ids:
             raise PersistenceIntegrityError("creation assertion identity drift")
