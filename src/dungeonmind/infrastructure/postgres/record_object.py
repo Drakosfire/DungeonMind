@@ -220,6 +220,30 @@ def read_admitted_connected_creation(
     authorize: Callable[[Connection[Any], RecordConnectedSelection, _Projection], bool],
 ) -> AdmittedConnectedCreation | None:
     """Return all admitted direct facts and the exact edge together or neither."""
+    return _read_connected_creation(
+        _creation_snapshot(database),
+        selection=selection,
+        request=request,
+        source=source,
+        source_intent=source_intent,
+        domain_policy=domain_policy,
+        source_projection=source_projection,
+        authorize=authorize,
+    )
+
+
+def _read_connected_creation(
+    transaction: AbstractContextManager[Connection[Any]],
+    *,
+    selection: RecordConnectedSelection,
+    request: _Projection,
+    source: RecordSourceCommand,
+    source_intent: RecordPublicationIntent,
+    domain_policy: DomainAdmissionPolicy,
+    source_projection: NativeSourceReadProjection,
+    authorize: Callable[[Connection[Any], RecordConnectedSelection, _Projection], bool],
+) -> AdmittedConnectedCreation | None:
+    """Return all admitted direct facts and the exact edge together or neither."""
     # The endpoint reader also depends on this module's shared fact index.
     from .record_neighborhood import _require_local_policy
 
@@ -233,7 +257,7 @@ def read_admitted_connected_creation(
     ):
         raise PersistenceIntegrityError("invalid connected creation selection")
     result = _read_creation(
-        _creation_snapshot(database),
+        transaction,
         selection,
         request,
         source,
