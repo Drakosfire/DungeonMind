@@ -374,3 +374,24 @@ No grants or storage activation are included. After restore verify all three
 receipt routes, invoker permissions and the dedicated discard guard owner.
 Run the restricted role probe before enabling writes. Downgrade refuses
 marked PDF receipts. Preserve those receipts and recover forward.
+
+## World registration release in 0041
+
+Drain deletion and conversion writers before changing these functions.
+No application privileges are granted. Only the trusted World deletion
+service should receive EXECUTE on `dungeonmind.release_record_world(text)`.
+Keep the dedicated guard role isolated. It needs no new table permissions.
+
+Core must lock the source epoch and World, validate the authorized inventory
+and remove the exact counted rows before requesting registration release.
+The function rejects surviving intervals. It replaces the registration with
+an empty one for the existing space DELETE trigger to consume. No other
+transaction sees that intermediate state. A deferred constraint prevents
+commit unless the registration is gone, the World receipt exists and both
+identity claims are retired. The guard checks structural state. Core still
+verifies the decision, request, inventory and receipt before commit.
+
+After restore check function ownership, grants and the deferred trigger.
+Test a release without a receipt and verify the registration survives
+rollback. Downgrade removes this capability and leaves historical receipts
+and identity claims intact. Recheck permissions after re-upgrade.
