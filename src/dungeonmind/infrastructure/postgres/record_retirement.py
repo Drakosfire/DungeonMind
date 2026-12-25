@@ -13,12 +13,12 @@ from ...application.vnext.record_revision import RecordRevision
 from ...contracts.vnext.deletion import DeletionRequest
 from ...domain.canonical import canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
-from .record_append import _header
+from .record_append import _header, _publication_header
 from .record_export import _record_graph, _verify_suffix
 from .record_import import _export_import, _read_imported_revision
+from .record_retired_add import _audit_retired_add
 from .relational_history import _KEYS, _lineage
 from .vnext_deletion import _source_proofs
-from .vnext_knowledge import _read_revision_header
 
 
 @dataclass(frozen=True)
@@ -62,13 +62,16 @@ def _graph_at(
     conn: Connection[Any], space: str, step: int, rid: str, retired: dict[str, str]
 ) -> tuple[dict[str, Any], bool]:
     if rid in retired:
-        ancestor = _read_revision_header(conn, space, rid, retired_only=True)
-        if ancestor is None:
-            raise PersistenceIntegrityError("missing retired header")
-        graph = _export_import(conn, space, step)
+        header, actual = _publication_header(conn, space, rid, retired=True)
+        if actual != step:
+            raise PersistenceIntegrityError("retired event drift")
+        if isinstance(header, RecordRevision):
+            _audit_retired_add(conn, header, step)
+            graph = _record_graph(conn, header, step)
+        else:
+            graph = _export_import(conn, space, step)
         if canonical_sha256(graph) != retired[rid]:
             raise PersistenceIntegrityError("retired record residual drift")
-        header = ancestor
     else:
         header, actual = _header(conn, space, rid)
         if actual != step:
@@ -86,7 +89,7 @@ def _graph_at(
     if header.migration_origin_ref is not None:
         raise DeletionRefused("external_authority")
     decode_native_graph_payload(graph, graph_schema=header.graph_schema)
-    return graph, False
+    return graph, isinstance(header, RecordRevision)
 
 
 def _check_protected(
