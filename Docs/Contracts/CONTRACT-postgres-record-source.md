@@ -268,3 +268,19 @@ A converted extension retains its original snapshot proof. For an extension
 published on record storage, the returned intent identifies the extension
 and its receipt binds the original admission. This is a provenance read.
 It does not replay the extension or authorize a dependent edit.
+
+### Citing record extensions in dependent creations
+
+For a record extension, pass `RecordExtensionUse` with the approved lookup
+and the extension's own publication intent to preparation and the Add command.
+Supply the reviewed parent header separately. The extension revision may be
+older than the reviewed parent. Check the exact selected evidence and current
+source authority again under the publication locks. The dependent edit cannot
+create a new source, replace the extension or cite a sibling span.
+
+After withdrawal, the existing read-only commit reconciliation requires
+separate recovery authorization and the original admission journal. It
+authenticates the extension and proves the selection was current after the
+extension and before withdrawal. A verified prior edit can be reconciled.
+Absence confers no retry authority. Ordinary publication and passage reads
+remain closed.

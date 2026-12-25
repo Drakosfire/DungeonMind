@@ -60,7 +60,7 @@ def _command(parent, pins, root, epoch, body):
                 standing_selector=["established"],
             ),
             **pins,
-            domain_policy=AlwaysAdmitPolicy("test.native-source.allow"),
+            domain_policy=AlwaysAdmitPolicy(pins["domain_contract"].admission_policy_id),
         ),
         source_projection=lambda _, rows: [row[0] for row in rows],
     )
