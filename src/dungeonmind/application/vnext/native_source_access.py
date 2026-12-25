@@ -94,9 +94,25 @@ class NativeTextSourceMembership:
         return self.evidence_by_id.get(evidence_ref_id)
 
 
+@dataclass(frozen=True, slots=True)
+class _AssertionSupportMembership:
+    """Only support admitted for one assertion. Record headers have no graph digest."""
+
+    identity: KnowledgeRevision | RecordRevision
+    evidence_by_id: FrozenDict[str, ParsedEvidenceRef]
+
+    def get_evidence(self, evidence_ref_id: str) -> ParsedEvidenceRef | None:
+        return self.evidence_by_id.get(evidence_ref_id)
+
+
 _MembershipT = TypeVar(
     "_MembershipT",
-    bound=ParsedKnowledgeRevision | ParsedGraphOverview | NativeTextSourceMembership,
+    bound=(
+        ParsedKnowledgeRevision
+        | ParsedGraphOverview
+        | NativeTextSourceMembership
+        | _AssertionSupportMembership
+    ),
     covariant=True,
 )
 
@@ -537,6 +553,8 @@ def refresh_native_text_source_access_scope(
 
 
 def _validate_refresh_identity(context: NativeTextSourceAccessContext) -> None:
+    if isinstance(context.parsed, _AssertionSupportMembership):
+        raise KnowledgeReadContextIntegrityError("assertion support requires fresh admission")
     identity = context.parsed.identity
     if (
         not context.space_id.strip()
