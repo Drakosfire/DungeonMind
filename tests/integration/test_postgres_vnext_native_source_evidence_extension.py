@@ -574,7 +574,7 @@ def test_populated_extension_authority_refuses_downgrade(pg):
             conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()[
                 "version_num"
             ]
-            == "0039_checkpoint_receipt"
+            == "0040_record_pdf_receipt"
         )
 
 

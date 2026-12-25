@@ -353,3 +353,24 @@ Before enabling a service, verify a denied confirmation leaves the graph
 intact. Verify explicit checkpoint permission then allows confirmation.
 Revoke that permission and check receipt, decision and retry from the
 locked recovery scope. None of those reads should need a second mutation.
+
+## Record-backed PDF receipts in 0040
+
+Drain deletion writers for upgrade. A marked PDF receipt names the existing
+graph head in `pdf_head_revision_id`. Its checkpoint parent must be null.
+Earlier receipts keep their JSON and a null PDF marker. Unmarked receipts
+continue through the existing checkpoint or legacy path.
+
+Only a trusted service with explicit EXECUTE on
+`dungeonmind.check_record_pdf_receipt()` and DELETE on the PDF table can
+insert a marked receipt. It needs to read the registration, PDF identities,
+publication and header fields and lock the head and revision. The trigger
+checks the current publication and absence of both PDF identities in that
+World. Core must serialize source writes, verify permission, dependencies
+and bytes, remove exactly one row, advance the source epoch and verify both
+ledgers. An absence check alone cannot prove a deletion.
+
+No grants or storage activation are included. After restore verify all three
+receipt routes, invoker permissions and the dedicated discard guard owner.
+Run the restricted role probe before enabling writes. Downgrade refuses
+marked PDF receipts. Preserve those receipts and recover forward.

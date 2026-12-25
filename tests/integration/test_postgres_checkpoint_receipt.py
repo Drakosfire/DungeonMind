@@ -75,6 +75,7 @@ def test_only_granted_checkpoint_writer_can_save_and_downgrade_refuses_loss(pend
     assert _export(db, stored.revision.revision_id) == stored._payload_json.encode()
     before = _saved(db)
     with db.connect() as conn, pytest.raises(errors.RaiseException, match="checkpoint receipt"):
+        _migration(conn, monkeypatch, "0040_record_pdf_receipt")["downgrade"]()
         _migration(conn, monkeypatch, "0039_checkpoint_receipt")["downgrade"]()
     assert _saved(db) == before
 
