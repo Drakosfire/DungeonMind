@@ -113,3 +113,36 @@ def test_rewound_head_cannot_expose_newer_open_intervals(admitted):
         )
     with pytest.raises(PersistenceIntegrityError, match="invalid current record parent"):
         _read(db, command)
+
+
+def test_complete_reviewed_parent_digest_required_on_dispatch_and_historical_retry(admitted):
+    db, receipt, make = admitted
+    source = receipt.publication_receipt.published_revision_id
+    command = make("person", source)
+    selection = _read(db, command)
+    digest = selection.parent.header_sha256
+    assert digest == command.source_intent.header_sha256
+    assert command.source_intent.expected_published_revision_id == source
+    command = replace(command, expected_parent_header_sha256=digest)
+    pin = command.prepare(db)
+    # Preserve the short address while changing the rest of the reviewed digest.
+    wrong = replace(
+        command, expected_parent_header_sha256=digest[:-1] + ("0" if digest[-1] != "0" else "1")
+    )
+    with pytest.raises(PersistenceIntegrityError, match="reviewed record parent"):
+        wrong.prepare(db)
+    with pytest.raises(PersistenceIntegrityError, match="reviewed record parent"):
+        wrong.dispatch(db, pin)
+    assert command.read(db, pin) is None
+    command.dispatch(db, pin)
+    saved = command.read(db, pin)
+    assert saved.published_revision_id == pin.expected_published_revision_id
+    person = next(r.durable_id for r in saved.results if r.result_kind == "entity")
+    link = make("link", saved.published_revision_id, person)
+    link.dispatch(db, link.prepare(db))
+    with pytest.raises(PersistenceIntegrityError, match="reviewed record parent"):
+        wrong.read(db, pin)
+    with pytest.raises(PersistenceIntegrityError, match="reviewed record parent"):
+        wrong.dispatch(db, pin)
+    command.dispatch(db, pin)
+    assert command.read(db, pin) == saved

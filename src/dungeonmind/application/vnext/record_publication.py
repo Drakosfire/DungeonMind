@@ -10,7 +10,7 @@ from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .errors import KnowledgePublicationIdempotencyConflictError
-from .record_revision import RecordRevision, RecordVersions
+from .record_revision import RecordRevision, RecordVersions, record_revision_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +22,11 @@ class RecordPublicationIntent:
     command_sha256: str
     header_sha256: str
 
+    @property
+    def expected_published_revision_id(self) -> str:
+        """For uncertain outcomes only. This address is never proof of a commit."""
+        return record_revision_id(self.header_sha256)
+
     @classmethod
     def from_plan(cls, publication_id: str, revision: RecordRevision) -> RecordPublicationIntent:
         if not publication_id.strip():
@@ -30,7 +35,7 @@ class RecordPublicationIntent:
             revision.space_id,
             publication_id,
             revision.command_sha256,
-            canonical_sha256(revision.model_dump(mode="json")),
+            revision.header_sha256,
         )
 
     def verify(
