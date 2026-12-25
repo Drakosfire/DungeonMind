@@ -126,3 +126,18 @@ the scope to verify the actual bytes and check the admission separately.
 The selection grants no authority to inspect sibling evidence, infer
 assertion visibility or dispatch an edit. A missing or withdrawn witness
 must never trigger a fallback to another revision.
+
+### Original text admissions after conversion
+
+After independent source admission, use `read_converted_passage` for a
+v1 admission in record storage. The selected ID must still belong to its
+original evidence interval. Core verifies the original publication event,
+receipt, immutable source and exact span at the current authority epoch.
+This check never writes a second source, changes an ID or returns text.
+
+`ConvertedPassageIntent` pins the original receipt and selected evidence
+separately from the reviewed parent. Its envelope digest covers the typed
+parent metadata, including the schema. It can therefore bind a converted
+v1 parent or a subsequent v2 parent without deriving a new address.
+It cannot authorize an edit or establish that one was committed.
+A new admission or an extension requires its own verifier.
