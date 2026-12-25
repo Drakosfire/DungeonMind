@@ -43,6 +43,7 @@ class _EntityFacts(_Facts):
     entity_ids: frozenset[str]
     aliases: tuple[ParsedIdentityAlias, ...]
     by_subject: Mapping[str, tuple[str, ...]]
+    by_target: Mapping[str, tuple[str, ...]]
 
     def get_entity(self, entity_id: str) -> ParsedEntity | None:
         return ParsedEntity(entity_id) if entity_id in self.entity_ids else None
@@ -61,11 +62,7 @@ class _EntityFacts(_Facts):
         )
 
     def get_incoming_entity_ref_assertion_ids(self, entity_id: str) -> tuple[str, ...]:
-        return tuple(
-            k
-            for k, a in self.assertions.items()
-            if isinstance(a.value, ParsedEntityRefValue) and a.value.entity_id == entity_id
-        )
+        return self.by_target.get(entity_id, ())
 
 
 def _entity_facts(
@@ -127,8 +124,11 @@ def _with_entities(
     facts: _Facts, ids: frozenset[str], aliases: tuple[ParsedIdentityAlias, ...] = ()
 ) -> _EntityFacts:
     subjects: dict[str, list[str]] = {}
+    targets: dict[str, list[str]] = {}
     for key, claim in facts.assertions.items():
         subjects.setdefault(claim.subject_entity_id, []).append(key)
+        if isinstance(claim.value, ParsedEntityRefValue):
+            targets.setdefault(claim.value.entity_id, []).append(key)
     return _EntityFacts(
         facts.space_id,
         facts.revision_id,
@@ -139,6 +139,7 @@ def _with_entities(
         ids,
         aliases,
         {key: tuple(values) for key, values in subjects.items()},
+        {key: tuple(values) for key, values in targets.items()},
     )
 
 
