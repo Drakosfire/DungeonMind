@@ -43,3 +43,19 @@ writers use the same span insertion and term generation. The new adapter
 requires the 0033 admission index for bounded lookup at scale. No host
 routes to this code. Keep the 0032 activation check pending conversion,
 retirement and deletion support.
+
+## Reading text sources across conversion
+
+A source view at a pinned epoch can resolve metadata, origin and spans
+from both snapshot and record admissions. For record admissions it checks
+the ordered bindings against the mirrored spans and matches the complete
+nested publication receipt to the stored publication. A mixed batch adds
+one query for all selected record publications. Snapshot-only callers
+keep their original query count and receipt API.
+
+Metadata discovery uses the declared content digest and admission
+fingerprint. It does not fetch the source body or replay the original
+command. Exact text reads check the bytes. Projection and withdrawal
+still determine the returned artifact status. A view cannot prove that
+an operation committed or authorize another edit. Use exact reconciliation
+for that purpose. Snapshot extensions cannot add spans to a record receipt.

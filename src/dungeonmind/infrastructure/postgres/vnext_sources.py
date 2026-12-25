@@ -74,6 +74,7 @@ from ...application.vnext.errors import (
     KnowledgePublicationIdempotencyConflictError,
     NativeTextSourceAdmissionIntegrityError,
 )
+from ...application.vnext.record_revision import record_revision_id
 from ...application.vnext.records import StoredKnowledgeRevision
 from .database import SCHEMA, PostgresDatabase, ReadTransactions, jsonb
 from .vnext_knowledge import (
@@ -497,7 +498,13 @@ def _verify_native_record(
             if row["origin"] is None
             else NativeTextSourceOriginV1.model_validate(row["origin"])
         )
-        receipt = NativeSourceAdmissionReceiptV1.model_validate(row["receipt_payload"])
+        # Only source views select this alias. Snapshot receipt and writer APIs
+        # must never accept a record companion as a snapshot publication.
+        receipt: NativeSourceAdmissionReceiptV1 | NativeSourceAdmissionReceiptV2
+        if row.get("view_schema") == "dm_native_source_admission_receipt_v2":
+            receipt = NativeSourceAdmissionReceiptV2.model_validate(row["receipt_payload"])
+        else:
+            receipt = NativeSourceAdmissionReceiptV1.model_validate(row["receipt_payload"])
         body = bytes(row["body_bytes"]) if include_body else None
     except Exception as exc:
         raise PersistenceIntegrityError("native source record reconstruction failed") from exc
@@ -513,14 +520,32 @@ def _verify_native_record(
     )
     if expected != row["record_fingerprint"]:
         raise PersistenceIntegrityError("native source record fingerprint drift")
+    publication = receipt.publication_receipt
+    if isinstance(receipt, NativeSourceAdmissionReceiptV2) and (
+        publication.published_revision_id
+        != record_revision_id(receipt.publication_receipt.header_sha256)
+        or artifact.current_revision_id != revision.source_revision_id
+        or len(receipt.bindings) != len(proofs)
+        or any(
+            binding.span_id != proof.span_id
+            or binding.evidence_ref_id != proof.evidence_ref_id
+            or proof.source_revision_id != revision.source_revision_id
+            for binding, proof in zip(receipt.bindings, proofs, strict=True)
+        )
+    ):
+        raise PersistenceIntegrityError("record source binding drift")
     if (
-        receipt.space_id != space_id
-        or receipt.admission_id != admission_id
-        or receipt.command_sha256 != row["command_sha256"]
+        row.get("view_schema", receipt.schema_version) != receipt.schema_version
+        or publication.space_id != space_id
+        or publication.publication_id != admission_id
+        or (
+            receipt.command_sha256 if isinstance(receipt, NativeSourceAdmissionReceiptV1)
+            else publication.command_sha256
+        ) != row["command_sha256"]
         or receipt.source_authority_epoch != row["source_authority_epoch"]
         or receipt.source_artifact_id != row["source_artifact_id"]
         or receipt.source_revision_id != row["source_revision_id"]
-        or receipt.published_revision_id != row["published_revision_id"]
+        or publication.published_revision_id != row["published_revision_id"]
         or artifact.source_artifact_id != row["source_artifact_id"]
         or revision.source_revision_id != row["source_revision_id"]
         or revision.source_artifact_id != artifact.source_artifact_id
@@ -1391,6 +1416,36 @@ class _NativeSpanRecord:
     body_size: int
 
 
+def _check_view_publications(
+    conn: Connection[Any], space_id: str, records: Sequence[dict[str, Any]],
+) -> None:
+    """Bind each v2 companion to its stored publication in a single keyed read."""
+    expected = {
+        receipt.publication_receipt.publication_id: receipt.publication_receipt.model_dump(
+            mode="json"
+        )
+        for record in records
+        if isinstance(receipt := record["receipt"], NativeSourceAdmissionReceiptV2)
+    }
+    if not expected:
+        return
+    rows = conn.execute(
+        """
+        SELECT schema_version,space_id,publication_id,command_sha256,expected_parent_revision_id,
+               published_revision_id,header_sha256,change_sha256,status,record_fingerprint
+        FROM dungeonmind.knowledge_publication_receipts
+        WHERE space_id=%s AND publication_id=ANY(%s::text[]) AND graph_payload_sha256 IS NULL
+        """,
+        (space_id, sorted(expected)),
+    ).fetchall()
+    for row in rows:
+        fingerprint = row.pop("record_fingerprint")
+        if row != expected.pop(row["publication_id"], None) or canonical_sha256(row) != fingerprint:
+            raise PersistenceIntegrityError("record source publication drift")
+    if expected:
+        raise PersistenceIntegrityError("missing record source publication")
+
+
 class _PostgresNativeTextSourceView:
     __slots__ = ("_database", "_epoch", "_projection", "_space_id")
 
@@ -1481,7 +1536,8 @@ class _PostgresNativeTextSourceView:
                 rows = conn.execute(
                     sql.SQL(
                         """
-                        SELECT space_id, admission_id, command_sha256, source_authority_epoch,
+                        SELECT schema_version AS view_schema, space_id, admission_id,
+                               command_sha256, source_authority_epoch,
                                source_artifact_id, source_revision_id, published_revision_id,
                                source_artifact, source_revision, origin, span_proofs,
                                receipt_payload, record_fingerprint
@@ -1498,6 +1554,7 @@ class _PostgresNativeTextSourceView:
                     ),
                 ).fetchall()
                 records = tuple(_verified_native_metadata(conn, self._space_id, rows))
+                _check_view_publications(conn, self._space_id, records)
                 projected = self._project_artifacts(records, ())
                 for record in records:
                     revision = record["revision"]
@@ -1596,7 +1653,8 @@ class _PostgresNativeTextSourceView:
         with transaction as conn:
             rows = conn.execute(
                 sql.SQL("""
-                SELECT a.space_id, a.admission_id, a.command_sha256, a.source_authority_epoch,
+                SELECT a.schema_version AS view_schema, a.space_id, a.admission_id,
+                       a.command_sha256, a.source_authority_epoch,
                        a.source_artifact_id, a.source_revision_id, a.published_revision_id,
                        a.source_artifact, a.source_revision, a.origin, {},
                        octet_length(a.body_bytes) AS body_size, a.span_proofs,
@@ -1645,6 +1703,7 @@ class _PostgresNativeTextSourceView:
                 )
                 for row in rows
             ]
+            _check_view_publications(conn, self._space_id, records)
             projected = self._project_artifacts(records, withdrawn)
             for row, record in zip(rows, records, strict=True):
                 pair = (row["source_artifact_id"], row["source_revision_id"])
@@ -1920,6 +1979,9 @@ class _PostgresNativeTextSourceView:
         narrow: bool = False,
         diagnose_missing: bool = True,
     ) -> dict[str, tuple[NativeUtf8SpanProofV1, int]]:
+        if isinstance(record["receipt"], NativeSourceAdmissionReceiptV2):
+            # A v1 extension cannot establish additional bindings on a v2 admission.
+            return {}
         keys = [jsonb([{"span_id": span_id}]) for span_id in sorted(span_ids)]
         scope = (self._space_id, *pair, self._epoch)
         matches: dict[str, tuple[NativeUtf8SpanProofV1, int]] = {}
@@ -2022,7 +2084,8 @@ class _PostgresNativeTextSourceView:
             row = conn.execute(
                 sql.SQL(
                     """
-                    SELECT space_id, admission_id, command_sha256, source_authority_epoch,
+                    SELECT schema_version AS view_schema, space_id, admission_id,
+                           command_sha256, source_authority_epoch,
                            source_artifact_id, source_revision_id, published_revision_id,
                            source_artifact, source_revision, origin, body_bytes, span_proofs,
                            receipt_payload, record_fingerprint
@@ -2043,6 +2106,7 @@ class _PostgresNativeTextSourceView:
                 admission_id,
                 include_body=True,
             )
+            _check_view_publications(conn, self._space_id, (record,))
             span = next((proof for proof in record["proofs"] if proof.span_id == span_id), None)
             proof_epoch = record["epoch"]
             if span is None:
