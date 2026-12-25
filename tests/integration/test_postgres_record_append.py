@@ -99,6 +99,7 @@ def _command(parent, pins, key="source:1", body="one", store=_store):
 
     return dict(
         intent=RecordPublicationIntent.from_plan(key, child),
+        check_access=lambda conn: None,
         expected_parent_revision_id=parent.revision_id,
         plan_locked=plan_locked,
     )
@@ -119,7 +120,9 @@ def _read(db, command):
         assert len(transition.opened) == 1 and not transition.closed
         return transition
 
-    return read_record_append(db, intent=command["intent"], verify_companion=check)
+    return read_record_append(
+        db, intent=command["intent"], check_access=command["check_access"], verify_companion=check
+    )
 
 
 def test_recover_after_descendant_without_repeating_plan(seed):
@@ -129,7 +132,13 @@ def test_recover_after_descendant_without_repeating_plan(seed):
     assert commit_record_append(db, **first) is None
     saved = _read(db, first)
     assert (
-        read_record_append(db, intent=first["intent"], verify_companion=lambda *args: None) is None
+        read_record_append(
+            db,
+            intent=first["intent"],
+            check_access=first["check_access"],
+            verify_companion=lambda *args: None,
+        )
+        is None
     )
     second = _command(saved.revision, pins, "source:2")
     commit_record_append(db, **second)

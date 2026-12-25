@@ -165,11 +165,13 @@ def read_record_append(
     database: PostgresDatabase,
     *,
     intent: RecordPublicationIntent,
+    check_access: Callable[[Connection[Any]], None],
     verify_companion: Callable[[Connection[Any], RecordTransition], _Result],
 ) -> _Result | None:
     """Reconcile one exact operation with its companion on an independent connection."""
     with database.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        check_access(conn)
         stored = _verify_transition(conn, intent)
         return None if stored is None else verify_companion(conn, stored)
 
@@ -178,6 +180,7 @@ def commit_record_append(
     database: PostgresDatabase,
     *,
     intent: RecordPublicationIntent,
+    check_access: Callable[[Connection[Any]], None],
     expected_parent_revision_id: str,
     plan_locked: Callable[[Connection[Any], KnowledgeRevision | RecordRevision], RecordAppend],
 ) -> None:
@@ -194,6 +197,7 @@ def commit_record_append(
             "SELECT 1 FROM dungeonmind.knowledge_spaces WHERE space_id=%s FOR UPDATE", (space,)
         ).fetchone():
             raise PersistenceIntegrityError("missing record space")
+        check_access(conn)
         previous = _verify_transition(conn, intent)
         if previous is not None:
             if previous.revision.parent_revision_id != expected_parent_revision_id:
