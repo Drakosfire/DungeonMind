@@ -218,3 +218,13 @@ A view pinned before the extension cannot resolve its span. Current
 withdrawal and projection rules apply to the source artifact. Opening a
 span cannot establish a committed change for a caller. The original
 snapshot receipt API still rejects record extensions.
+
+### Protecting extension history during deletion planning
+
+An evidence publication must match one original admission or one
+extension. Verify both events and the exact stored spans before accepting
+the protected revision inventory. An extension cannot replace its source
+in that inventory or claim an edit that introduced no evidence. A missing
+or damaged companion blocks planning. Withdrawal removes access and
+leaves both historical introductions protected. The World removal audit
+still requires a complete inventory. This check grants no deletion authority.

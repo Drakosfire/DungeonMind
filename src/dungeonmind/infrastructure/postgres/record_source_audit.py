@@ -7,6 +7,10 @@ from typing import Any
 
 from psycopg import Connection
 
+from ...application.vnext.record_extension_receipt import (
+    RecordExtensionReceipt,
+    verify_record_extension,
+)
 from ...application.vnext.record_publication import RecordPublicationIntent
 from ...application.vnext.record_revision import RecordRevision
 from ...contracts.vnext.native_source import (
@@ -17,8 +21,14 @@ from ...contracts.vnext.native_source import (
 )
 from ...contracts.vnext.source import EvidenceRefV3, SourceArtifactV3
 from ...domain.errors import PersistenceIntegrityError
-from .record_append import _header, _verify_transition
+from .record_append import RecordTransition, _header, _verify_transition
 from .record_source import _read_source
+from .vnext_sources import (
+    _check_view_publications,
+    _read_native_span_rows,
+    _verify_native_record,
+    _view_extensions,
+)
 
 
 def _stored_request(
@@ -79,8 +89,78 @@ def _stored_request(
         raise PersistenceIntegrityError("invalid stored record source request") from exc
 
 
+def _audit_extension(
+    conn: Connection[Any],
+    intent: RecordPublicationIntent,
+    transition: RecordTransition,
+    step: int,
+    row: dict[str, Any],
+) -> None:
+    """Every original admission is also independently audited by the inventory."""
+    space = intent.space_id
+    root_id = row["original_admission_id"]
+    stored = conn.execute(
+        """SELECT a.*, a.schema_version AS view_schema, s.epoch,
+                  w.source_authority_epoch AS withdrawn_at
+           FROM dungeonmind.knowledge_native_source_admissions a
+           CROSS JOIN dungeonmind.knowledge_native_source_authority s
+           LEFT JOIN dungeonmind.knowledge_native_source_withdrawals w
+             ON w.space_id=a.space_id AND w.source_artifact_id=a.source_artifact_id
+             AND w.source_revision_id=a.source_revision_id
+           WHERE a.space_id=%s AND a.admission_id=%s AND s.singleton_id=1""",
+        (space, root_id),
+    ).fetchone()
+    if stored is None:
+        raise PersistenceIntegrityError("missing record extension root")
+    record = _verify_native_record(
+        stored, _read_native_span_rows(conn, space, root_id), space, root_id, include_body=True
+    )
+    _check_view_publications(conn, space, (record,))
+    root = record["receipt"]
+    _, introduced = _header(conn, space, root.publication_receipt.published_revision_id)
+    (companion,) = _view_extensions(conn, space, record, [row])
+    withdrawn_at = stored["withdrawn_at"]
+    if (
+        not isinstance(companion, RecordExtensionReceipt)
+        or introduced >= step
+        or (
+            withdrawn_at is not None
+            and not (companion.source_authority_epoch < withdrawn_at <= stored["epoch"])
+        )
+    ):
+        raise PersistenceIntegrityError("record extension outside source lifetime")
+    try:
+        evidence = [
+            EvidenceRefV3.model_validate(item["body"])
+            for item in conn.execute(
+                """SELECT body FROM dungeonmind.knowledge_record_versions
+                   WHERE space_id=%s AND kind='evidence' AND start_at=%s""",
+                (space, step),
+            )
+        ]
+    except ValueError as exc:
+        raise PersistenceIntegrityError("invalid extension evidence") from exc
+    # A withdrawn result has no readable bindings but the introduction remains protected.
+    verify_record_extension(
+        intent=intent,
+        revision=transition.revision,
+        publication=transition.receipt,
+        companion=companion,
+        root=root,
+        body=record["body"],
+        evidence=evidence,
+        current_epoch=stored["epoch"],
+        withdrawn=withdrawn_at is not None,
+    )
+
+
 def audit_record_publication(
-    conn: Connection[Any], space: str, publication_id: str, revision_id: str
+    conn: Connection[Any],
+    space: str,
+    publication_id: str,
+    revision_id: str,
+    *,
+    extension: dict[str, Any] | None = None,
 ) -> bool:
     """Return whether the authenticated transition introduced protected evidence.
 
@@ -99,6 +179,9 @@ def audit_record_publication(
         raise PersistenceIntegrityError("unsupported record source transition")
     if "evidence" not in kinds:
         return False
+    if extension is not None:
+        _audit_extension(conn, intent, transition, step, extension)
+        return True
     request = _stored_request(conn, child, step, publication_id)
     # Recompute the original command, bindings and proofs using the same
     # verifier as readback. Withdrawal removes access, never protection.

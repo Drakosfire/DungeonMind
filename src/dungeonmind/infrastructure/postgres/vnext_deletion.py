@@ -195,17 +195,34 @@ def _source_proofs(
         record_children = {
             key: rid for key, rid in record_children.items() if not audited_records[rid]
         }
+    extension_rows = conn.execute(
+        "SELECT * FROM dungeonmind.knowledge_native_source_extensions WHERE space_id=%s" + suffix,
+        (space,),
+    ).fetchall()
+    record_extensions = {}
+    for row in extension_rows:
+        payload = row["receipt_payload"]
+        if not isinstance(payload, dict):
+            raise PersistenceIntegrityError("invalid source extension payload")
+        if payload.get("schema_version") == "dm_native_source_evidence_extension_receipt_v2":
+            record_extensions[row["extension_id"]] = row
     record_sources = {
         key: rid
         for key, rid in record_children.items()
-        if audit_record_publication(conn, space, key, rid)
+        if audit_record_publication(conn, space, key, rid, extension=record_extensions.get(key))
     }
     record_admissions = {
         row["admission_id"]: row["published_revision_id"]
         for row in rows
         if row["schema_version"] == "dm_native_source_admission_receipt_v2"
     }
-    if record_sources != record_admissions:
+    # No extension may stand in for an admission, hide a retired child or
+    # claim a publication without an evidence introduction.
+    if (
+        not record_extensions.keys() <= record_sources.keys()
+        or {k: rid for k, rid in record_sources.items() if k not in record_extensions}
+        != record_admissions
+    ):
         raise PersistenceIntegrityError("record source publication coverage mismatch")
     protected = set(record_sources.values())
     roots = {}
@@ -216,10 +233,9 @@ def _source_proofs(
             raise PersistenceIntegrityError("native source publication drift")
         roots[root.admission_id] = root
         protected.add(root.published_revision_id)
-    for row in conn.execute(
-        "SELECT * FROM dungeonmind.knowledge_native_source_extensions WHERE space_id=%s" + suffix,
-        (space,),
-    ).fetchall():
+    for row in extension_rows:
+        if row["extension_id"] in record_extensions:
+            continue
         extension = _verify_extension_row(
             conn,
             space,
