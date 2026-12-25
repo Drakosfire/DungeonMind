@@ -29,3 +29,17 @@ head cannot replace the pinned child. A missing receipt or failed readback
 does not establish success. Separate checks still govern result bindings,
 source bytes and provenance, withdrawal, retirement and current access.
 This contract does not activate a writer or authorize exposing a result.
+
+## Correspondence with a pre-conversion publication
+
+To recover the original v1 receipt and ordered result bindings for a
+previously admitted entity, call `read_converted_publication_if_active`
+with the World, selected revision, publication and entity. Authorize all
+four in one read transaction. The publication must have existed at that
+revision. Verify the receipt, deterministic allocations and conversion
+proof against the records at the original event. Only a snapshot World
+delegates to the existing reader.
+
+This read never converts v2 receipts into v1. A caller must still check
+the original source, current access and correspondence to the selected
+statement. New writes and retries retain their own verification protocol.
