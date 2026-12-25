@@ -1,0 +1,115 @@
+"""One authorized dependency selection at the current record-backed parent."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
+from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import record_add as adapter
+from tests.integration.test_postgres_record_add import admitted
+from tests.integration.test_postgres_record_append import isolated
+from tests.integration.test_postgres_vnext_native_source_evidence_extension import snapshot
+from tests.unit.test_vnext_cas_publication import SPACE
+
+__all__ = ["admitted", "isolated"]
+pytestmark = pytest.mark.integration
+
+
+def _read(db, command, **changes):
+    args: dict[str, Any] = dict(
+        space_id=SPACE,
+        expected_parent_revision_id=command.publication.expected_parent_revision_id,
+        entity_ids=frozenset(),
+        evidence_ref_ids=frozenset(),
+        source=command.source,
+        source_intent=command.source_intent,
+        authorize=lambda *_: True,
+    )
+    return adapter.read_record_preparation(db, **(args | changes))
+
+
+def test_exact_parent_ordinary_add_and_dependent_endpoint(admitted, monkeypatch):
+    db, receipt, make = admitted
+    rid = receipt.publication_receipt.published_revision_id
+    evidence = receipt.bindings[0].evidence_ref_id
+    command = make("person", rid)
+    from dungeonmind.infrastructure.postgres import vnext_knowledge
+
+    for name in ("_read_revision", "_reconstruct", "_insert_revision", "_insert_artifact"):
+        monkeypatch.setattr(vnext_knowledge, name, lambda *_a, **_k: pytest.fail("snapshot path"))
+    observed = []
+
+    def authorize(conn, lookup):
+        assert (
+            conn.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"]
+            == "repeatable read"
+        )
+        assert (
+            conn.execute("SHOW transaction_read_only").fetchone()["transaction_read_only"] == "on"
+        )
+        observed.append(lookup)
+        return True
+
+    pg = SimpleNamespace(database=db)
+    original = snapshot(pg)
+    first = _read(db, command, authorize=authorize, evidence_ref_ids={evidence})
+    assert first.parent.revision_id == rid
+    assert first.source_intent == command.source_intent
+    assert observed == [first.dependencies.lookup]
+    assert observed[0].evidence_ids == {evidence} and not observed[0].entity_ids
+    assert [e.evidence_ref_id for e in first.dependencies.evidence] == [evidence]
+    assert not first.dependencies.entity_ids
+    empty = _read(db, command)
+    assert not empty.dependencies.evidence and not empty.dependencies.entity_ids
+    assert snapshot(pg) == original
+    pin = command.prepare(db)
+    command.dispatch(db, pin)
+    result = command.read(db, pin)
+    person = next(item.durable_id for item in result.results if item.result_kind == "entity")
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        _read(db, command)
+    link = make("link", result.published_revision_id, person)
+    selected = _read(db, link, entity_ids={person, "missing"}, evidence_ref_ids={evidence})
+    assert selected.dependencies.entity_ids == {person}
+    assert selected.dependencies.evidence == first.dependencies.evidence
+    assert selected.parent.revision_id == result.published_revision_id
+
+
+def test_preparation_refuses_wider_scope_wrong_source_and_withdrawal(admitted):
+    db, receipt, make = admitted
+    command = make("person", receipt.publication_receipt.published_revision_id)
+    with pytest.raises(PermissionError, match="preparation denied"):
+        _read(db, command, space_id="other", authorize=lambda *_: False)
+    with pytest.raises(PersistenceIntegrityError, match="foreign source"):
+        _read(db, command, space_id="other")
+    with pytest.raises(PermissionError, match="admission denied"):
+        _read(db, command, source=replace(command.source, authorize=lambda *_: False))
+    with pytest.raises(PersistenceIntegrityError, match="verified source"):
+        _read(db, command, evidence_ref_ids={"ev:lab"})
+    PostgresNativeSourceEvidenceRepository(db).withdraw_native_source(
+        space_id=SPACE,
+        source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    with pytest.raises(PermissionError, match="unavailable"):
+        _read(db, command)
+
+
+def test_rewound_head_cannot_expose_newer_open_intervals(admitted):
+    db, receipt, make = admitted
+    rid = receipt.publication_receipt.published_revision_id
+    command = make("person", rid)
+    first = _read(db, command)
+    command.dispatch(db, command.prepare(db))
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_heads "
+            "SET head_revision_id=%s,updated_at=%s WHERE space_id=%s",
+            (rid, first.parent.created_at, SPACE),
+        )
+    with pytest.raises(PersistenceIntegrityError, match="invalid current record parent"):
+        _read(db, command)
