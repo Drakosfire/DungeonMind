@@ -110,3 +110,34 @@ def test_visibility_limits_membership(isolated, labels):
     with _open(*args, **scope)() as selected:
         assert selected.complete == _read(*args, **scope, full=True)
         assert bool(selected.support.parsed.evidence_by_id) == bool(labels)
+
+
+def test_compact_subject_excludes_incoming_evidence_without_expanding_neighbors(
+    admitted, edge, monkeypatch
+):
+    from dungeonmind.infrastructure.postgres import record_entity
+
+    db, person, _ = admitted
+    _, source, read, undo = edge
+    key = read.keywords["selection"]
+    rid = read().child_revision_id
+    ref = source.bindings[0].evidence_ref_id
+    monkeypatch.setattr(
+        record_entity, "_related_subjects", lambda *_: pytest.fail("expanded neighbors")
+    )
+    for entity in (key.source_id, key.target_id, "missing"):
+        with _open(db, rid, entity)(expand_related=False) as selected:
+            assert not selected.related
+            assert selected.subject == _read(db, rid, entity, full=True, complete=False)
+            assert selected.complete == _read(db, rid, entity, full=True)
+            if entity == key.target_id:
+                assert ref in {row.evidence_ref_id for row in selected.complete.evidence}
+                assert ref not in {row.evidence_ref_id for row in selected.subject.evidence}
+                assert (
+                    selected.support.parsed.get_evidence(person.bindings[0].evidence_ref_id) is None
+                )
+    undo()
+    with _open(db, rid, key.target_id)(expand_related=False) as selected:
+        assert selected.support.parsed.get_evidence(ref) is None
+        assert selected.subject == _read(db, rid, key.target_id, full=True, complete=False)
+        assert selected.complete == _read(db, rid, key.target_id, full=True)
