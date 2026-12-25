@@ -29,6 +29,7 @@ from .record_entity_history import _related_subjects
 from .record_head import RecordHead
 from .record_neighborhood import _candidate_facts, _read_snapshot
 from .record_search import _search_at
+from .record_search_publication import _publication_reader
 from .record_traversal import _layer
 from .vnext_sources import NativeSourceReadProjection, _PostgresNativeTextSourceView
 
@@ -49,6 +50,7 @@ class RecordSearchDisplay:
     complete: tuple[CompleteEntityLookupResult, ...]
     subjects: tuple[EntityLookupResult, ...]
     source_reader: KnowledgeSourceReader
+    publication_revision: Callable[[str, str], str | None]
 
 
 @contextmanager
@@ -100,15 +102,18 @@ def open_record_search_if_active(
         display = tuple(select_display(matches))
         if len(set(display)) != len(display) or not set(display) <= proven:
             raise PermissionError("invalid search display selection")
+        verify = _publication_reader(conn, space_id, event, matches.hits, display)
         if not display:
-            yield RecordSearchDisplay(matches, (), (), view)
+            yield RecordSearchDisplay(matches, (), (), view, verify)
             return
         facts = _layer(conn, pin, event, display, audience, include_aliases=True)
         context = _context(facts, projection, view)
         complete = reader.get_complete_entities(context, display)
         if any(not row.assertions for row in complete):
             raise PersistenceIntegrityError("search display lost admitted claims")
-        yield RecordSearchDisplay(matches, complete, reader.get_entities(context, display), view)
+        yield RecordSearchDisplay(
+            matches, complete, reader.get_entities(context, display), view, verify
+        )
 
 
 @dataclass(frozen=True, slots=True)
