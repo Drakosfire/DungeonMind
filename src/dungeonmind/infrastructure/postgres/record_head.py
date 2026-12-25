@@ -1,0 +1,103 @@
+"""Current metadata for a registered record-backed World, before or after its first edit."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from psycopg import Connection
+
+from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
+from dungeonmind.application.vnext.record_revision import RecordRevision
+from dungeonmind.application.vnext.records import ParsedDomainContractRef, ParsedSemanticProfileRef
+from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
+from dungeonmind.domain.errors import PersistenceIntegrityError
+
+from .database import PostgresDatabase
+from .record_append import _header
+from .vnext_knowledge import _read_head
+
+
+@dataclass(frozen=True, slots=True)
+class RecordHead:
+    space_id: str
+    revision_id: str
+    graph_schema: str
+    domain_contract_ref: ParsedDomainContractRef
+    semantic_profile_ref: ParsedSemanticProfileRef
+    source_epoch: int
+
+
+def _registered_header(
+    conn: Connection[Any], space_id: str, expected_parent_revision_id: str | None
+) -> KnowledgeRevision | RecordRevision:
+    head = _read_head(conn, space_id)
+    if expected_parent_revision_id is not None and (
+        head is None or head.head_revision_id != expected_parent_revision_id
+    ):
+        raise KnowledgeStaleParentRevisionError(
+            space_id=space_id,
+            expected_parent_revision_id=expected_parent_revision_id,
+            actual_head_revision_id=head.head_revision_id if head else None,
+        )
+    if head is None:
+        raise PersistenceIntegrityError("missing record head")
+    parent, step = _header(conn, space_id, head.head_revision_id)
+    if (
+        parent.created_at != head.updated_at
+        or not conn.execute(
+            """SELECT 1 FROM dungeonmind.knowledge_graph_storage g
+               JOIN dungeonmind.knowledge_head_events tip ON tip.space_id=g.space_id
+               WHERE g.space_id=%s AND g.record_backed
+                 AND tip.event_id=%s AND tip.occurred_at=%s AND NOT EXISTS (
+                   SELECT FROM dungeonmind.knowledge_head_events e
+                   WHERE e.space_id=g.space_id AND e.event_id>%s
+               )""",
+            (space_id, step, parent.created_at, step),
+        ).fetchone()
+    ):
+        raise PersistenceIntegrityError("invalid current record parent")
+    return parent
+
+
+def _current_record_parent(
+    conn: Connection[Any], space_id: str, expected_parent_revision_id: str | None
+) -> RecordRevision:
+    """After source admission the parent must carry a record proof."""
+    parent = _registered_header(conn, space_id, expected_parent_revision_id)
+    if not isinstance(parent, RecordRevision):
+        raise PersistenceIntegrityError("invalid current record parent")
+    return parent
+
+
+def read_record_head(
+    database: PostgresDatabase,
+    *,
+    space_id: str,
+    expected_revision_id: str | None,
+    authorize: Callable[[Connection[Any], str, str | None], bool],
+) -> RecordHead:
+    """Select metadata only. An explicit None asks for the current head without a pin."""
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if authorize(conn, space_id, expected_revision_id) is not True:
+            raise PermissionError("record head access denied")
+        parent = _registered_header(conn, space_id, expected_revision_id)
+        row = conn.execute(
+            "SELECT epoch FROM dungeonmind.knowledge_native_source_authority WHERE singleton_id=1"
+        ).fetchone()
+        if row is None:
+            raise PersistenceIntegrityError("native source epoch missing")
+        return RecordHead(
+            parent.space_id,
+            parent.revision_id,
+            parent.graph_schema,
+            ParsedDomainContractRef(
+                **parent.domain_contract_ref.model_dump(exclude={"schema_version"})
+            ),
+            ParsedSemanticProfileRef(
+                **parent.semantic_profile_ref.model_dump(exclude={"schema_version"})
+            ),
+            row["epoch"],
+        )

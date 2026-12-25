@@ -33,8 +33,9 @@ from dungeonmind.contracts.vnext.projection import ProjectionRequest, Projection
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase
-from .record_add import _current_record_parent, _verified_source
+from .record_add import _verified_source
 from .record_append import _verify_transition
+from .record_head import _current_record_parent
 from .record_source import RecordSourceCommand
 
 _Projection = ProjectionRequest | ProjectionRequestV2
