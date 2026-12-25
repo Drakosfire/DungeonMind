@@ -8,6 +8,7 @@ import pytest
 from psycopg import Connection
 
 from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy, ExcludeByAssertionIdPolicy
+from dungeonmind.application.vnext.errors import KnowledgeReadContextIntegrityError
 from dungeonmind.application.vnext.evidence_reads import EvidenceReadService
 from dungeonmind.application.vnext.native_source_access import (
     open_native_text_source_access_context,
@@ -141,7 +142,7 @@ def test_only_an_authorized_retained_snapshot_delegates(isolated, root):
     assert not read().available
     with pytest.raises(PermissionError):
         read(assertion_id="other")
-    with pytest.raises(PersistenceIntegrityError, match="retained graph"):
+    with pytest.raises(KnowledgeReadContextIntegrityError, match="retained graph"):
         _read(isolated, "unknown", "missing")()
 
 
@@ -152,7 +153,7 @@ def test_retirement_blocks_even_a_surviving_claim_at_the_old_pin(admitted):
     previous = _read(db, person, ids["Guide"])
     assert previous().available
     saved = host.api.confirm(**_fence(host, "assertion", ids["Scout"]), confirmed=True)
-    with pytest.raises(PersistenceIntegrityError, match="retained graph"):
+    with pytest.raises(KnowledgeReadContextIntegrityError, match="retained graph"):
         previous()
     child = saved["result_revision_id"]
     assert not _read(db, child, ids["Scout"])().available

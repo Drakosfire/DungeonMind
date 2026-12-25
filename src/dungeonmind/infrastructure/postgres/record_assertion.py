@@ -9,6 +9,7 @@ from psycopg import Connection
 
 from dungeonmind.application.vnext.admission import DomainAdmissionPolicy
 from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
+from dungeonmind.application.vnext.errors import KnowledgeReadContextIntegrityError
 from dungeonmind.application.vnext.evidence_reads import (
     AssertionEvidenceResult,
     EvidenceReadService,
@@ -100,7 +101,7 @@ def open_record_assertion_if_active(
             (space_id, revision_id),
         ).fetchone()
         if row is None:
-            raise PersistenceIntegrityError("missing retained graph revision")
+            raise KnowledgeReadContextIntegrityError("missing retained graph revision")
         if row["has_snapshot"]:
             if row["schema_version"] != "dm_knowledge_revision_v1":
                 raise PersistenceIntegrityError("unexpected snapshot revision")
