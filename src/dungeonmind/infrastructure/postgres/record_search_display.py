@@ -13,15 +13,21 @@ from dungeonmind.application.vnext.entity_reads import (
     EntityReadService,
 )
 from dungeonmind.application.vnext.ports import KnowledgeSourceReader
-from dungeonmind.application.vnext.search import SearchCompleteness, SearchHit, SearchReadIdentity
+from dungeonmind.application.vnext.search import (
+    SearchCompleteness,
+    SearchHit,
+    SearchReadIdentity,
+    _require_limit,
+)
 from dungeonmind.contracts.vnext.projection import ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_assertion import RecordAssertionProjection, _retained_selection
-from .record_entity import _context
+from .record_entity import _context, _with_entities
+from .record_entity_history import _related_subjects
 from .record_head import RecordHead
-from .record_neighborhood import _read_snapshot
+from .record_neighborhood import _candidate_facts, _read_snapshot
 from .record_search import _search_at
 from .record_traversal import _layer
 from .vnext_sources import NativeSourceReadProjection, _PostgresNativeTextSourceView
@@ -103,3 +109,60 @@ def open_record_search_if_active(
         if any(not row.assertions for row in complete):
             raise PersistenceIntegrityError("search display lost admitted claims")
         yield RecordSearchDisplay(matches, complete, reader.get_entities(context, display), view)
+
+
+@dataclass(frozen=True, slots=True)
+class RecordSearchSubjects:
+    matches: RecordSearchMatches
+    subjects: tuple[EntityLookupResult, ...]
+
+
+def read_record_search_subjects_if_active(
+    database: PostgresDatabase,
+    *,
+    space_id: str,
+    revision_id: str,
+    query: str,
+    limit: int,
+    subject_limit: int,
+    authorize: Callable[[Connection[Any], str, str, str, int, int], bool],
+    project: Callable[[RecordHead], RecordAssertionProjection],
+    source_projection: NativeSourceReadProjection,
+) -> RecordSearchSubjects | None:
+    """Navigation requires an admitted match witness, even for an exact ID.
+
+    Keep all witnessed hits in rank order so the host can detect truncation.
+    Read only the retained prefix's own assertions for label presentation.
+    """
+    with _read_snapshot(database) as conn:
+        if authorize(conn, space_id, revision_id, query, limit, subject_limit) is not True:
+            raise PermissionError("record search subject access denied")
+        selection = _retained_selection(conn, space_id, revision_id, project, source_projection)
+        if selection is None:
+            return None
+        _require_limit(subject_limit)
+        _, event, pin, projection = selection
+        view = _PostgresNativeTextSourceView(
+            _ScopedReadTransactions(conn), space_id, pin.source_epoch, source_projection
+        )
+        result = _search_at(conn, pin, event, projection, view, query, limit)
+        hits = tuple(hit for hit in result.hits if hit.admitted_match_assertions)
+        matches = RecordSearchMatches(
+            result.identity, result.normalized_query, result.limit, hits, result.completeness, ()
+        )
+        ids = tuple(hit.entity.entity_id for hit in hits[:subject_limit])
+        if not ids:
+            return RecordSearchSubjects(matches, ())
+        rows = _related_subjects(conn, space_id, event, ids)
+        facts = _candidate_facts(
+            conn,
+            pin,
+            rows,
+            audience=isinstance(projection.request, ProjectionRequestV2),
+            event=event,
+        )
+        context = _context(_with_entities(facts, frozenset(ids)), projection, view)
+        subjects = EntityReadService().get_entities(context, ids)
+        if any(not row.assertions for row in subjects):
+            raise PersistenceIntegrityError("search subject lost admitted claims")
+        return RecordSearchSubjects(matches, subjects)
