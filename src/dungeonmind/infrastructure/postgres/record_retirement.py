@@ -9,12 +9,15 @@ from psycopg import Connection
 
 from ...application.vnext.deletion import DeletionRefused, survivors
 from ...application.vnext.materialization import decode_native_graph_payload
+from ...application.vnext.record_checkpoint import verify_latest_residuals
 from ...application.vnext.record_revision import RecordRevision
 from ...contracts.vnext.deletion import DeletionRequest
+from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...domain.canonical import canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
 from .record_append import _header, _publication_header
-from .record_export import _record_graph, _verify_suffix
+from .record_checkpoint import _verify_checkpoint_decision
+from .record_export import _record_graph
 from .record_import import _export_import, _read_imported_revision
 from .record_retired_add import _audit_retired_add
 from .relational_history import _KEYS, _lineage
@@ -117,6 +120,48 @@ def _check_protected(
         raise PersistenceIntegrityError("incomplete retirement source proof inventory")
 
 
+def _check_links(
+    conn: Connection[Any], space: str, positions: list[tuple[int, str]], retired: dict[str, str]
+) -> dict[str, bool]:
+    """Bind every record block to its predecessor and every checkpoint to a decision.
+
+    The caller verifies the graphs and retired creations first. Source audit
+    verifies all retained transitions once, without rewalking each prefix.
+    """
+    records: dict[str, bool] = {}
+    previous: KnowledgeRevision | RecordRevision | None = None
+    latest: KnowledgeRevision | None = None
+    for step, rid in positions:
+        child, actual = _publication_header(conn, space, rid, retired=rid in retired)
+        if step != actual:
+            raise PersistenceIntegrityError("record history position drift")
+        if isinstance(child, RecordRevision):
+            if (
+                previous is None
+                or child.parent_revision_id != previous.revision_id
+                or child.graph_schema != previous.graph_schema
+                or child.domain_contract_ref != previous.domain_contract_ref
+                or child.semantic_profile_ref != previous.semantic_profile_ref
+                or child.migration_origin_ref != previous.migration_origin_ref
+                or (previous.revision_id in retired and rid not in retired)
+            ):
+                raise PersistenceIntegrityError("invalid record history link")
+            records[rid] = rid in retired
+        elif records:
+            if previous is None or previous.revision_id not in retired:
+                raise PersistenceIntegrityError("checkpoint requires a retired parent")
+            _verify_checkpoint_decision(conn, previous, child)
+            latest = child
+        previous = child
+    if positions[-1][1] in retired:
+        raise PersistenceIntegrityError("retired record history head")
+    if latest is not None:
+        verify_latest_residuals(latest, retired)
+    elif any(records.values()):
+        raise PersistenceIntegrityError("missing deletion checkpoint")
+    return records
+
+
 def plan_record_retirement(
     conn: Connection[Any],
     request: DeletionRequest,
@@ -135,12 +180,6 @@ def plan_record_retirement(
     head_id = positions[-1][1]
     if head_id != request.expected_revision_id:
         raise DeletionRefused("stale_revision")
-    protected_revisions = frozenset(_source_proofs(conn, space, lock=lock_sources))
-    _check_protected(conn, space, protected_revisions)
-    head, _ = _header(conn, space, head_id)
-    if isinstance(head, RecordRevision):
-        # Verify the entire suffix once. Repeating it per export would be quadratic.
-        _verify_suffix(conn, space, head)
     retired = {
         row["revision_id"]: row["retired_payload_sha256"]
         for row in conn.execute(
@@ -151,13 +190,9 @@ def plan_record_retirement(
     }
     selected = _matching_versions(conn, request)
     residuals: list[tuple[str, str]] = []
-    in_suffix = False
     seen: set[tuple[str, str, int]] = set()
     for step, rid in positions:
-        graph, record = _graph_at(conn, space, step, rid, retired)
-        if in_suffix and not record:
-            raise PersistenceIntegrityError("snapshot after record append")
-        in_suffix = record
+        graph, _ = _graph_at(conn, space, step, rid, retired)
         kept = survivors(graph, request)
         expected = {(kind, item[key]) for kind, key in _KEYS.items() for item in graph[kind]} - {
             (kind, item[key]) for kind, key in _KEYS.items() for item in kept[kind]
@@ -175,9 +210,14 @@ def plan_record_retirement(
             if (kind, request.target_id) not in expected:
                 raise DeletionRefused("unavailable")
         if active:
-            if rid in protected_revisions:
-                raise DeletionRefused("shared_source_proof")
             residuals.append((rid, canonical_sha256(kept)))
+    records = _check_links(conn, space, positions, retired)
+    protected_revisions = frozenset(
+        _source_proofs(conn, space, lock=lock_sources, audited_records=records)
+    )
+    _check_protected(conn, space, protected_revisions)
+    if any(rid in protected_revisions for rid, _ in residuals):
+        raise DeletionRefused("shared_source_proof")
     if len(seen) != len(selected):
         raise PersistenceIntegrityError("unaccounted retirement interval")
     return RetirementPlan(
