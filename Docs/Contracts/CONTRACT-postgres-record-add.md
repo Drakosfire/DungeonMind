@@ -36,3 +36,29 @@ of unrelated evidence, revoked authorization and withdrawal, stale parents,
 loss of the result response, rollback and duplicate submissions. A test
 swaps valid assertion bindings and refreshes the stored fingerprint to show
 why agreement with the original plan is required.
+
+## Scoped read after standalone creation
+
+Use `read_admitted_record_object` only after the coordinator has verified
+the publication and result bindings. Pass the exact operation, command
+and header digests, the new entity ID, and all assertion IDs from that
+result. These pins confer no access. The host must authorize the selection,
+World binding and projection for the current actor, supply the pinned
+domain policy and authorize the original text source for this read.
+
+One read-only, repeatable-read transaction checks the publication and its
+actual changed rows. The original entity, assertions and source evidence
+must still be open at the current head. The reader authenticates source
+content, origin, span proofs and withdrawal status. It applies normal Core
+admission to the selected facts at the child and, if different, the
+current revision. The projection schema must match the stored graph.
+An explicit revision in the request pins the current head.
+
+The returned assertions describe just the creation. Later facts about the
+same object are outside the result. A host can use the admitted identity
+for a dependent action after rechecking its binding, source epoch and head.
+An absent publication or excluded fact yields no object. Denied access,
+withdrawal, stale pins and corrupt proofs fail closed. None of these results
+authorizes another write. Recovery must consult the original operation.
+Relationship changes, historical browsing and complete object reads use
+their own contracts. No live routing or storage setting changes here.

@@ -82,6 +82,8 @@ def test_exact_parent_ordinary_add_and_dependent_endpoint(admitted, monkeypatch)
 def test_preparation_refuses_wider_scope_wrong_source_and_withdrawal(admitted):
     db, receipt, make = admitted
     command = make("person", receipt.publication_receipt.published_revision_id)
+    with pytest.raises(PersistenceIntegrityError, match="missing preparation parent"):
+        _read(db, command, expected_parent_revision_id=None)
     with pytest.raises(PermissionError, match="preparation denied"):
         _read(db, command, space_id="other", authorize=lambda *_: False)
     with pytest.raises(PersistenceIntegrityError, match="foreign source"):
