@@ -170,6 +170,16 @@ def _require_local_policy(
         raise ValueError("source projection required")
 
 
+def _selection_head(conn: Connection[Any], projection: _Projection) -> RecordHead:
+    head = _read_record_head(conn, projection.space_id, projection.revision_id)
+    audience = isinstance(projection, ProjectionRequestV2)
+    if head.graph_schema != (
+        NATIVE_AUDIENCE_GRAPH_SCHEMA if audience else NATIVE_VNEXT_GRAPH_SCHEMA
+    ):
+        raise PersistenceIntegrityError("record projection schema mismatch")
+    return head
+
+
 def _admitted_candidates(
     transaction: AbstractContextManager[Connection[Any]],
     *,
@@ -188,26 +198,45 @@ def _admitted_candidates(
     with transaction as conn:
         if authorize(conn, projection.model_copy(deep=True)) is not True:
             raise PermissionError("record selection denied")
-        head = _read_record_head(conn, projection.space_id, projection.revision_id)
-        audience = isinstance(projection, ProjectionRequestV2)
-        if head.graph_schema != (
-            NATIVE_AUDIENCE_GRAPH_SCHEMA if audience else NATIVE_VNEXT_GRAPH_SCHEMA
-        ):
-            raise PersistenceIntegrityError("record projection schema mismatch")
-        facts = _candidate_facts(conn, head, select(conn, head.space_id), audience=audience)
-        view = _PostgresNativeTextSourceView(
-            _ScopedReadTransactions(conn), head.space_id, head.source_epoch, source_projection
+        head = _selection_head(conn, projection)
+        return head, _admit_rows(
+            conn,
+            head,
+            select(conn, head.space_id),
+            projection,
+            domain_contract,
+            semantic_profile,
+            domain_policy,
+            source_projection,
         )
-        context = KnowledgeReadContext(
-            parsed=facts,
-            request=projection,
-            domain_contract=domain_contract,
-            semantic_profile=semantic_profile,
-            domain_policy=domain_policy,
-            source_reader=view,
-        )
-        admitted = context.admit_candidates(tuple(facts.assertions))
-        return head, tuple(facts.assertions[key] for key in admitted.admitted_assertion_ids)
+
+
+def _admit_rows(
+    conn: Connection[Any],
+    head: RecordHead,
+    rows: list[dict[str, Any]],
+    projection: _Projection,
+    domain_contract: DomainContractDescriptor,
+    semantic_profile: SemanticProfileDescriptorV2,
+    domain_policy: DomainAdmissionPolicy,
+    source_projection: NativeSourceReadProjection,
+) -> tuple[ParsedAssertion, ...]:
+    """The caller owns the authorized snapshot and checks policy locality."""
+    audience = isinstance(projection, ProjectionRequestV2)
+    facts = _candidate_facts(conn, head, rows, audience=audience)
+    view = _PostgresNativeTextSourceView(
+        _ScopedReadTransactions(conn), head.space_id, head.source_epoch, source_projection
+    )
+    context = KnowledgeReadContext(
+        parsed=facts,
+        request=projection,
+        domain_contract=domain_contract,
+        semantic_profile=semantic_profile,
+        domain_policy=domain_policy,
+        source_reader=view,
+    )
+    admitted = context.admit_candidates(tuple(facts.assertions))
+    return tuple(facts.assertions[key] for key in admitted.admitted_assertion_ids)
 
 
 @dataclass(frozen=True, slots=True)

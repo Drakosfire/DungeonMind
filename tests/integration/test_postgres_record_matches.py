@@ -1,0 +1,191 @@
+"""Scope every stage of free-text resolution to the same visible record projection."""
+
+from dataclasses import replace
+from functools import partial
+
+import pytest
+from psycopg import Connection
+
+from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy, ExcludeByAssertionIdPolicy
+from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
+from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
+from dungeonmind.application.vnext.initialization import initialize_empty_knowledge_space
+from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
+from dungeonmind.contracts.vnext.domain import LiteralValue, SemanticProfilePredicate, TermRefValue
+from dungeonmind.contracts.vnext.prospective import ProspectiveKnowledgeContributionV2
+from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres.record_add import RecordAddCommand
+from dungeonmind.infrastructure.postgres.record_matches import (
+    RecordMatchQuery,
+    read_visible_record_matches,
+)
+from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
+from tests.integration.conftest import TRUNCATE_SQL
+from tests.integration.record_conversion import convert_fixture
+from tests.integration.test_postgres_record_append import isolated
+from tests.integration.test_postgres_record_object import _projection, _reader
+from tests.unit.test_vnext_cas_publication import NOW, SPACE
+from tests.unit.test_vnext_governed_materialization import _lab_descriptors, _meta
+from tests.unit.test_vnext_native_source_admission import _request
+from tests.unit.test_vnext_prospective_publication import (
+    _accepted,
+    _assertion,
+    _contribution,
+    _entity,
+    _publication,
+)
+
+__all__ = ["isolated"]
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(params=[False, True])
+def matches(isolated, request):
+    db = isolated
+    audience = request.param
+    with db.transaction() as conn:
+        conn.execute(TRUNCATE_SQL)
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    domain, profile = _lab_descriptors()
+    profile.predicates.extend(
+        [
+            SemanticProfilePredicate(term="lab:class", allowed_value_kinds=["term_ref"]),
+            SemanticProfilePredicate(term="lab:detail", allowed_value_kinds=["literal"]),
+        ]
+    )
+    rid = initialize_empty_knowledge_space(
+        repository=repo,
+        space_id=SPACE,
+        initialization_id="init",
+        created_at=NOW,
+        domain_contract=domain,
+        semantic_profile=profile,
+        graph_schema=NATIVE_AUDIENCE_GRAPH_SCHEMA if audience else NATIVE_VNEXT_GRAPH_SCHEMA,
+    ).published_revision_id
+    convert_fixture(db, repo.get_revision(SPACE, rid).revision)
+    source = RecordSourceCommand(
+        _request(space_id=SPACE, parent_revision_id=rid), domain, profile, lambda *_: True
+    )
+    intent = source.prepare(db)
+    source.dispatch(db, intent)
+    receipt = source.read(db, intent)
+    rid = receipt.publication_receipt.published_revision_id
+    ids = {}
+    for label, name in (("first", "Straße"), ("second", "Strasse"), ("other", "Raven")):
+        items = [_entity()]
+        for key, value in (
+            ("title", LiteralValue(value=name)),
+            ("class", TermRefValue(term="lab:person")),
+            ("detail", LiteralValue(value=label)),
+        ):
+            item = _assertion(item_id=key, client_op_id=key, predicate="lab:" + key, value=value)
+            items.append(
+                item.model_copy(update={"metadata": _meta(receipt.bindings[0].evidence_ref_id)})
+            )
+        contribution = _contribution(items)
+        if audience:
+            data = contribution.model_dump(mode="json")
+            data["schema_version"] = "dm_prospective_knowledge_contribution_v2"
+            for item in data["items"][1:]:
+                item["metadata"].pop("standing")
+                item["metadata"]["lifecycle"] = "active"
+            contribution = ProspectiveKnowledgeContributionV2.model_validate(data)
+        command = RecordAddCommand(
+            contribution=contribution,
+            dispositions=tuple(_accepted(*(i.item_id for i in items))),
+            publication=replace(_publication(rid), operation_ids=(label,)),
+            publication_id=label,
+            domain_contract=domain,
+            semantic_profile=profile,
+            source=source,
+            source_intent=intent,
+            authorize=lambda *_: True,
+        )
+        _, read = _reader(db, command, _projection(audience))
+        person = read()
+        rid = person.current_revision_id
+        ids[label] = person.entity_id
+        ids[label + "_title"] = next(
+            a.assertion_id for a in person.assertions if a.predicate == "lab:title"
+        )
+    query = RecordMatchQuery("Ask STRASSE", "lab:title", "lab:class", "lab:detail")
+    projection = _projection(audience, revision_id=rid)
+    match = partial(
+        read_visible_record_matches,
+        db,
+        query=query,
+        request=projection,
+        domain_contract=domain,
+        semantic_profile=profile,
+        domain_policy=AlwaysAdmitPolicy("lab.always"),
+        source_projection=lambda _, rows: [r[0] for r in rows],
+        authorize=lambda conn, key, scope: key == query and scope == projection,
+        detail_subjects=lambda names: (
+            frozenset(i for i, _ in names) if len(names) > 1 else frozenset()
+        ),
+    )
+    return match, ids, repo, receipt
+
+
+def test_scoped_matches_no_full_export(matches, monkeypatch):
+    match, ids, _, _ = matches
+    execute = Connection.execute
+    selections = []
+
+    def capture(conn, sql, *args, **kwargs):
+        if "knowledge_record_versions" in str(sql):
+            assert "record_string_words" in sql or "ANY(" in sql
+            if "subject_entity_id" in sql:
+                selections.append(args[0])
+        return execute(conn, sql, *args, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", capture)
+    result = match()
+    a, b = ids["first"], ids["second"]
+    assert set(result.names) == {(a, "Straße"), (b, "Strasse")}
+    assert set(result.terms) == {(a, "lab:person"), (b, "lab:person")}
+    assert set(result.details) == {(a, "first"), (b, "second")}
+    assert selections == [
+        (SPACE, sorted([a, b]), "lab:class", "term_ref"),
+        (SPACE, sorted([a, b]), "lab:detail", "literal"),
+    ]
+    selections.clear()
+    restricted = match(
+        domain_policy=ExcludeByAssertionIdPolicy("lab.always", frozenset({ids["second_title"]}))
+    )
+    assert restricted.names == ((a, "Straße"),) and not restricted.details
+    assert selections == [(SPACE, [a], "lab:class", "term_ref")]
+
+
+def test_exact_query_and_source_scope(matches):
+    match, ids, repo, receipt = matches
+    with pytest.raises(PermissionError):
+        match(query=replace(match.keywords["query"], detail_predicate="lab:title"))
+    with pytest.raises(PermissionError):
+        match(detail_subjects=lambda _: frozenset({ids["other"]}))
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        match(
+            request=match.keywords["request"].model_copy(update={"revision_id": "stale"}),
+            authorize=lambda *_: True,
+        )
+    hidden = match(
+        source_projection=lambda _, rows: [
+            r[0].model_copy(update={"status": "retracted"}) for r in rows
+        ],
+        detail_subjects=lambda _: pytest.fail("no admitted names"),
+    )
+    assert not (hidden.names or hidden.details or hidden.terms)
+
+    def withdraw(names):
+        repo.withdraw_native_source(
+            space_id=SPACE,
+            source_artifact_id=receipt.source_artifact_id,
+            source_revision_id=receipt.source_revision_id,
+        )
+        return frozenset(subject for subject, _ in names)
+
+    original = match(detail_subjects=withdraw)
+    assert len(original.details) == 2
+    after = match()
+    assert after.head.source_epoch > original.head.source_epoch
+    assert not (after.names or after.terms or after.details)
