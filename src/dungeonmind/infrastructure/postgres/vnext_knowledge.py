@@ -24,6 +24,7 @@ from ...application.vnext.prospective import (
     validate_prospective_result_absent_from_parent,
     validate_prospective_result_bindings,
 )
+from ...application.vnext.record_revision import RecordGraphRead, RecordGraphRequired
 from ...application.vnext.records import KnowledgeHeadEvent, StoredKnowledgeRevision
 from ...application.vnext.revision_ids import compute_knowledge_revision_id
 from ...application.vnext.space_provisioning import (
@@ -158,6 +159,12 @@ class PostgresKnowledgeRevisionRepository:
                 return result, lambda: verified_rows
         stored = _read_revision(conn, space_id, revision_id, materialize_import=True)
         return stored, None
+
+    def _read_record_graph(self, space_id: str, revision_id: str) -> RecordGraphRead:
+        from .record_export import _full_record_read
+
+        with self._revision_read() as conn:
+            return _full_record_read(conn, space_id, revision_id)
 
     def get_native_read_artifact(self, stored: StoredKnowledgeRevision) -> bytes | None:
         """Return only current-version bound rows after full source verification.
@@ -590,8 +597,8 @@ def _read_revision(
         # cache entry in place of the current historical intervals.
         from .record_import import _read_imported_revision
 
-        if row["schema_version"] != "dm_knowledge_revision_v1":
-            raise PersistenceIntegrityError("record revision requires a record-aware reader")
+        if row["schema_version"] == "dm_knowledge_revision_v2":
+            raise RecordGraphRequired(space_id, revision_id)
         if not conn.execute(
             """SELECT 1 FROM dungeonmind.knowledge_graph_storage g
                JOIN dungeonmind.knowledge_revisions r USING (space_id,record_backed)

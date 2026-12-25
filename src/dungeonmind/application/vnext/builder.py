@@ -53,6 +53,7 @@ from .model import (
     compute_compatibility_key,
     compute_semantic_digest,
 )
+from .record_revision import RecordRevision
 from .records import (
     ParsedAssertion,
     ParsedAssertionMetadata,
@@ -781,6 +782,12 @@ def _parse_alias(al: IdentityAlias | IdentityAliasV2) -> ParsedIdentityAlias:
 
 
 def _parse_revision_identity(revision: KnowledgeRevision) -> ParsedKnowledgeRevisionIdentity:
+    return _parsed_identity(revision, revision.graph_payload_sha256)
+
+
+def _parsed_identity(
+    revision: KnowledgeRevision | RecordRevision, graph_payload_sha256: str,
+) -> ParsedKnowledgeRevisionIdentity:
     parent_rev_id = str(revision.parent_revision_id) if revision.parent_revision_id else None
     identity = ParsedKnowledgeRevisionIdentity(
         space_id=str(revision.space_id),
@@ -789,7 +796,7 @@ def _parse_revision_identity(revision: KnowledgeRevision) -> ParsedKnowledgeRevi
         created_at=revision.created_at,
         operation_ids=tuple(str(op) for op in revision.operation_ids),
         graph_schema=str(revision.graph_schema),
-        graph_payload_sha256=str(revision.graph_payload_sha256),
+        graph_payload_sha256=str(graph_payload_sha256),
         domain_contract_ref=ParsedDomainContractRef(
             domain_id=str(revision.domain_contract_ref.domain_id),
             domain_revision=str(revision.domain_contract_ref.domain_revision),
