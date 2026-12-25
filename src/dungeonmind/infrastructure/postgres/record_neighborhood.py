@@ -84,7 +84,12 @@ class VisibleRecordEndpoints:
 
 
 def _candidate_facts(
-    conn: Connection[Any], head: RecordHead, rows: list[dict[str, Any]], *, audience: bool
+    conn: Connection[Any],
+    head: RecordHead,
+    rows: list[dict[str, Any]],
+    *,
+    audience: bool,
+    event: int | None = None,
 ) -> _Facts:
     model = AssertionV2 if audience else Assertion
     claims = []
@@ -100,9 +105,16 @@ def _candidate_facts(
             entities.add(claim.value.entity_id)
         refs.update(claim.metadata.evidence_ref_ids)
 
-    def current(kind: str, keys: set[str]) -> list[dict[str, Any]]:
+    def dependencies(kind: str, keys: set[str]) -> list[dict[str, Any]]:
         if not keys:
             return []
+        if event is not None:
+            return conn.execute(
+                """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+                   WHERE space_id=%s AND kind=%s AND record_id=ANY(%s::text[])
+                     AND start_at<=%s AND (end_at IS NULL OR end_at>%s)""",
+                (head.space_id, kind, sorted(keys), event, event),
+            ).fetchall()
         return conn.execute(
             """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
                WHERE space_id=%s AND kind=%s AND end_at IS NULL AND record_id=ANY(%s::text[])""",
@@ -110,13 +122,13 @@ def _candidate_facts(
         ).fetchall()
 
     present = set()
-    for row in current("entities", entities):
+    for row in dependencies("entities", entities):
         entity = Entity.model_validate(row["body"])
         if entity.entity_id != row["record_id"]:
             raise PersistenceIntegrityError("endpoint identity drift")
         present.add(entity.entity_id)
     evidence = {}
-    for row in current("evidence", refs):
+    for row in dependencies("evidence", refs):
         ref = EvidenceRefV3.model_validate(row["body"])
         if ref.evidence_ref_id != row["record_id"]:
             raise PersistenceIntegrityError("endpoint evidence identity drift")
@@ -143,6 +155,21 @@ def _read_snapshot(database: PostgresDatabase) -> Iterator[Connection[Any]]:
         yield conn
 
 
+def _require_local_policy(
+    domain_policy: DomainAdmissionPolicy, source_projection: NativeSourceReadProjection
+) -> None:
+    # A custom policy can inspect the entire provenance snapshot. A subset
+    # could then change its answer and expose an otherwise hidden endpoint.
+    if type(domain_policy) not in (
+        AlwaysAdmitPolicy,
+        ExcludeByAssertionIdPolicy,
+        ClaimModeFilterPolicy,
+    ):
+        raise ValueError("selection requires an assertion-local policy")
+    if not callable(source_projection):
+        raise ValueError("source projection required")
+
+
 def _admitted_candidates(
     transaction: AbstractContextManager[Connection[Any]],
     *,
@@ -157,16 +184,7 @@ def _admitted_candidates(
     projection = type(request).model_validate(request.model_dump(mode="json"))
     if not projection.revision_id:
         raise ValueError("expected pinned selection")
-    # A custom policy can inspect the entire provenance snapshot. A subset
-    # could then change its answer and expose an otherwise hidden endpoint.
-    if type(domain_policy) not in (
-        AlwaysAdmitPolicy,
-        ExcludeByAssertionIdPolicy,
-        ClaimModeFilterPolicy,
-    ):
-        raise ValueError("selection requires an assertion-local policy")
-    if not callable(source_projection):
-        raise ValueError("source projection required")
+    _require_local_policy(domain_policy, source_projection)
     with transaction as conn:
         if authorize(conn, projection.model_copy(deep=True)) is not True:
             raise PermissionError("record selection denied")
