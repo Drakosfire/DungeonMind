@@ -197,6 +197,7 @@ class RecordObjectRead:
     complete: CompleteEntityLookupResult
     related: tuple[EntityLookupResult, ...]
     support: NativeTextSourceAccessContext[_AdmittedSupportMembership]
+    subject: EntityLookupResult | None = None
 
 
 @contextmanager
@@ -209,8 +210,14 @@ def open_record_object_if_active(
     authorize: Callable[[Connection[Any], str, str, str], bool],
     project: Callable[[RecordHead], RecordAssertionProjection],
     source_projection: NativeSourceReadProjection,
+    expand_related: bool = True,
 ) -> Iterator[RecordObjectRead | None]:
-    """Admit the selected entity before expanding its links. Open excerpts only in scope."""
+    """Read one admitted entity and either its neighbors or its own display claims.
+
+    Compact callers need incoming relationships but must not include their
+    evidence in the subject's own claims. Both projections use the same facts
+    and authority. Open excerpts only inside this scope.
+    """
     with _read_snapshot(database) as conn:
         if authorize(conn, space_id, revision_id, entity_id) is not True:
             raise PermissionError("record object access denied")
@@ -229,7 +236,10 @@ def open_record_object_if_active(
         complete = reader.get_complete_entity(context, entity_id)
         ids = tuple(item.entity_id for item in complete.related_entities)
         related: tuple[EntityLookupResult, ...] = ()
-        if ids:
+        subject = None
+        if not expand_related:
+            subject = reader.get_entity(context, entity_id)
+        elif ids:
             # Every endpoint was checked with its incident claim, even if it has
             # no claims of its own. Do not expand any second-hop neighbors.
             rows = _related_subjects(conn, space_id, event, ids)
@@ -256,4 +266,5 @@ def open_record_object_if_active(
                 declared_visibility_labels=frozenset(domain.visibility_labels),
                 source_annotation_schemas=frozenset(domain.source_annotation_schemas),
             ),
+            subject=subject,
         )
