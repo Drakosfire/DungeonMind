@@ -21,7 +21,7 @@ from dungeonmind.application.vnext.builder import (
 )
 from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
-from dungeonmind.application.vnext.records import ParsedEntityRefValue
+from dungeonmind.application.vnext.records import ParsedAssertion, ParsedEntityRefValue
 from dungeonmind.contracts.vnext.domain import (
     Assertion,
     AssertionV2,
@@ -36,6 +36,7 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_head import RecordHead, _read_record_head
+from .record_literal import _literal_candidates
 from .record_object import _Facts
 from .vnext_sources import NativeSourceReadProjection, _PostgresNativeTextSourceView
 
@@ -80,14 +81,14 @@ class VisibleRecordEndpoints:
     links: tuple[DirectedRecordLink, ...]
 
 
-def _endpoint_facts(
-    conn: Connection[Any], head: RecordHead, ids: frozenset[str], *, audience: bool
+def _candidate_facts(
+    conn: Connection[Any], head: RecordHead, rows: list[dict[str, Any]], *, audience: bool
 ) -> _Facts:
     model = AssertionV2 if audience else Assertion
     claims = []
     entities = set()
     refs = set()
-    for row in _incident_assertions(conn, head.space_id, ids):
+    for row in rows:
         claim = model.model_validate(row["body"])
         if claim.assertion_id != row["record_id"]:
             raise PersistenceIntegrityError("incident assertion identity drift")
@@ -133,6 +134,90 @@ def _endpoint_facts(
 _Projection = ProjectionRequest | ProjectionRequestV2
 
 
+def _admitted_candidates(
+    database: PostgresDatabase,
+    *,
+    select: Callable[[Connection[Any], str], list[dict[str, Any]]],
+    authorize: Callable[[Connection[Any], _Projection], bool],
+    request: _Projection,
+    domain_contract: DomainContractDescriptor,
+    semantic_profile: SemanticProfileDescriptorV2,
+    domain_policy: DomainAdmissionPolicy,
+    source_projection: NativeSourceReadProjection,
+) -> tuple[RecordHead, tuple[ParsedAssertion, ...]]:
+    projection = type(request).model_validate(request.model_dump(mode="json"))
+    if not projection.revision_id:
+        raise ValueError("expected pinned selection")
+    # A custom policy can inspect the entire provenance snapshot. A subset
+    # could then change its answer and expose an otherwise hidden endpoint.
+    if type(domain_policy) not in (
+        AlwaysAdmitPolicy,
+        ExcludeByAssertionIdPolicy,
+        ClaimModeFilterPolicy,
+    ):
+        raise ValueError("selection requires an assertion-local policy")
+    if not callable(source_projection):
+        raise ValueError("source projection required")
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if authorize(conn, projection.model_copy(deep=True)) is not True:
+            raise PermissionError("record selection denied")
+        head = _read_record_head(conn, projection.space_id, projection.revision_id)
+        audience = isinstance(projection, ProjectionRequestV2)
+        if head.graph_schema != (
+            NATIVE_AUDIENCE_GRAPH_SCHEMA if audience else NATIVE_VNEXT_GRAPH_SCHEMA
+        ):
+            raise PersistenceIntegrityError("record projection schema mismatch")
+        facts = _candidate_facts(conn, head, select(conn, head.space_id), audience=audience)
+        view = _PostgresNativeTextSourceView(
+            _ScopedReadTransactions(conn), head.space_id, head.source_epoch, source_projection
+        )
+        context = KnowledgeReadContext(
+            parsed=facts,
+            request=projection,
+            domain_contract=domain_contract,
+            semantic_profile=semantic_profile,
+            domain_policy=domain_policy,
+            source_reader=view,
+        )
+        admitted = context.admit_candidates(tuple(facts.assertions))
+        return head, tuple(facts.assertions[key] for key in admitted.admitted_assertion_ids)
+
+
+@dataclass(frozen=True, slots=True)
+class VisibleRecordLiteral:
+    head: RecordHead
+    matched: bool
+
+
+def read_visible_record_literal(
+    database: PostgresDatabase,
+    *,
+    predicate: str,
+    value: str,
+    request: _Projection,
+    domain_contract: DomainContractDescriptor,
+    semantic_profile: SemanticProfileDescriptorV2,
+    domain_policy: DomainAdmissionPolicy,
+    source_projection: NativeSourceReadProjection,
+    authorize: Callable[[Connection[Any], str, str, _Projection], bool],
+) -> VisibleRecordLiteral:
+    """Match a trimmed spelling against admitted string literals at a pinned current head."""
+    if any(not isinstance(x, str) or not x.strip() or x != x.strip() for x in (predicate, value)):
+        raise ValueError("expected a predicate and trimmed literal")
+    head, claims = _admitted_candidates(
+        database,
+        select=lambda conn, space: _literal_candidates(conn, space, predicate, value),
+        authorize=lambda conn, projection: authorize(conn, predicate, value, projection),
+        request=request,
+        domain_contract=domain_contract,
+        semantic_profile=semantic_profile,
+        domain_policy=domain_policy,
+        source_projection=source_projection,
+    )
+    return VisibleRecordLiteral(head, bool(claims))
+
+
 def read_visible_record_endpoints(
     database: PostgresDatabase,
     *,
@@ -146,57 +231,32 @@ def read_visible_record_endpoints(
 ) -> VisibleRecordEndpoints:
     """Return only requested visible IDs and admitted links wholly inside the selection."""
     ids = frozenset(entity_ids)
-    projection = type(request).model_validate(request.model_dump(mode="json"))
-    if (
-        not projection.revision_id
-        or not ids
-        or any(not isinstance(x, str) or not x.strip() for x in ids)
-    ):
+    if not ids or any(not isinstance(x, str) or not x.strip() for x in ids):
         raise ValueError("expected pinned endpoint selection")
-    # A custom policy can inspect the entire provenance snapshot. A subset
-    # could then change its answer and expose an otherwise hidden endpoint.
-    if type(domain_policy) not in (
-        AlwaysAdmitPolicy,
-        ExcludeByAssertionIdPolicy,
-        ClaimModeFilterPolicy,
-    ):
-        raise ValueError("endpoint selection requires an assertion-local policy")
-    if not callable(source_projection):
-        raise ValueError("source projection required")
-    with database.transaction() as conn:
-        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        if authorize(conn, ids, projection.model_copy(deep=True)) is not True:
-            raise PermissionError("endpoint selection denied")
-        head = _read_record_head(conn, projection.space_id, projection.revision_id)
-        audience = isinstance(projection, ProjectionRequestV2)
-        if head.graph_schema != (
-            NATIVE_AUDIENCE_GRAPH_SCHEMA if audience else NATIVE_VNEXT_GRAPH_SCHEMA
-        ):
-            raise PersistenceIntegrityError("endpoint projection schema mismatch")
-        facts = _endpoint_facts(conn, head, ids, audience=audience)
-        view = _PostgresNativeTextSourceView(
-            _ScopedReadTransactions(conn), head.space_id, head.source_epoch, source_projection
-        )
-        context = KnowledgeReadContext(
-            parsed=facts,
-            request=projection,
-            domain_contract=domain_contract,
-            semantic_profile=semantic_profile,
-            domain_policy=domain_policy,
-            source_reader=view,
-        )
-        admitted = context.admit_candidates(tuple(facts.assertions))
-        visible = set()
-        links = []
-        for key in admitted.admitted_assertion_ids:
-            assertion = facts.assertions[key]
-            subject = assertion.subject_entity_id
-            if subject in ids:
-                visible.add(subject)
-            if isinstance(assertion.value, ParsedEntityRefValue):
-                target = assertion.value.entity_id
-                if target in ids:
-                    visible.add(target)
-                    if subject in ids:
-                        links.append(DirectedRecordLink(key, subject, assertion.predicate, target))
-        return VisibleRecordEndpoints(head, frozenset(visible), tuple(links))
+    head, claims = _admitted_candidates(
+        database,
+        select=lambda conn, space: _incident_assertions(conn, space, ids),
+        authorize=lambda conn, projection: authorize(conn, ids, projection),
+        request=request,
+        domain_contract=domain_contract,
+        semantic_profile=semantic_profile,
+        domain_policy=domain_policy,
+        source_projection=source_projection,
+    )
+    visible = set()
+    links = []
+    for assertion in claims:
+        subject = assertion.subject_entity_id
+        if subject in ids:
+            visible.add(subject)
+        if isinstance(assertion.value, ParsedEntityRefValue):
+            target = assertion.value.entity_id
+            if target in ids:
+                visible.add(target)
+                if subject in ids:
+                    links.append(
+                        DirectedRecordLink(
+                            assertion.assertion_id, subject, assertion.predicate, target
+                        )
+                    )
+    return VisibleRecordEndpoints(head, frozenset(visible), tuple(links))

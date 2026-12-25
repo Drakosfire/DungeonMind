@@ -13,12 +13,13 @@ from dungeonmind.application.vnext.entity_reads import EntityReadService
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.application.vnext.materialization import decode_native_graph_payload
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
-from dungeonmind.application.vnext.records import ParsedEntityRefValue
+from dungeonmind.application.vnext.records import ParsedEntityRefValue, ParsedLiteralValue
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres.record_neighborhood import (
     DirectedRecordLink,
     read_visible_record_endpoints,
+    read_visible_record_literal,
 )
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated
@@ -46,14 +47,14 @@ def _read(db, rid):
     )
 
 
-def _catalogue(db, rid, policy):
+def _full_context(db, rid, policy):
     # The independent full-read oracle uses a snapshot of precisely the exported content.
     raw = _export(db, rid)
     assert raw is not None
     graph = json.loads(raw)
     snapshot = revision_from_command(genesis_command(payload=graph))
     domain, profile = _lab_descriptors()
-    context = KnowledgeReadContext(
+    return KnowledgeReadContext(
         parsed=build_parsed_knowledge_revision(
             snapshot, decoded_content=decode_native_graph_payload(graph)
         ),
@@ -63,6 +64,10 @@ def _catalogue(db, rid, policy):
         domain_policy=policy,
         source_reader=PostgresNativeSourceEvidenceRepository(db).open_native_source_view(SPACE),
     )
+
+
+def _catalogue(db, rid, policy):
+    context = _full_context(db, rid, policy)
     listing, assertions = EntityReadService().list_entities_with_assertions(context)
     return {e.entity_id for e in listing.entities}, tuple(
         DirectedRecordLink(a.assertion_id, a.subject_entity_id, a.predicate, a.value.entity_id)
@@ -175,3 +180,128 @@ def test_catalogue_wide_policy_cannot_run_on_an_incomplete_snapshot(relationship
 
     with pytest.raises(ValueError, match="assertion-local policy"):
         read(entity_ids=frozenset([key.source_id]), domain_policy=CataloguePolicy())
+
+
+def _literal(db, rid):
+    domain, profile = _lab_descriptors()
+    return partial(
+        read_visible_record_literal,
+        db,
+        predicate="lab:title",
+        value="sCoUt",
+        request=_projection(revision_id=rid),
+        domain_contract=domain,
+        semantic_profile=profile,
+        domain_policy=AlwaysAdmitPolicy("lab.always"),
+        source_projection=lambda space, sources: [a for a, _, _ in sources],
+        authorize=lambda conn, predicate, value, request: request.space_id == SPACE,
+    )
+
+
+def test_exact_literal_matches_full_catalogue_before_after_and_on_withdrawal(admitted):
+    db, receipt, make = admitted
+    parent = receipt.publication_receipt.published_revision_id
+    before = _literal(db, parent)
+    assert not before().matched
+    command = make("person", parent)
+    pin = command.prepare(db)
+    command.dispatch(db, pin)
+    rid = pin.expected_published_revision_id
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        before()
+    read = _literal(db, rid)
+    saved = command.read(db, pin)
+    ids = {r.client_op_id: r.durable_id for r in saved.results}
+    allowed = AlwaysAdmitPolicy("lab.always")
+    hidden = ExcludeByAssertionIdPolicy("lab.always", frozenset([ids["Scout"]]))
+
+    def compare(policy):
+        context = _full_context(db, rid, policy)
+        _, assertions = EntityReadService().list_entities_with_assertions(context)
+        names = {
+            a.value.value.strip().casefold()
+            for a in assertions
+            if a.predicate == "lab:title"
+            and isinstance(a.value, ParsedLiteralValue)
+            and isinstance(a.value.value, str)
+        }
+        for value in ("SCOUT", "guide", "scou", "other"):
+            assert read(value=value, domain_policy=policy).matched == (value.casefold() in names)
+
+    compare(allowed)
+    compare(hidden)
+    assert read().matched
+    assert not read(domain_policy=hidden).matched
+    assert not read(
+        request=_projection(revision_id=rid).model_copy(update={"standing_selector": []})
+    ).matched
+    assert not read(predicate="lab:other").matched
+
+    def restrict(space, entries):
+        return [a.model_copy(update={"status": "retracted"}) for a, _, _ in entries]
+
+    denied = read(source_projection=restrict)
+    assert not denied.matched
+    PostgresNativeSourceEvidenceRepository(db).withdraw_native_source(
+        space_id=SPACE,
+        source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    withdrawn = read()
+    assert not withdrawn.matched and withdrawn.head.source_epoch > denied.head.source_epoch
+    compare(allowed)
+
+
+def test_literal_authorizes_exact_input_and_limits_reads(admitted, monkeypatch):
+    db, receipt, make = admitted
+    command = make("person", receipt.publication_receipt.published_revision_id)
+    pin = command.prepare(db)
+    command.dispatch(db, pin)
+    rid = pin.expected_published_revision_id
+    read = _literal(db, rid)
+    with pytest.raises(ValueError):
+        read(request=_projection())
+    with pytest.raises(ValueError):
+        read(value=" Scout")
+    with pytest.raises(PermissionError):
+        read(authorize=lambda *_: 1, request=_projection(revision_id="wrong"))
+    with pytest.raises(PersistenceIntegrityError):
+        read(request=_projection(True, revision_id=rid))
+
+    class CataloguePolicy:
+        policy_id = "lab.always"
+
+        def narrow(self, **kwargs):
+            return True
+
+    with pytest.raises(ValueError, match="assertion-local"):
+        read(domain_policy=CataloguePolicy())
+
+    statements = []
+    execute = Connection.execute
+
+    def capture(conn, query, *args, **kwargs):
+        statements.append((conn, str(query)))
+        return execute(conn, query, *args, **kwargs)
+
+    def authorize(conn, predicate, value, scope):
+        assert (predicate, value, scope.revision_id) == ("lab:title", "sCoUt", rid)
+        assert (
+            conn.execute("SHOW transaction_read_only").fetchone()["transaction_read_only"] == "on"
+        )
+        assert (
+            conn.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"]
+            == "repeatable read"
+        )
+        assert not any("knowledge_record_versions" in q for _, q in statements)
+        return True
+
+    monkeypatch.setattr(Connection, "execute", capture)
+    assert read(authorize=authorize).matched
+    assert len({id(c) for c, _ in statements}) == 1
+    assert not any("graph_payload," in q or "body_bytes" in q for _, q in statements)
+    selects = [q for _, q in statements if "knowledge_record_versions" in q]
+    assert len(selects) == 3 and "record_literal_key" in selects[0]
+    statements.clear()
+    assert not read(value="missing").matched
+    assert sum("knowledge_record_versions" in q for _, q in statements) == 1
