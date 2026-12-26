@@ -12,3 +12,15 @@ class DocumentPassageIntent:
     admission_sha256: str
     source_epoch: int
     evidence_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class PdfPassageIntent:
+    """A set of reviewed regions and any separately admitted text at one parent."""
+
+    space_id: str
+    parent_revision_id: str
+    parent_envelope_sha256: str
+    selection_sha256: str
+    source_epoch: int
+    evidence_sha256: str
