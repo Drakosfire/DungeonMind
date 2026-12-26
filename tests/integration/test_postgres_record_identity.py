@@ -78,6 +78,12 @@ def test_exact_alias_or_name_and_index_reversal(isolated, monkeypatch):
                 mode="json"
             )
         )
+    for key in ("ent:Straße", "ent:isolated"):
+        payload["entities"].append(dict(schema_version="dm_entity_v1", entity_id=key))
+    edge = _literal("link", "ent:bob", "", evidence_id=proof).model_dump(mode="json")
+    edge["predicate"] = "lab:reports_to"
+    edge["value"] = {"kind": "entity_ref", "entity_id": "ent:Straße"}
+    payload["assertions"].append(edge)
     payload["aliases"].append(
         dict(
             schema_version="dm_identity_alias_v1",
@@ -114,6 +120,12 @@ def test_exact_alias_or_name_and_index_reversal(isolated, monkeypatch):
     assert _find(db, rid, "unrelated") == () and not calls
     assert _find(db, rid, "aCE") == expected[:1] and calls == ["ent:alice"]
     assert _find(db, rid, " BOB ") == expected[1:]
+    assert _find(db, rid, "ent:BOB") == ()
+    assert _find(db, rid, "ent:isolated", selected=("ent:isolated",)) == ()
+    result = _find(db, rid, "ENT:STRASSE")
+    assert calls[-1] == "ent:Straße"
+    (unnamed,) = result
+    assert unnamed.entity.entity_id == "ent:Straße"
     assert _find(db, rid, "ace", selected=("ent:bob",)) == expected
 
 
@@ -121,6 +133,7 @@ def test_exact_alias_or_name_and_index_reversal(isolated, monkeypatch):
 def test_hidden_identity_match_is_not_disclosed(isolated, private_source):
     saved = _publish(isolated, _audience_creation(isolated, private_source))
     rid = saved.published_revision_id
-    assert _find(isolated, rid, "Scout", audience=True) == ()
+    identifier = next(r.durable_id for r in saved.results if r.result_kind == "entity")
+    assert _find(isolated, rid, "Scout", identifier, selected=(identifier,), audience=True) == ()
     visible = _find(isolated, rid, "SCOUT", audience=True, audience_labels=["lab:hidden"])
     assert len(visible) == 1 and visible[0].found

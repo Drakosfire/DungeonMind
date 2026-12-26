@@ -1,4 +1,4 @@
-"""Find current alias owners with the same Unicode policy as literal names."""
+"""Find current aliases and fallback display IDs with the same Unicode policy as literal names."""
 
 from alembic import op
 
@@ -11,8 +11,9 @@ depends_on = None
 def upgrade() -> None:
     op.execute("""
         CREATE INDEX native_current_alias_name ON dungeonmind.knowledge_record_versions
-            (dungeonmind.record_literal_key('alias',body->>'alias_text'),space_id)
-            WHERE kind='aliases' AND end_at IS NULL
+            (dungeonmind.record_literal_key('identity',
+                CASE WHEN kind='entities' THEN record_id ELSE body->>'alias_text' END),space_id)
+            WHERE kind IN ('aliases','entities') AND end_at IS NULL
     """)
 
 

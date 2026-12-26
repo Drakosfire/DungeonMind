@@ -316,7 +316,7 @@ candidate's visible names and aliases under the requested projection.
 A hidden match cannot nominate an entity for the caller. An explicit ID
 still requires an admitted read. A stale parent requires fresh selection.
 
-Migration 0050 adds a reversible index over current aliases. It uses the
+Migration 0050 adds a reversible index over current aliases and fallback display IDs. It uses the
 same Unicode policy as current literal lookup. If the interpreter policy
-changes, check the selected World's current aliases until the index and
+changes, check the selected World's current aliases and IDs until the index and
 function have been rebuilt together.

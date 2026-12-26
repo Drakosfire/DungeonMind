@@ -27,14 +27,16 @@ def _owners(conn: Connection[Any], space: str, predicate: str, labels: set[str])
         for label in labels
         for row in _literal_candidates(conn, space, predicate, label)
     }
-    query = """SELECT body->>'entity_id' AS owner, body->>'alias_text' AS label
+    # An admitted endpoint with no visible name displays its durable ID.
+    spelling = "CASE WHEN kind='entities' THEN record_id ELSE body->>'alias_text' END"
+    query = f"""SELECT body->>'entity_id' AS owner, {spelling} AS label
                FROM dungeonmind.knowledge_record_versions
-               WHERE space_id=%s AND kind='aliases' AND end_at IS NULL"""
+               WHERE space_id=%s AND kind IN ('aliases','entities') AND end_at IS NULL"""
     params: tuple[Any, ...] = (space,)
     policy = conn.execute("SELECT dungeonmind.record_literal_policy() AS policy").fetchone()
     if policy["policy"] == _POLICY:
-        query += " AND dungeonmind.record_literal_key('alias',body->>'alias_text')=ANY(%s::bytea[])"
-        params += ([_key("alias", label) for label in labels],)
+        query += f" AND dungeonmind.record_literal_key('identity',{spelling})=ANY(%s::bytea[])"
+        params += ([_key("identity", label) for label in labels],)
     for row in conn.execute(query, params):
         if row["label"].strip().casefold() in labels:
             candidates.add(row["owner"])
@@ -82,17 +84,20 @@ def read_record_identities(
             item = reader.get_complete_entity(_context(facts, projection, view), key)
             if item.completeness.status != "complete":
                 raise PersistenceIntegrityError("incomplete identity selection")
-            if not item.found:
+            # Match list_entities: bare IDs and aliases do not admit a subject.
+            if not item.found or not item.assertions:
                 continue
-            names = {a.alias_text.strip().casefold() for a in item.aliases}
-            names.update(
+            names = {
                 a.value.value.strip().casefold()
                 for a in item.assertions
                 if a.subject_entity_id == key
                 and a.predicate == name_predicate
                 and isinstance(a.value, ParsedLiteralValue)
                 and isinstance(a.value.value, str)
-            )
+            }
+            if not names:
+                names.add(key.strip().casefold())
+            names.update(a.alias_text.strip().casefold() for a in item.aliases)
             if key in entity_ids or not names.isdisjoint(folded):
                 results.append(item)
         return tuple(results)
