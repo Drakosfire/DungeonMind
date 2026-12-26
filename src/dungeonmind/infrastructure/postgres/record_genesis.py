@@ -51,6 +51,8 @@ def read_record_genesis(
     without loading the graphs of any subsequent source or semantic revision.
     """
     pin = selection
+    if not isinstance(pin.head_revision_id, str) or not pin.head_revision_id.strip():
+        raise PersistenceIntegrityError("initialization requires a pinned head")
     with _read_snapshot(database) as conn:
         if authorize(conn, pin) is not True:
             raise PermissionError("initialization verification denied")

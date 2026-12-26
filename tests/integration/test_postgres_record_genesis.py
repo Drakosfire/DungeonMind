@@ -34,6 +34,9 @@ def test_empty_and_source_only_history(copy_db, monkeypatch):
     for name in ("_read_revision", "_reconstruct", "_insert_revision", "_insert_artifact"):
         monkeypatch.setattr(vnext_knowledge, name, lambda *_a, **_k: pytest.fail("snapshot path"))
     verified = _read(db, pin)
+    for missing in (None, "", "   "):
+        with pytest.raises(PersistenceIntegrityError, match="pinned head"):
+            _read(db, replace(pin, head_revision_id=missing))
     assert verified.revision.revision_id == verified.receipt.published_revision_id == rid
     with pytest.raises(PermissionError):
         read_record_genesis(db, selection=pin, authorize=lambda *_: False)
