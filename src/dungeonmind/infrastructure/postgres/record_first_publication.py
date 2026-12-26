@@ -18,6 +18,7 @@ from .record_genesis import GenesisSelection, _verify_initialization
 from .record_head import _registered_header
 from .record_import import _read_imported_revision
 from .record_initialization import PostgresRecordGenesisRepository, _insert_initial_header
+from .record_neighborhood import _read_snapshot
 from .record_result_proof import _legacy_proof
 from .relational_history import _KEYS
 from .vnext_knowledge import (
@@ -39,6 +40,21 @@ class InitialPublication:
     objects: str | None = None
 
 
+def _initial_history(conn: Connection[Any], space: str) -> bool:
+    return (
+        conn.execute(
+            """SELECT 1 FROM dungeonmind.knowledge_revisions
+           WHERE space_id=%s AND (schema_version<>'dm_knowledge_revision_v1'
+               OR retired_payload_sha256 IS NOT NULL)
+           UNION ALL SELECT 1 FROM dungeonmind.knowledge_record_versions
+           WHERE space_id=%s AND (kind<>'evidence' OR end_at IS NOT NULL
+               OR position_override IS NOT NULL) LIMIT 1""",
+            (space, space),
+        ).fetchone()
+        is None
+    )
+
+
 class PostgresFirstPublicationRepository(PostgresNativeSourceEvidenceRepository):
     """For an authorized initial import only. Preserve the signed v1 stage commands.
 
@@ -50,6 +66,13 @@ class PostgresFirstPublicationRepository(PostgresNativeSourceEvidenceRepository)
     def __init__(self, database: PostgresDatabase, selection: InitialPublication) -> None:
         super().__init__(database)
         self._selection = selection
+
+    def accepts_source(self, expected_parent_revision_id: str) -> bool:
+        """Choose a writer before admission. The commit repeats the check under lock."""
+        with _read_snapshot(self._database) as conn:
+            space = self._selection.space_id
+            _registered_header(conn, space, expected_parent_revision_id)
+            return _initial_history(conn, space)
 
     def publish_publication(
         self, command: PublishKnowledgeRevisionCommand, publication_id: str
@@ -106,15 +129,7 @@ class PostgresFirstPublicationRepository(PostgresNativeSourceEvidenceRepository)
             command.graph_schema != parent.graph_schema
             or command.domain_contract_ref != parent.domain_contract_ref
             or (stage != "profile" and command.semantic_profile_ref != parent.semantic_profile_ref)
-            or conn.execute(
-                """SELECT 1 FROM dungeonmind.knowledge_revisions
-                   WHERE space_id=%s AND (schema_version<>'dm_knowledge_revision_v1'
-                       OR retired_payload_sha256 IS NOT NULL)
-                   UNION ALL SELECT 1 FROM dungeonmind.knowledge_record_versions
-                   WHERE space_id=%s AND (end_at IS NOT NULL OR position_override IS NOT NULL)
-                   LIMIT 1""",
-                (space, space),
-            ).fetchone()
+            or not _initial_history(conn, space)
         ):
             raise PersistenceIntegrityError("initial publication requires source-only history")
         additions = _additions(conn, command, stage)

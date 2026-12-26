@@ -41,6 +41,7 @@ def test_evidence_and_extension_keep_exact_receipts(pg, monkeypatch):
     _forbid_snapshots(monkeypatch)
     repo = PostgresFirstPublicationRepository(pg.database, PIN)
     domain, profile, _, root = setup_source(repo)
+    assert repo.accepts_source(repo.get_head(PIN.space_id).head_revision_id)
     req = extension(repo, root)
     receipt = publish(repo, domain, profile, req)
     assert publish(repo, domain, profile, req) == receipt
@@ -97,6 +98,7 @@ def test_initial_alias_replays_and_closes_the_initial_writer(pg, monkeypatch):
     child = repo.get_revision(SPACE, rid)
     assert child.graph_payload["aliases"][0]["alias_id"] == "alias:one"
     assert len(repo.head_events(SPACE)) == 3
+    assert not repo.accepts_source(rid)
     another = replace(pin, admission="another")
     with pytest.raises(PersistenceIntegrityError, match="source-only"):
         publish_native_text_source_evidence(
