@@ -248,11 +248,10 @@ def read_record_preparation(
         transition = _edit_source(
             conn, space_id, expected_parent_revision_id, source, source_intent
         )
-        parent = (
-            _registered_header(conn, space_id, expected_parent_revision_id)
-            if isinstance(transition, (ConvertedPassage, DocumentPassageIntent, PdfPassageIntent))
-            else _current_record_parent(conn, space_id, expected_parent_revision_id)
-        )
+        if isinstance(transition, (ConvertedPassage, DocumentPassageIntent, PdfPassageIntent)):
+            parent, _ = _registered_header(conn, space_id, expected_parent_revision_id)
+        else:
+            parent = _current_record_parent(conn, space_id, expected_parent_revision_id)
         return RecordPreparation(
             parent, source_intent, _dependencies(conn, lookup, transition, None, source)
         )

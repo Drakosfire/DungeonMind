@@ -233,7 +233,9 @@ class RecordExtensionCommand:
         with database.transaction() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             plan, _, epoch = self._resolve(conn, request)
-            parent = _registered_header(conn, request.space_id, request.expected_parent_revision_id)
+            parent, _ = _registered_header(
+                conn, request.space_id, request.expected_parent_revision_id
+            )
             _check_new(conn, request, epoch)
             hashes = {
                 e.evidence_ref_id: canonical_sha256(e.model_dump(mode="json"))

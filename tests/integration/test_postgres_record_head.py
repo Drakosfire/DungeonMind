@@ -287,8 +287,9 @@ def test_selector_does_not_lock_or_transfer_graph(isolated, root, monkeypatch, c
         )
         monkeypatch.setattr(Connection, "execute", observe)
         assert (select(isolated, root.revision_id, authorize=authorize) is not None) == converted
-    if not converted:
-        assert sum("select" in q.lower() for q in queries) == 1
+    # Reuse the already selected current head and publication header.
+    expected_reads = (4 if select is _select else 5) if converted else 1
+    assert sum("select" in q.lower() for q in queries) == expected_reads
     for query in queries:
         sql = (
             query.lower()

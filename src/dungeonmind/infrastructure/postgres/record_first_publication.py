@@ -121,7 +121,7 @@ class PostgresFirstPublicationRepository(PostgresNativeSourceEvidenceRepository)
             or command.migration_origin_ref is not None
         ):
             raise PersistenceIntegrityError("unexpected initial publication stage")
-        parent = _registered_header(conn, space, command.parent_revision_id)
+        parent, _ = _registered_header(conn, space, command.parent_revision_id)
         _verify_initialization(
             conn, GenesisSelection(space, pin.initialization_id, command.parent_revision_id)
         )
