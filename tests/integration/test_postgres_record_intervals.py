@@ -7,7 +7,10 @@ import pytest
 from psycopg import Connection
 
 from dungeonmind.infrastructure.postgres.record_admission import RecordAdmissionSelection
-from dungeonmind.infrastructure.postgres.record_intervals import read_record_intervals_if_active
+from dungeonmind.infrastructure.postgres.record_intervals import (
+    read_record_document_intervals_if_active,
+    read_record_intervals_if_active,
+)
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_extension_view import _setup
 
@@ -57,7 +60,23 @@ def test_verified_ranges_never_load_the_graph_or_source_catalog(isolated, kind, 
             ),
         )
 
+    def document(selection=pin, grant=True):
+        return read_record_document_intervals_if_active(
+            db,
+            selection=selection,
+            project=command.project,
+            source_projection=command.source_projection,
+            authorize=lambda _, selected: selected == selection and grant,
+        )
+
     added_span, first, whole = read()
+    assert document() == (first, whole, added_span)
+    with pytest.raises(PermissionError):
+        document(grant=1)
+    with pytest.raises(PermissionError):
+        document(replace(pin, revision_id=request.expected_parent_revision_id))
+    with pytest.raises(PermissionError):
+        document(replace(pin, source_epoch=pin.source_epoch - 1))
     assert added_span.evidence_ref_id == added.bindings[0].evidence_ref_id
     assert added_span.slice_sha256 == sha256(b"harbor").hexdigest()
     assert (
@@ -79,3 +98,5 @@ def test_verified_ranges_never_load_the_graph_or_source_catalog(isolated, kind, 
     )
     with pytest.raises(PermissionError):
         read(replace(pin, source_epoch=epoch))
+    with pytest.raises(PermissionError):
+        document(replace(pin, source_epoch=epoch))

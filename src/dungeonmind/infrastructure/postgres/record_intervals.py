@@ -30,11 +30,19 @@ class RecordInterval:
 
 
 def _matches(
-    conn: Connection[Any], pin: RecordAdmissionSelection, intervals: tuple[tuple[int, int], ...]
+    conn: Connection[Any],
+    pin: RecordAdmissionSelection,
+    intervals: tuple[tuple[int, int], ...] | None,
 ) -> dict[str, tuple[int, int]]:
     # Restrict each receipt lookup to this admission and its requested byte pairs.
     # Governed existing-support receipts reuse a proof and create no interval.
-    wanted = jsonb([{"start_byte": start, "end_byte": end} for start, end in intervals])
+    # Only the separately authorized document reader supplies None. One
+    # empty JSON object matches every proof in that admission exactly once.
+    wanted = jsonb(
+        [{}] if intervals is None else [
+            {"start_byte": start, "end_byte": end} for start, end in intervals
+        ]
+    )
     scope = (pin.space_id, pin.admission_id, pin.source_revision_id)
     rows = conn.execute(
         """WITH wanted AS (SELECT value AS pair FROM jsonb_array_elements(%s::jsonb)),
@@ -57,12 +65,14 @@ def _matches(
         (wanted, *scope[:2], *scope, *scope),
     )
     matches = {}
+    seen = set()
     for row in rows:
         proof = row["proof"]
         key = proof["evidence_ref_id"]
         pair = proof["start_byte"], proof["end_byte"]
-        if key in matches or pair in matches.values():
+        if key in matches or pair in seen:
             raise PersistenceIntegrityError("ambiguous source interval")
+        seen.add(pair)
         matches[key] = pair
     return matches
 
@@ -96,40 +106,77 @@ def read_record_intervals_if_active(
     with _read_snapshot(database) as conn:
         if authorize(conn, pin, intervals) is not True:
             raise PermissionError("record interval access denied")
-        head = _read_head(conn, pin.space_id)
-        if head is None or head.head_revision_id != pin.revision_id:
-            raise PermissionError("source selection is no longer current")
-        matches = _matches(conn, pin, intervals)
-        seed = pin.evidence_ref_id
-        result = _selected_passage(
-            conn,
-            pin.space_id,
-            pin.revision_id,
-            seed,
-            project,
-            source_projection,
-            related=frozenset(matches),
-        )
-        if result is None:
+        verified = _verified(conn, pin, intervals, project, source_projection)
+        if verified is None:
             return None
-        if _verify_selection(conn, pin) is None:
-            _verified_passage(conn, pin)
-        access = result[0].access
-        keys = tuple(dict.fromkeys((seed, *matches)))
-        verified = {}
-        for key, item in zip(keys, open_admitted_native_text_batch(access, keys), strict=True):
-            if item.status != "available" or (
-                item.source_artifact_id,
-                item.source_revision_id,
-                item.body_sha256,
-            ) != (pin.source_artifact_id, pin.source_revision_id, pin.body_sha256):
-                raise PermissionError("source interval unavailable")
-            if key not in matches:
-                continue
-            start, end = matches[key]
-            if (item.span_start_byte, item.span_end_byte) != (start, end) or not item.span_sha256:
-                raise PersistenceIntegrityError("interval differs from verified passage")
-            verified[start, end] = RecordInterval(
-                start, end, item.span_sha256, key, access.parsed.evidence_by_id[key].evidence_role
-            )
         return tuple(verified[pair] for pair in intervals if pair in verified)
+
+
+def read_record_document_intervals_if_active(
+    database: PostgresDatabase,
+    *,
+    selection: RecordAdmissionSelection,
+    authorize: Callable[[Connection[Any], RecordAdmissionSelection], bool],
+    project: Callable[[RecordHead], RecordAssertionProjection],
+    source_projection: NativeSourceReadProjection,
+) -> tuple[RecordInterval, ...] | None:
+    """List the verified passages of one authorized document in byte order.
+
+    A single excerpt grant is insufficient. This read does not register evidence
+    or authorize publication. Snapshot storage delegates to the original reader.
+    """
+    with _read_snapshot(database) as conn:
+        if authorize(conn, selection) is not True:
+            raise PermissionError("document interval access denied")
+        verified = _verified(conn, selection, None, project, source_projection)
+        if verified is None:
+            return None
+        if not any(item.evidence_ref_id == selection.evidence_ref_id for item in verified.values()):
+            raise PersistenceIntegrityError("missing selected document evidence")
+        return tuple(verified[pair] for pair in sorted(verified))
+
+
+def _verified(
+    conn: Connection[Any],
+    pin: RecordAdmissionSelection,
+    intervals: tuple[tuple[int, int], ...] | None,
+    project: Callable[[RecordHead], RecordAssertionProjection],
+    source_projection: NativeSourceReadProjection,
+) -> dict[tuple[int, int], RecordInterval] | None:
+    head = _read_head(conn, pin.space_id)
+    if head is None or head.head_revision_id != pin.revision_id:
+        raise PermissionError("source selection is no longer current")
+    matches = _matches(conn, pin, intervals)
+    seed = pin.evidence_ref_id
+    result = _selected_passage(
+        conn,
+        pin.space_id,
+        pin.revision_id,
+        seed,
+        project,
+        source_projection,
+        related=frozenset(matches),
+    )
+    if result is None:
+        return None
+    if _verify_selection(conn, pin) is None:
+        _verified_passage(conn, pin)
+    access = result[0].access
+    keys = tuple(dict.fromkeys((seed, *matches)))
+    verified = {}
+    for key, item in zip(keys, open_admitted_native_text_batch(access, keys), strict=True):
+        if item.status != "available" or (
+            item.source_artifact_id,
+            item.source_revision_id,
+            item.body_sha256,
+        ) != (pin.source_artifact_id, pin.source_revision_id, pin.body_sha256):
+            raise PermissionError("source interval unavailable")
+        if key not in matches:
+            continue
+        start, end = matches[key]
+        if (item.span_start_byte, item.span_end_byte) != (start, end) or not item.span_sha256:
+            raise PersistenceIntegrityError("interval differs from verified passage")
+        verified[start, end] = RecordInterval(
+            start, end, item.span_sha256, key, access.parsed.evidence_by_id[key].evidence_role
+        )
+    return verified
