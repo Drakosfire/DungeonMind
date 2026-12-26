@@ -151,7 +151,8 @@ def test_open_pdf_region_requires_visibility_and_exact_bytes(region):
     ) is None
 
 
-def test_register_pdf_evidence_preserves_graph_and_replays_exact_parent(region):
+@pytest.mark.parametrize("audience", [False, True])
+def test_register_pdf_evidence_preserves_graph_and_replays_exact_parent(region, audience):
     from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
     from dungeonmind.application.vnext.native_pdf_access import register_native_pdf_evidence
     from dungeonmind.infrastructure.memory.vnext_knowledge import (
@@ -160,7 +161,23 @@ def test_register_pdf_evidence_preserves_graph_and_replays_exact_parent(region):
     from tests.unit.test_vnext_cas_publication import genesis_command
 
     repository = InMemoryKnowledgeRevisionRepository()
-    parent = repository.publish_revision(genesis_command())
+    if audience:
+        from dungeonmind.application.vnext.audience_migration import (
+            publish_audience_graph_migration,
+        )
+        from tests.unit.test_vnext_audience_migration import GM, NOW, PLAYER, _fixture
+
+        domain, seed = _fixture()
+        original = repository.publish_revision(seed)
+        migrated = publish_audience_graph_migration(
+            repository, space_id=seed.space_id, domain_contract=domain,
+            expected_parent_revision_id=original.revision.revision_id,
+            publication_id="fixture:migrate", created_at=NOW, gm_label=GM, player_label=PLAYER,
+        )
+        parent = repository.get_revision(seed.space_id, migrated.published_revision_id)
+        assert parent is not None
+    else:
+        parent = repository.publish_revision(genesis_command())
     body = b"%PDF-1.7\n"
     created_at = datetime.now(UTC)
     request = NativePdfSourceAdmissionV1.model_validate({
@@ -196,6 +213,7 @@ def test_register_pdf_evidence_preserves_graph_and_replays_exact_parent(region):
     evidence, receipt = registered
     child = repository.get_revision(request.space_id, receipt.published_revision_id)
     assert child is not None
+    assert child.revision.graph_schema == parent.revision.graph_schema
     assert child.graph_payload == parent.graph_payload | {
         "evidence": [*parent.graph_payload["evidence"], evidence.model_dump(mode="json")],
     }

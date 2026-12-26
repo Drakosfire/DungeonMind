@@ -11,7 +11,7 @@ from dungeonmind.contracts.vnext.source import EvidenceRefV3, SourceArtifactV3, 
 
 from .admission import _contract_visibility_visible
 from .authority import revision_from_command
-from .builder import build_parsed_knowledge_revision
+from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
 from .ports import KnowledgeRevisionRepository
 from .publication import _publish_validated_command
@@ -101,10 +101,12 @@ def register_native_pdf_evidence(
     if not publication_id.strip():
         raise ValueError("PDF evidence registration requires a publication ID")
     parent = repository.get_revision(authorized_space_id, expected_parent_revision_id)
-    if parent is None or parent.revision.graph_schema != NATIVE_VNEXT_GRAPH_SCHEMA:
+    if parent is None or parent.revision.graph_schema not in {
+        NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    }:
         raise ValueError("PDF evidence registration requires a native Graph parent")
     payload = dict(parent.graph_payload)
-    decoded = decode_native_graph_payload(payload)
+    decoded = decode_native_graph_payload(payload, graph_schema=parent.revision.graph_schema)
     if any(item.evidence_ref_id == evidence.evidence_ref_id for item in decoded.evidence):
         raise ValueError("PDF evidence is already registered on the expected parent")
     payload["evidence"] = [*payload["evidence"], evidence.model_dump(mode="json")]
@@ -113,7 +115,7 @@ def register_native_pdf_evidence(
         parent_revision_id=expected_parent_revision_id,
         expected_parent_revision_id=expected_parent_revision_id,
         operation_ids=[publication_id],
-        graph_schema=NATIVE_VNEXT_GRAPH_SCHEMA,
+        graph_schema=parent.revision.graph_schema,
         graph_payload=payload,
         domain_contract_ref=parent.revision.domain_contract_ref,
         semantic_profile_ref=parent.revision.semantic_profile_ref,
@@ -122,7 +124,9 @@ def register_native_pdf_evidence(
     )
     build_parsed_knowledge_revision(
         revision=revision_from_command(command),
-        decoded_content=decode_native_graph_payload(command.graph_payload),
+        decoded_content=decode_native_graph_payload(
+            command.graph_payload, graph_schema=command.graph_schema
+        ),
     )
     receipt = _publish_validated_command(
         command, publication_id=publication_id, repository=repository
