@@ -312,13 +312,21 @@ def _lookup_source_support(
 class _ExtensionLockedView:
     """Transaction-local publication reads; immutable source reads pin its held epoch."""
 
-    def __init__(self, conn: Connection[Any], database: PostgresDatabase) -> None:
+    def __init__(
+        self, conn: Connection[Any], database: PostgresDatabase,
+        read_parent: Callable[
+            [Connection[Any], str, str], StoredKnowledgeRevision | None
+        ] | None = None,
+    ) -> None:
         self.conn, self.database = conn, database
+        self.read_parent = read_parent
 
     def get_head(self, space: str) -> KnowledgeHead | None:
         return _read_head(self.conn, space)
 
     def get_revision(self, space: str, revision: str) -> StoredKnowledgeRevision | None:
+        if self.read_parent is not None:
+            return self.read_parent(self.conn, space, revision)
         return _read_revision(self.conn, space, revision)
 
     def get_retired_ancestor_header(self, space: str, revision: str) -> KnowledgeRevision | None:
@@ -887,7 +895,7 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
             )
             _lock_space(conn, request.space_id, created_at=request.created_at)
 
-            parent = _read_revision(conn, request.space_id, request.expected_parent_revision_id)
+            parent = self._stage_parent(conn, request.space_id, request.expected_parent_revision_id)
             if parent is None:
                 raise PersistenceIntegrityError("native source expected parent is missing")
             parts = validate_native_source_write(
@@ -919,17 +927,9 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
                 if self._after_revision_insert is not None:
                     self._after_revision_insert()
 
-            stored = commit_expected_parent(
-                command,
-                read_head=lambda: _read_head(conn, request.space_id),
-                read_parent_schema=lambda revision_id: _read_parent_graph_schema(
-                    conn, request.space_id, revision_id,
-                ),
-                read_revision=lambda revision_id: _read_revision(
-                    conn, request.space_id, revision_id
-                ),
-                insert_revision=insert_child,
-                advance_head=lambda head, event: _advance_head(conn, head, event),
+            stored = self._commit_stage(
+                conn, command, insert_child,
+                stage="admission", publication_id=request.admission_id,
             )
             publication_receipt = KnowledgePublicationReceipt(
                 space_id=request.space_id,
@@ -1212,7 +1212,7 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
         with self._database.transaction() as conn:
             _lock_native_epoch(conn)
             _lock_space(conn, request.space_id, created_at=request.created_at)
-            locked = _ExtensionLockedView(conn, self._database)
+            locked = _ExtensionLockedView(conn, self._database, self._stage_parent)
             root_record = _read_native_record(
                 conn, request.space_id, request.original_admission_id, include_body=True
             )
@@ -1254,15 +1254,9 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
                 if self._after_revision_insert:
                     self._after_revision_insert()
 
-            stored = commit_expected_parent(
-                command,
-                read_head=lambda: _read_head(conn, request.space_id),
-                read_parent_schema=lambda revision_id: _read_parent_graph_schema(
-                    conn, request.space_id, revision_id,
-                ),
-                read_revision=lambda rid: _read_revision(conn, request.space_id, rid),
-                insert_revision=insert_child,
-                advance_head=lambda head, event: _advance_head(conn, head, event),
+            stored = self._commit_stage(
+                conn, command, insert_child,
+                stage="extension", publication_id=request.extension_id,
             )
             publication = KnowledgePublicationReceipt(
                 space_id=request.space_id,

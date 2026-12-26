@@ -238,6 +238,35 @@ class PostgresKnowledgeRevisionRepository:
         with self._database.transaction() as conn:
             return _read_receipt(conn, space_id, publication_id)
 
+    def _stage_parent(
+        self, conn: Connection[Any], space: str, revision: str
+    ) -> StoredKnowledgeRevision | None:
+        return _read_revision(conn, space, revision)
+
+    def _commit_stage(
+        self,
+        conn: Connection[Any],
+        command: PublishKnowledgeRevisionCommand,
+        insert: Callable[[StoredKnowledgeRevision], None],
+        *,
+        stage: str,
+        publication_id: str,
+    ) -> StoredKnowledgeRevision:
+        return commit_expected_parent(
+            command,
+            read_head=lambda: _read_head(conn, command.space_id),
+            read_parent_schema=lambda rid: _read_parent_graph_schema(conn, command.space_id, rid),
+            read_revision=lambda rid: _read_revision(conn, command.space_id, rid),
+            insert_revision=insert,
+            advance_head=lambda head, event: _advance_head(conn, head, event),
+        )
+
+    def _store_result(
+        self, conn: Connection[Any], stored: StoredKnowledgeRevision,
+        result: KnowledgeProspectivePublicationResult,
+    ) -> None:
+        _insert_prospective_result(conn, result)
+
     def publish_publication(
         self, command: PublishKnowledgeRevisionCommand, publication_id: str
     ) -> KnowledgePublicationReceipt:
@@ -251,17 +280,9 @@ class PostgresKnowledgeRevisionRepository:
                         space_id=command.space_id, publication_id=publication_id
                     )
                 return existing
-            stored = commit_expected_parent(
-                command,
-                read_head=lambda: _read_head(conn, command.space_id),
-                read_parent_schema=lambda revision_id: _read_parent_graph_schema(
-                    conn, command.space_id, revision_id,
-                ),
-                read_revision=lambda revision_id: _read_revision(
-                    conn, command.space_id, revision_id
-                ),
-                insert_revision=lambda value: _insert_revision(conn, value),
-                advance_head=lambda head, event: _advance_head(conn, head, event),
+            stored = self._commit_stage(
+                conn, command, lambda value: _insert_revision(conn, value),
+                stage="profile", publication_id=publication_id,
             )
             receipt = KnowledgePublicationReceipt(
                 space_id=command.space_id,
@@ -451,7 +472,7 @@ class PostgresKnowledgeRevisionRepository:
                         else False
                     )
                     parent = (
-                        _read_revision(conn, command.space_id, parent_id)
+                        self._stage_parent(conn, command.space_id, parent_id)
                         if verified is False
                         else verified
                     )
@@ -477,17 +498,9 @@ class PostgresKnowledgeRevisionRepository:
                     publication_receipt=receipt,
                     prospective_result=result,
                 )
-            stored = commit_expected_parent(
-                command,
-                read_head=lambda: _read_head(conn, command.space_id),
-                read_parent_schema=lambda revision_id: _read_parent_graph_schema(
-                    conn, command.space_id, revision_id,
-                ),
-                read_revision=lambda revision_id: _read_revision(
-                    conn, command.space_id, revision_id
-                ),
-                insert_revision=insert,
-                advance_head=lambda head, event: _advance_head(conn, head, event),
+            stored = self._commit_stage(
+                conn, command, insert,
+                stage="objects", publication_id=publication_id,
             )
             receipt = KnowledgePublicationReceipt(
                 space_id=command.space_id,
@@ -499,7 +512,7 @@ class PostgresKnowledgeRevisionRepository:
             )
             result = candidate_result
             _insert_receipt(conn, receipt)
-            _insert_prospective_result(conn, result)
+            self._store_result(conn, stored, result)
             if self._after_prospective_result_insert is not None:
                 self._after_prospective_result_insert()
         with self._published_parse_lock:

@@ -39,19 +39,20 @@ def _register(conn: Connection[Any], command: PublishKnowledgeRevisionCommand) -
         raise PersistenceIntegrityError("record initialization requires new record storage")
 
 
-def _insert_empty(conn: Connection[Any], stored: StoredKnowledgeRevision) -> None:
+def _insert_initial_header(conn: Connection[Any], stored: StoredKnowledgeRevision) -> None:
     revision = stored.revision
     envelope = revision.model_dump(mode="json")
     # A v1 identity and fingerprint preserve byte-exact export and receipt
-    # compatibility. The empty graph is represented by zero record intervals.
+    # compatibility. Graph contents are represented only by record intervals.
     conn.execute(
         """INSERT INTO dungeonmind.knowledge_revisions
            (space_id,revision_id,parent_revision_id,created_at,graph_schema,
             graph_payload_sha256,schema_version,record_fingerprint,revision_payload,graph_payload)
-           VALUES (%s,%s,NULL,%s,%s,%s,%s,%s,%s,NULL)""",
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL)""",
         (
             revision.space_id,
             revision.revision_id,
+            revision.parent_revision_id,
             revision.created_at,
             revision.graph_schema,
             revision.graph_payload_sha256,
@@ -92,7 +93,7 @@ class PostgresRecordGenesisRepository(PostgresKnowledgeRevisionRepository):
                 command,
                 read_head=lambda: _read_head(conn, space),
                 read_revision=lambda rid: _read_revision(conn, space, rid),
-                insert_revision=lambda value: _insert_empty(conn, value),
+                insert_revision=lambda value: _insert_initial_header(conn, value),
                 advance_head=lambda head, event: _advance_head(conn, head, event),
             )
             receipt = KnowledgePublicationReceipt(
