@@ -182,7 +182,7 @@ def _additions(
 ) -> list[tuple[str, str, dict[str, Any]]]:
     """Check canonical order and immutable evidence. Only insert new records."""
     graph = command.graph_payload
-    if graph.keys() != _KEYS.keys():
+    if graph.keys() != _KEYS.keys() or any(not isinstance(rows, list) for rows in graph.values()):
         raise PersistenceIntegrityError("invalid initial graph")
     existing = {
         row["record_id"]: row["body"]

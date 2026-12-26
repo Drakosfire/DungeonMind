@@ -143,3 +143,38 @@ def test_profile_transition_changes_only_the_header_and_rejects_other_scope(pg):
     )
     with pg.database.transaction() as conn:
         assert not conn.execute("SELECT FROM dungeonmind.knowledge_record_versions").fetchone()
+
+
+@pytest.mark.parametrize("kind", ["entities", "assertions", "aliases", "evidence"])
+def test_invalid_collection_cannot_commit_an_unreadable_profile(pg, kind):
+    from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
+    from tests.unit.test_vnext_profile_transition import fixture
+
+    baseline = fixture()
+    pin = replace(PIN, space_id=SPACE, profile=baseline.request.publication_id)
+    repo = PostgresFirstPublicationRepository(pg.database, pin)
+    receipt = initialize_empty_knowledge_space(
+        repository=repo,
+        space_id=SPACE,
+        initialization_id=pin.initialization_id,
+        created_at=NOW,
+        domain_contract=baseline.domain,
+        semantic_profile=baseline.current,
+    )
+    root = repo.get_revision(SPACE, receipt.published_revision_id)
+    command = PublishKnowledgeRevisionCommand(
+        space_id=SPACE,
+        parent_revision_id=root.revision.revision_id,
+        expected_parent_revision_id=root.revision.revision_id,
+        graph_schema=root.revision.graph_schema,
+        operation_ids=[pin.profile],
+        graph_payload=root.graph_payload | {kind: {}},
+        created_at=baseline.request.created_at,
+        domain_contract_ref=root.revision.domain_contract_ref,
+        semantic_profile_ref=baseline.request.to_profile_ref,
+    )
+    with pytest.raises(PersistenceIntegrityError, match="invalid initial graph"):
+        repo.publish_publication(command, pin.profile)
+    assert repo.get_head(SPACE).head_revision_id == root.revision.revision_id
+    assert len(repo.head_events(SPACE)) == 1
+    assert repo.get_publication_receipt(SPACE, pin.profile) is None
