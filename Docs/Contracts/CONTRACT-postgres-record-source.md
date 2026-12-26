@@ -392,3 +392,15 @@ extra IDs. A new save requires the reviewed source epoch. An existing
 publication may be reconciled after an unrelated source change. After
 withdrawal, only the separate recovery check with the original receipt can
 verify the outcome. It cannot authorize dispatch or disclose source text.
+
+## Public PDF regions
+
+`register_record_pdf_region` checks the selected region against the retained
+public upload. A new registration locks the source epoch and World, checks
+write access again, and opens one evidence record. It asserts no fact.
+Registration retains the existing locator and evidence ID format. Retry an
+interrupted request with the original parent, region and creation time.
+A fresh request at the current head can reuse identical evidence.
+
+Withdrawal prevents reuse and readback. Internal deletion checks still
+authenticate the original registration and protect retained PDF references.

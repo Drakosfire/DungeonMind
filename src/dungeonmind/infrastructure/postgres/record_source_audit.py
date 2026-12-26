@@ -183,6 +183,13 @@ def audit_record_publication(
     if extension is not None:
         _audit_extension(conn, intent, transition, step, extension)
         return True
+    if len(transition.opened) == 1 and next(iter(transition.opened))[1].startswith("pdf-region:"):
+        from .record_pdf_region import _audit_pdf_region
+
+        # The retained upload and the registration itself supply the proof.
+        # PDF deletion checks all historical references independently.
+        _audit_pdf_region(conn, transition, step)
+        return False
     request = _stored_request(conn, child, step, publication_id)
     # Recompute the original command, bindings and proofs using the same
     # verifier as readback. Withdrawal removes access, never protection.
