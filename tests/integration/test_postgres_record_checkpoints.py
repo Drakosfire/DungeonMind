@@ -1,4 +1,4 @@
-"""Only disposable rollback transactions can exercise future header storage."""
+"""Check header storage and the preceding snapshot-only schema."""
 
 import runpy
 from pathlib import Path
@@ -24,13 +24,14 @@ def test_full_digest_header_retains_identity_and_cannot_bypass_fence(pg, monkeyp
     import_record_history(db, space_id=space, expected_head_revision_id=rid)
     with db.connect() as conn, conn.transaction(force_rollback=True):
         strip = "UPDATE dungeonmind.knowledge_revisions SET graph_payload=NULL WHERE space_id=%s"
+        from tests.integration.test_postgres_graph_storage import _migration
+
+        transition = _migration(conn, monkeypatch, "0051_record_storage")
+        transition["downgrade"]()
         with pytest.raises(errors.CheckViolation) as blocked, conn.transaction():
             conn.execute(strip, (space,))
         assert blocked.value.diag.constraint_name == "native_record_activation_pending"
-        conn.execute(
-            "ALTER TABLE dungeonmind.knowledge_revisions "
-            "DROP CONSTRAINT native_record_activation_pending"
-        )
+        transition["upgrade"]()
         assert conn.execute(strip, (space,)).rowcount == 1
         assert _read_imported_revision(conn, space, rid)[0] == original
         for assignment in (
@@ -56,10 +57,6 @@ def test_full_digest_header_retains_identity_and_cannot_bypass_fence(pg, monkeyp
 def test_retired_append_keeps_original_proof_and_refuses_graph_body(pg):
     _, _, _, child = _plan(pg)
     with pg.database.connect() as conn, conn.transaction(force_rollback=True):
-        conn.execute(
-            "ALTER TABLE dungeonmind.knowledge_revisions "
-            "DROP CONSTRAINT native_record_activation_pending"
-        )
         _header(conn, child)
         row = conn.execute(
             """UPDATE dungeonmind.knowledge_revisions

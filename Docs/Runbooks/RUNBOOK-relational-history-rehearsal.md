@@ -144,10 +144,12 @@ and does not provide a scoped interaction read.
 The internal operations in
 [record_conversion](../../src/dungeonmind/infrastructure/postgres/record_conversion.py)
 own a transaction per call. They never change the schema or privileges.
-The activation constraints through 0042 still prohibit switching storage.
-The [integration tests](../../tests/integration/test_postgres_record_conversion.py)
-exercise both directions in a dedicated disposable database and separately
-verify refusal on the normal schema.
+Through 0050 the two activation constraints prohibit switching storage.
+Migration 0051 allows an authorized maintenance transaction to select
+storage per World. It converts no rows, changes no grants and leaves the
+snapshot default intact. The [integration tests](../../tests/integration/test_postgres_record_conversion.py)
+exercise both directions on the shipped schema in a disposable database
+and verify refusal to downgrade while record storage is selected.
 
 Keep writers stopped. Use an owner-preserving backup and a dedicated
 maintenance connection with access to the complete history and deletion
@@ -229,8 +231,9 @@ Use [record_history.py](../../scripts/record_history.py) from the Core
 checkout with the locked PostgreSQL extra. This is a maintenance tool for
 an isolated, owner-preserving restore with writers stopped. Keep the
 backup, pins and reports private. The command never changes constraints,
-roles, source permissions or application bindings. A normal installation
-through migration 0049 refuses conversion. Do not remove those guards.
+roles, source permissions or application bindings. Rehearse on migration
+0051 or later. If the schema still refuses conversion, inspect the installed
+revision and restore target. Never drop the constraints by hand.
 
 Set `DUNGEONMIND_OFFLINE_DATABASE_URL` privately to the direct PostgreSQL
 connection string for the copy, including the database name. Use a

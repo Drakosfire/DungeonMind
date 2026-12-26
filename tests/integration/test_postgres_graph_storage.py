@@ -42,6 +42,8 @@ def test_backfill_and_snapshot_world_removal_preserve_other_spaces(pg, monkeypat
         checkpoint = _migration(conn, monkeypatch, "0039_checkpoint_receipt")
         pdf = _migration(conn, monkeypatch, "0040_record_pdf_receipt")
         release = _migration(conn, monkeypatch, "0041_record_world_release")
+        transition = _migration(conn, monkeypatch, "0051_record_storage")
+        transition["downgrade"]()
         release["downgrade"]()
         pdf["downgrade"]()
         checkpoint["downgrade"]()
@@ -55,6 +57,7 @@ def test_backfill_and_snapshot_world_removal_preserve_other_spaces(pg, monkeypat
         checkpoint["upgrade"]()
         pdf["upgrade"]()
         release["upgrade"]()
+        transition["upgrade"]()
         assert _registrations(conn) == [_snapshot(s) for s in sorted([SPACE, "other"])]
     host = Host(pg)
     preview = host.api.preview(request=host.request())
@@ -94,13 +97,14 @@ def test_restricted_writer_can_provision_and_lock_but_cannot_switch_storage(
 def test_active_or_missing_registration_blocks_legacy_removal_and_downgrade(pg, monkeypatch):
     with pg.database.connect() as conn, conn.transaction(force_rollback=True):
         migration = _migration(conn, monkeypatch)
+        transition = _migration(conn, monkeypatch, "0051_record_storage")
+        transition["downgrade"]()
         conn.execute("INSERT INTO dungeonmind.knowledge_spaces VALUES ('test', now())")
         switch = "UPDATE dungeonmind.knowledge_graph_storage SET record_backed=true"
         with pytest.raises(errors.CheckViolation) as blocked, conn.transaction():
             conn.execute(switch)
         assert blocked.value.diag.constraint_name == "graph_storage_activation_pending"
-        conn.execute("""ALTER TABLE dungeonmind.knowledge_graph_storage
-                        DROP CONSTRAINT graph_storage_activation_pending""")
+        transition["upgrade"]()
         conn.execute(switch)
         for active in (True, False):
             if not active:

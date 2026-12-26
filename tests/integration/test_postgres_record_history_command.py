@@ -85,8 +85,10 @@ def test_command_round_trip_and_duplicate_attempts(copy_db):
     assert _saved(copy_db) == before
 
 
-def test_refuse_invalid_targets_implicit_dsn_and_normal_schema(pg):
-    db = pg.database
+def test_refuse_invalid_targets_implicit_dsn_and_previous_schema(copy_db, monkeypatch):
+    from tests.integration.test_postgres_graph_storage import _migration
+
+    db = copy_db
     repo = PostgresKnowledgeRevisionRepository(db)
     repo.publish_revision(genesis_command())
     target = _target(db, repo)
@@ -101,7 +103,15 @@ def test_refuse_invalid_targets_implicit_dsn_and_normal_schema(pg):
     assert _saved(db) == original
     stage = _run(db, "stage", target)
     staged = _saved(db)
-    _run(db, "convert", dict(target, history_sha256=stage["history_sha256"]), "activation_fenced")
+    with db.transaction() as conn:
+        _migration(conn, monkeypatch, "0051_record_storage")["downgrade"]()
+    try:
+        _run(
+            db, "convert", dict(target, history_sha256=stage["history_sha256"]), "activation_fenced"
+        )
+    finally:
+        with db.transaction() as conn:
+            _migration(conn, monkeypatch, "0051_record_storage")["upgrade"]()
     assert _saved(db) == staged
     assert _run(db, "status", target)["storage"] == "snapshots"
 

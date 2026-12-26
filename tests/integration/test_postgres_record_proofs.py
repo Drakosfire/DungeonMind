@@ -1,4 +1,4 @@
-"""Proof storage is discriminated even if the activation fence is lifted in a test."""
+"""Proof storage remains discriminated across the storage transition."""
 
 import runpy
 import subprocess
@@ -119,14 +119,15 @@ def _admission(conn, plan, receipt):
 def test_record_proofs_cannot_activate_or_cross_formats(pg, monkeypatch):
     _, _, plan, child = _plan(pg)
     with pg.database.connect() as conn, conn.transaction(force_rollback=True):
+        from tests.integration.test_postgres_graph_storage import _migration
+
+        transition = _migration(conn, monkeypatch, "0051_record_storage")
+        transition["downgrade"]()
         with pytest.raises(errors.CheckViolation) as blocked, conn.transaction():
             _header(conn, child)
         assert blocked.value.diag.constraint_name == "native_record_activation_pending"
         # Only the disposable fixture owner, inside a rollback-only transaction.
-        conn.execute(
-            "ALTER TABLE dungeonmind.knowledge_revisions "
-            "DROP CONSTRAINT native_record_activation_pending"
-        )
+        transition["upgrade"]()
         _header(conn, child)
         rec = _receipt(conn, plan, child)
         _admission(conn, plan, rec)
@@ -198,8 +199,13 @@ def test_snapshot_proofs_survive_downgrade_and_upgrade(pg):
     repo, pins, _, child = _plan(pg)
     receipt = publish_native_text_source_evidence(repository=repo, **pins)
     with pg.database.connect() as conn, conn.transaction(force_rollback=True):
+        # A checkpoint without its matching storage registration must fail
+        # when the deferred per-World foreign key is checked.
+        with pytest.raises(errors.ForeignKeyViolation) as mismatch, conn.transaction():
+            conn.execute("UPDATE dungeonmind.knowledge_revisions SET graph_payload=NULL")
+            conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        assert mismatch.value.diag.constraint_name == "native_revision_storage"
         for assignment in (
-            "graph_payload=NULL",
             "graph_payload_sha256=NULL",
             "schema_version='forged'",
         ):
