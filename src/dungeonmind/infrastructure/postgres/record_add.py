@@ -16,6 +16,7 @@ from dungeonmind.application.vnext.record_add import (
     RecordAdd,
     plan_record_add,
 )
+from dungeonmind.application.vnext.record_document import DocumentPassageIntent
 from dungeonmind.application.vnext.record_publication import RecordPublicationIntent
 from dungeonmind.application.vnext.record_revision import RecordRevision
 from dungeonmind.contracts.vnext.contribution import ContributionDisposition
@@ -45,6 +46,7 @@ from .record_append import (
     read_record_append,
 )
 from .record_converted_passage import ConvertedPassage, _use_converted_passage
+from .record_document import RecordDocumentUse
 from .record_extension_passage import RecordExtensionUse
 from .record_head import _current_record_parent, _registered_header
 from .record_source import RecordSourceCommand, _read_source
@@ -57,15 +59,18 @@ if TYPE_CHECKING:
         RecordTargetAdmission,
     )
 
+_Source = RecordSourceCommand | RecordAdmissionUse | RecordExtensionUse | RecordDocumentUse
+_SourceIntent = RecordPublicationIntent | ConvertedPassageIntent | DocumentPassageIntent
+_Verified = RecordTransition | ConvertedPassage | DocumentPassageIntent
 _Contribution = ProspectiveKnowledgeContribution | ProspectiveKnowledgeContributionV2
 
 
 def _dependencies(
     conn: Connection[Any],
     lookup: AddLookup,
-    source: RecordTransition | ConvertedPassage,
+    source: _Verified,
     step: int | None,
-    admission: RecordSourceCommand | RecordAdmissionUse | RecordExtensionUse,
+    admission: _Source,
 ) -> AddDependencies:
     """Use current keys for an ordinary edit and exact historical membership for recovery."""
 
@@ -73,6 +78,12 @@ def _dependencies(
         admission, (RecordAdmissionUse, RecordExtensionUse)
     ) and lookup.evidence_ids != frozenset({admission.selection.evidence_ref_id}):
         raise PermissionError("dependent edit must cite exactly the selected passage")
+
+    if (
+        isinstance(admission, RecordDocumentUse)
+        and lookup.evidence_ids != admission.evidence_ref_ids
+    ):
+        raise PermissionError("dependent edit must cite exactly the selected document passages")
 
     def matches(kind: str, keys: frozenset[str]) -> dict[str, Any]:
         if not keys:
@@ -99,9 +110,23 @@ def _dependencies(
                 != source.intent.evidence_sha256
             ):
                 raise PersistenceIntegrityError("evidence differs from converted source")
-        elif source.opened.get(("evidence", key)) != (None, canonical_sha256(body)):
+        elif isinstance(source, RecordTransition) and source.opened.get(("evidence", key)) != (
+            None,
+            canonical_sha256(body),
+        ):
             raise PersistenceIntegrityError("evidence differs from verified source")
         evidence.append(EvidenceRefV3.model_validate(body))
+    if isinstance(source, DocumentPassageIntent):
+        accepted = {
+            item.evidence_ref_id: canonical_sha256(item.model_dump(mode="json"))
+            for item in evidence
+            if item.evidence_role == "support" and item.can_open_source and item.can_highlight_span
+        }
+        if (
+            accepted.keys() != lookup.evidence_ids
+            or canonical_sha256(accepted) != source.evidence_sha256
+        ):
+            raise PersistenceIntegrityError("document evidence differs from selection")
     return AddDependencies(
         lookup,
         frozenset(matches("entities", lookup.entity_ids)),
@@ -132,9 +157,22 @@ def _edit_source(
     conn: Connection[Any],
     space: str,
     revision: str,
-    source: RecordSourceCommand | RecordAdmissionUse | RecordExtensionUse,
-    intent: RecordPublicationIntent | ConvertedPassageIntent,
-) -> RecordTransition | ConvertedPassage:
+    source: _Source,
+    intent: _SourceIntent,
+    *,
+    publication_id: str | None = None,
+) -> _Verified:
+    if isinstance(source, RecordDocumentUse) or isinstance(intent, DocumentPassageIntent):
+        if (
+            not isinstance(source, RecordDocumentUse)
+            or not isinstance(intent, DocumentPassageIntent)
+            or intent.space_id != space
+            or intent.parent_revision_id != revision
+            or type(intent.source_epoch) is not int
+            or source._verify(conn, publication_id=publication_id) != intent
+        ):
+            raise PersistenceIntegrityError("document differs from reviewed selection")
+        return intent
     if isinstance(intent, ConvertedPassageIntent):
         if not isinstance(source, RecordAdmissionUse):
             raise PersistenceIntegrityError("converted passage requires an existing selection")
@@ -149,7 +187,7 @@ class RecordPreparation:
     """Selected current dependencies and their exact parent. No write grant."""
 
     parent: KnowledgeRevision | RecordRevision
-    source_intent: RecordPublicationIntent | ConvertedPassageIntent
+    source_intent: _SourceIntent
     dependencies: AddDependencies
 
 
@@ -160,8 +198,8 @@ def read_record_preparation(
     expected_parent_revision_id: str,
     entity_ids: frozenset[str],
     evidence_ref_ids: frozenset[str],
-    source: RecordSourceCommand | RecordAdmissionUse | RecordExtensionUse,
-    source_intent: RecordPublicationIntent | ConvertedPassageIntent,
+    source: _Source,
+    source_intent: _SourceIntent,
     authorize: Callable[[Connection[Any], AddLookup], bool],
 ) -> RecordPreparation:
     """Read only the named endpoints and evidence of one authorized native Add.
@@ -188,7 +226,7 @@ def read_record_preparation(
         )
         parent = (
             _registered_header(conn, space_id, expected_parent_revision_id)
-            if isinstance(transition, ConvertedPassage)
+            if isinstance(transition, (ConvertedPassage, DocumentPassageIntent))
             else _current_record_parent(conn, space_id, expected_parent_revision_id)
         )
         return RecordPreparation(
@@ -245,8 +283,8 @@ class RecordAddCommand:
     publication_id: str
     domain_contract: DomainContractDescriptor
     semantic_profile: SemanticProfileDescriptorV2
-    source: RecordSourceCommand | RecordAdmissionUse | RecordExtensionUse
-    source_intent: RecordPublicationIntent | ConvertedPassageIntent
+    source: _Source
+    source_intent: _SourceIntent
     authorize: Callable[[Connection[Any], _Contribution], bool]
     # When a coordinator has reviewed a record parent, bind the complete
     # header on every plan, including locked dispatch and historical retry.
@@ -269,6 +307,7 @@ class RecordAddCommand:
             self.publication.expected_parent_revision_id,
             self.source,
             self.source_intent,
+            publication_id=self.publication_id,
         )
         return self._plan_against(conn, contribution, source)
 
@@ -276,18 +315,18 @@ class RecordAddCommand:
         self,
         conn: Connection[Any],
         contribution: _Contribution,
-        source: RecordTransition | ConvertedPassage,
+        source: _Verified,
     ) -> RecordAdd:
         space = contribution.space_id
         rid = self.publication.expected_parent_revision_id
         parent, step = _header(conn, space, rid)
-        if isinstance(source, ConvertedPassage):
+        if isinstance(source, (ConvertedPassage, DocumentPassageIntent)):
+            proof = source if isinstance(source, DocumentPassageIntent) else source.intent
             if (
                 self.expected_parent_header_sha256 is not None
-                or canonical_sha256(parent.model_dump(mode="json"))
-                != source.intent.parent_envelope_sha256
+                or canonical_sha256(parent.model_dump(mode="json")) != proof.parent_envelope_sha256
             ):
-                raise PersistenceIntegrityError("converted edit requires one exact parent proof")
+                raise PersistenceIntegrityError("dependent edit requires one exact parent proof")
         elif (
             isinstance(self.source, (RecordAdmissionUse, RecordExtensionUse))
             and self.expected_parent_header_sha256 is None
@@ -392,8 +431,18 @@ class RecordAddCommand:
             pin = self.source_intent
             if pin.space_id != contribution.space_id:
                 raise PersistenceIntegrityError("foreign source admission")
-            source: RecordTransition | ConvertedPassage | None
-            if isinstance(pin, ConvertedPassageIntent):
+            source: _Verified | None
+            if isinstance(pin, DocumentPassageIntent) or isinstance(self.source, RecordDocumentUse):
+                if (
+                    not isinstance(pin, DocumentPassageIntent)
+                    or not isinstance(self.source, RecordDocumentUse)
+                    or type(pin.source_epoch) is not int
+                    or pin.parent_revision_id != self.publication.expected_parent_revision_id
+                    or self.source._verify(conn, receipt) != pin
+                ):
+                    raise PersistenceIntegrityError("withdrawn document differs from review")
+                source = pin
+            elif isinstance(pin, ConvertedPassageIntent):
                 if not isinstance(self.source, RecordAdmissionUse) or not isinstance(
                     receipt, NativeSourceAdmissionReceiptV1
                 ):
@@ -442,9 +491,9 @@ class RecordAddCommand:
             ).fetchone()
             if row is None or row["source_authority_epoch"] <= receipt.source_authority_epoch:
                 raise PersistenceIntegrityError("invalid source withdrawal epoch")
-            if isinstance(self.source, (RecordAdmissionUse, RecordExtensionUse)) and (
-                self.source.selection.source_epoch >= row["source_authority_epoch"]
-            ):
+            if isinstance(
+                self.source, (RecordAdmissionUse, RecordExtensionUse, RecordDocumentUse)
+            ) and (self.source.selection.source_epoch >= row["source_authority_epoch"]):
                 raise PersistenceIntegrityError("passage was not admitted before withdrawal")
             plan = self._plan_against(conn, contribution, source)
             intent = RecordPublicationIntent.from_plan(self.publication_id, plan.revision)

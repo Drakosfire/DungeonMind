@@ -362,3 +362,18 @@ Compare the role and slice digest before reuse. A context passage cannot
 support a claim. Register missing ranges through the extension command
 against the same parent and epoch, then resolve the complete set again.
 A conflict requires a fresh selection. This lookup grants no write access.
+
+## Editing with several support passages
+
+A trusted host can use `RecordDocumentUse` for an exact set of support IDs
+from a single admitted document. Authorize that set and the original admission
+pin together. Save the `DocumentPassageIntent` from `prepare` with the prepared
+change. Its parent envelope works for either a converted or a new revision.
+The digest maps each selected evidence ID to its complete evidence digest.
+
+Core verifies admission and extension proofs again during preparation,
+dispatch and readback. The edit must cite the entire selected set, with no
+extra IDs. A new save requires the reviewed source epoch. An existing
+publication may be reconciled after an unrelated source change. After
+withdrawal, only the separate recovery check with the original receipt can
+verify the outcome. It cannot authorize dispatch or disclose source text.
