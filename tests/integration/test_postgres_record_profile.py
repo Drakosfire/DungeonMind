@@ -1,0 +1,152 @@
+"""A profile adoption has a new identity but opens and closes no records."""
+
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
+from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.infrastructure.postgres.record_profile import PostgresRecordProfileRepository
+from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
+from tests.integration.test_postgres_record_add import admitted
+from tests.integration.test_postgres_record_append import isolated
+from tests.integration.test_postgres_record_checkpoint_history import (
+    _args,
+    _fixture_checkpoint,
+    _person,
+)
+from tests.integration.test_postgres_record_conversion import copy_db
+from tests.integration.test_postgres_record_export import _export
+from tests.integration.test_postgres_record_first_checkpoint import converted
+from tests.integration.test_postgres_record_retirement import _plan
+from tests.unit.test_vnext_cas_publication import SPACE
+from tests.unit.test_vnext_native_source_admission import _request
+from tests.unit.test_vnext_profile_transition import fixture, transition
+
+__all__ = ["admitted", "converted", "copy_db", "isolated"]
+pytestmark = pytest.mark.integration
+
+
+def _apply(db, rid, key="apply"):
+    f = fixture()
+    return transition(
+        f,
+        repository=PostgresRecordProfileRepository(db),
+        request=f.request.model_copy(
+            update={"expected_parent_revision_id": rid, "publication_id": key}
+        ),
+    )
+
+
+def _rows(db):
+    with db.transaction() as conn:
+        assert not conn.execute(
+            "SELECT FROM dungeonmind.knowledge_revisions WHERE graph_payload IS NOT NULL"
+        ).fetchone()
+        return conn.execute(
+            "SELECT * FROM dungeonmind.knowledge_record_versions ORDER BY kind,record_id,start_at"
+        ).fetchall()
+
+
+def test_converted_preserves_unsorted_parent_and_replay(converted):
+    db, original = converted
+    rid = original.revision.revision_id
+    before = _rows(db)
+    receipt = _apply(db, rid)
+    assert _rows(db) == before
+    assert (
+        _export(db, receipt.published_revision_id)
+        == _export(db, rid)
+        == original._payload_json.encode()
+    )
+    assert _apply(db, rid) == receipt
+
+
+def test_append_profile_and_followup_admission_preserve_pins(admitted):
+    db, _, _ = admitted
+    _, rid, _ = _person(admitted)
+    before = _rows(db)
+    original = _export(db, rid)
+    receipt = _apply(db, rid)
+    child = receipt.published_revision_id
+    assert _rows(db) == before
+    assert _export(db, child) == original
+    f = fixture()
+    request = _request(
+        space_id=SPACE, parent_revision_id=child, admission_id="next", body="new text"
+    )
+    source = RecordSourceCommand(request, f.domain, f.target, lambda *_: True)
+    intent = source.prepare(db)
+    source.dispatch(db, intent)
+    newer = source.read(db, intent).publication_receipt.published_revision_id
+    assert _export(db, newer) != original
+    assert _export(db, rid) == _export(db, child) == original
+    assert _apply(db, rid) == receipt
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        _apply(db, rid, "other")
+
+
+def test_profile_survives_later_retirement_audit_without_reviving_parent(admitted):
+    db, _, _ = admitted
+    _, rid, ids = _person(admitted)
+    child = _apply(db, rid).published_revision_id
+    checkpoint = _fixture_checkpoint(db, _args(db, child, "assertion", ids["Scout"], (rid,)))
+    assert _export(db, child) is None and _export(db, rid) is None
+    latest = checkpoint.revision.revision_id
+    assert _export(db, latest) == checkpoint._payload_json.encode()
+    request = _args(db, latest, "entity", ids["entity-op"], (rid, child))["request"]
+    assert len(_plan(db, request).residuals) == 3
+
+
+def test_competing_profile_requests_have_one_winner(admitted):
+    db, receipt, _ = admitted
+    rid = receipt.publication_receipt.published_revision_id
+
+    def publish(key):
+        try:
+            return _apply(db, rid, key)
+        except KnowledgeStaleParentRevisionError:
+            return None
+
+    with ThreadPoolExecutor(2) as pool:
+        winners = [value for value in pool.map(publish, ("one", "two")) if value is not None]
+    assert len(winners) == 1
+    assert _apply(db, rid, winners[0].publication_id) == winners[0]
+
+
+def test_missing_receipt_invalidates_profile_link(admitted):
+    db, receipt, _ = admitted
+    rid = receipt.publication_receipt.published_revision_id
+    child = _apply(db, rid).published_revision_id
+    with db.transaction() as conn:
+        conn.execute(
+            "DELETE FROM dungeonmind.knowledge_publication_receipts WHERE publication_id='apply'"
+        )
+    with pytest.raises(PersistenceIntegrityError, match="profile receipt"):
+        _export(db, child)
+
+
+def test_altered_content_cannot_hide_inside_a_profile_command(admitted):
+    from dungeonmind.application.vnext.profile_transition import read_profile_parent
+    from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
+
+    db, receipt, _ = admitted
+    key = receipt.publication_receipt.published_revision_id
+    repo = PostgresRecordProfileRepository(db)
+    original = read_profile_parent(repo, SPACE, key)
+    request = fixture().request
+    command = PublishKnowledgeRevisionCommand(
+        space_id=SPACE,
+        parent_revision_id=key,
+        expected_parent_revision_id=key,
+        operation_ids=[request.publication_id],
+        graph_schema=original.revision.graph_schema,
+        graph_payload={**original.graph_payload, "entities": []},
+        domain_contract_ref=request.domain_contract_ref,
+        semantic_profile_ref=request.to_profile_ref,
+        created_at=request.created_at,
+    )
+    with pytest.raises(PersistenceIntegrityError, match="changed graph"):
+        repo.publish_publication(command, request.publication_id)
+    assert repo.get_head(SPACE).head_revision_id == key
+    assert repo.get_publication_receipt(SPACE, request.publication_id) is None

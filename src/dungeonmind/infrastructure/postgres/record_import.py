@@ -13,14 +13,21 @@ from ...application.vnext.materialization import (
 from ...application.vnext.record_revision import RecordRevision
 from ...application.vnext.records import StoredKnowledgeRevision
 from ...contracts.vnext.knowledge import KnowledgeRevision
-from ...domain.canonical import canonical_json, sha256_text
+from ...contracts.vnext.publication import KnowledgePublicationReceipt
+from ...domain.canonical import canonical_json, canonical_sha256, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import _publication_header
 from .record_checkpoint import _checkpoint_candidate, _verify_checkpoint_decision
 from .relational_history import _KEYS, HistoryRehearsal, _lineage, _rehearse
 from .vnext_deletion import _load_graph
-from .vnext_knowledge import _read_head, _read_revision, _read_revision_header, _reconstruct
+from .vnext_knowledge import (
+    _read_head,
+    _read_receipt,
+    _read_revision,
+    _read_revision_header,
+    _reconstruct,
+)
 
 
 def _require_head(conn: Connection[Any], space_id: str, expected: str) -> None:
@@ -119,11 +126,47 @@ def _record_graph(
     )
 
 
+def _profile_link(
+    conn: Connection[Any],
+    parent: KnowledgeRevision | RecordRevision,
+    child: KnowledgeRevision,
+    step: int,
+) -> KnowledgePublicationReceipt:
+    # A profile change cannot resurrect a retired parent, alter intervals, or
+    # serve as a substitute for a deletion checkpoint.
+    space = child.space_id
+    if (
+        child.parent_revision_id != parent.revision_id
+        or child.graph_schema != parent.graph_schema
+        or child.domain_contract_ref != parent.domain_contract_ref
+        or child.migration_origin_ref != parent.migration_origin_ref
+        or child.semantic_profile_ref.profile_id != parent.semantic_profile_ref.profile_id
+        or child.semantic_profile_ref.profile_revision
+        == parent.semantic_profile_ref.profile_revision
+        or len(child.operation_ids) != 1
+        or conn.execute(
+            """SELECT 1 FROM dungeonmind.knowledge_record_versions
+               WHERE space_id=%s AND (start_at=%s OR end_at=%s) LIMIT 1""",
+            (space, step, step),
+        ).fetchone()
+    ):
+        raise PersistenceIntegrityError("invalid record profile transition")
+    receipt = _read_receipt(conn, space, child.operation_ids[0])
+    if (
+        receipt is None
+        or receipt.expected_parent_revision_id != parent.revision_id
+        or receipt.published_revision_id != child.revision_id
+        or receipt.graph_payload_sha256 != child.graph_payload_sha256
+    ):
+        raise PersistenceIntegrityError("invalid record profile receipt")
+    return receipt
+
+
 def _v1_graph(
     conn: Connection[Any], space: str, rid: str, step: int, *, retired: bool, operations: object
 ) -> dict[str, Any]:
     # An imported graph keeps its exact array order even if a later record
-    # exists. A v1 child after record publication must be a verified checkpoint.
+    # exists. Later v1 headers require a verified deletion or profile change.
     # Neither an operation name nor a failed fingerprint selects the encoder.
     prior_append = conn.execute(
         """
@@ -140,7 +183,10 @@ def _v1_graph(
     child, actual = _publication_header(conn, space, rid, retired=retired)
     if not isinstance(child, KnowledgeRevision) or not child.parent_revision_id or step != actual:
         raise PersistenceIntegrityError("invalid checkpoint position")
-    parent, previous = _publication_header(conn, space, child.parent_revision_id, retired=True)
+    checkpoint = _checkpoint_candidate(operations)
+    parent, previous = _publication_header(
+        conn, space, child.parent_revision_id, retired=checkpoint or retired
+    )
     if (
         previous >= step
         or conn.execute(
@@ -150,6 +196,24 @@ def _v1_graph(
         ).fetchone()
     ):
         raise PersistenceIntegrityError("invalid checkpoint parent position")
+    if not checkpoint:
+        receipt = _profile_link(conn, parent, child, step)
+        graph = _record_graph(conn, child, step)
+        if not retired:
+            from ...application.vnext.publication import _command_from_stored
+            from .record_export import _verify_suffix
+
+            if isinstance(parent, RecordRevision):
+                _verify_suffix(conn, space, parent)
+            elif (
+                parent.graph_payload_sha256 != child.graph_payload_sha256
+                or _read_imported_revision(conn, space, parent.revision_id) is None
+            ):
+                raise PersistenceIntegrityError("record profile parent drift")
+            command = _command_from_stored(StoredKnowledgeRevision.seal(child, graph))
+            if receipt.command_sha256 != canonical_sha256(command.model_dump(mode="json")):
+                raise PersistenceIntegrityError("record profile command drift")
+        return graph
     _verify_checkpoint_decision(conn, parent, child)
     if prior_append is not None:
         return _record_graph(conn, child, step)

@@ -1,6 +1,8 @@
 """Govern an additive profile change without changing native graph content."""
 
-from typing import NoReturn
+import json
+from dataclasses import dataclass
+from typing import Any, NoReturn
 
 from dungeonmind.contracts.semantic_profile import SemanticProfileRef
 from dungeonmind.contracts.vnext.domain import (
@@ -10,10 +12,11 @@ from dungeonmind.contracts.vnext.domain import (
     SemanticProfileDescriptorV3,
     parse_semantic_profile_descriptor,
 )
-from dungeonmind.contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
+from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision, PublishKnowledgeRevisionCommand
 from dungeonmind.contracts.vnext.profile_transition import KnowledgeProfileTransitionV1
 from dungeonmind.contracts.vnext.publication import KnowledgePublicationReceipt
 from dungeonmind.domain.canonical import canonical_sha256
+from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .admission import domain_declaration_passes, semantic_profile_passes
 from .authority import revision_from_command, verify_stored_revision
@@ -26,6 +29,7 @@ from .materialization import (
 )
 from .ports import KnowledgeRevisionRepository
 from .publication import _publish_validated_command
+from .record_revision import RecordGraphRead, RecordGraphRequired, RecordRevision
 
 Profile = SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3
 
@@ -82,6 +86,43 @@ def _additive(current: Profile, target: Profile) -> None:
         _fail("profile_has_no_policy_extension")
 
 
+@dataclass(frozen=True)
+class ProfileParent:
+    """A full read for explicit profile validation, never a new snapshot identity."""
+
+    revision: KnowledgeRevision | RecordRevision
+    graph_payload_sha256: str
+    graph_payload: dict[str, Any]
+
+
+def read_profile_parent(
+    repository: KnowledgeRevisionRepository, space_id: str, revision_id: str
+) -> ProfileParent | None:
+    """Keep the caller's authority and require a verified export for an exact v2 pin."""
+    try:
+        stored = repository.get_revision(space_id, revision_id)
+    except RecordGraphRequired as pin:
+        read = getattr(repository, "_read_record_graph", None)
+        if not callable(read) or (pin.space_id, pin.revision_id) != (space_id, revision_id):
+            raise
+        record = read(space_id, revision_id)
+        if not isinstance(record, RecordGraphRead) or (
+            record.revision.space_id,
+            record.revision.revision_id,
+        ) != (space_id, revision_id):
+            raise PersistenceIntegrityError("profile record pin mismatch") from pin
+        payload = json.loads(record._payload_json)
+        if canonical_sha256(payload) != record.graph_payload_sha256:
+            raise PersistenceIntegrityError("profile record digest mismatch") from pin
+        return ProfileParent(record.revision, record.graph_payload_sha256, payload)
+    if stored is None:
+        return None
+    verify_stored_revision(stored)
+    if (stored.revision.space_id, stored.revision.revision_id) != (space_id, revision_id):
+        raise PersistenceIntegrityError("profile parent pin mismatch")
+    return ProfileParent(stored.revision, stored.graph_payload_sha256, stored.graph_payload)
+
+
 def transition_knowledge_semantic_profile(
     *,
     repository: KnowledgeRevisionRepository,
@@ -112,10 +153,9 @@ def transition_knowledge_semantic_profile(
     ):
         _fail("descriptor_reference_mismatch")
     _additive(current, target)
-    parent = repository.get_revision(request.space_id, request.expected_parent_revision_id)
+    parent = read_profile_parent(repository, request.space_id, request.expected_parent_revision_id)
     if parent is None:
         _fail("parent_unavailable")
-    verify_stored_revision(parent)
     if (
         parent.revision.space_id != request.space_id
         or parent.revision.revision_id != request.expected_parent_revision_id
