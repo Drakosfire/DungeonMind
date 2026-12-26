@@ -91,8 +91,49 @@ def open_record_assertion_if_active(
     Use the support view only inside this scope. A retained snapshot yields None.
     A hidden or missing assertion yields an unavailable result with no source members.
     """
+    with open_record_assertions_if_active(
+        database,
+        space_id=space_id,
+        revision_id=revision_id,
+        assertion_ids=(assertion_id,),
+        authorize=lambda conn, space, revision, ids: authorize(conn, space, revision, ids[0]),
+        project=project,
+        source_projection=source_projection,
+    ) as batch:
+        yield None if batch is None else RecordAssertionRead(batch.results[0], batch.support)
+
+
+@dataclass(frozen=True, slots=True)
+class RecordAssertionBatch:
+    results: tuple[AssertionEvidenceResult, ...]
+    support: NativeTextSourceAccessContext[_AdmittedSupportMembership]
+
+
+@contextmanager
+def open_record_assertions_if_active(
+    database: PostgresDatabase,
+    *,
+    space_id: str,
+    revision_id: str,
+    assertion_ids: tuple[str, ...],
+    authorize: Callable[[Connection[Any], str, str, tuple[str, ...]], bool],
+    project: Callable[[RecordHead], RecordAssertionProjection],
+    source_projection: NativeSourceReadProjection,
+) -> Iterator[RecordAssertionBatch | None]:
+    """Open one ordered grant with a common snapshot and admitted support view.
+
+    Only a retained snapshot yields None. Consume the view within the scope and
+    request the unique passages for the entire grant in one bounded batch.
+    """
+    if (
+        type(assertion_ids) is not tuple
+        or not assertion_ids
+        or any(not isinstance(key, str) or not key for key in assertion_ids)
+        or len(set(assertion_ids)) != len(assertion_ids)
+    ):
+        raise ValueError("expected distinct assertion IDs")
     with _read_snapshot(database) as conn:
-        if authorize(conn, space_id, revision_id, assertion_id) is not True:
+        if authorize(conn, space_id, revision_id, assertion_ids) is not True:
             raise PermissionError("record assertion access denied")
         selection = _retained_selection(conn, space_id, revision_id, project, source_projection)
         if selection is None:
@@ -103,11 +144,11 @@ def open_record_assertion_if_active(
         audience = isinstance(request, ProjectionRequestV2)
         rows = conn.execute(
             """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
-               WHERE space_id=%s AND kind='assertions' AND record_id=%s
+               WHERE space_id=%s AND kind='assertions' AND record_id=ANY(%s)
                  AND start_at<=%s AND (end_at IS NULL OR end_at>%s)""",
-            (space_id, assertion_id, event, event),
+            (space_id, list(assertion_ids), event, event),
         ).fetchall()
-        if len(rows) > 1:
+        if len({row["record_id"] for row in rows}) != len(rows):
             raise PersistenceIntegrityError("overlapping assertion versions")
         facts = _candidate_facts(conn, pin, rows, audience=audience, event=event)
         view = _PostgresNativeTextSourceView(
@@ -121,21 +162,21 @@ def open_record_assertion_if_active(
             domain_policy=projection.domain_policy,
             source_reader=view,
         )
-        result = EvidenceReadService().get_assertion_evidence(context, assertion_id)
+        results = EvidenceReadService().get_assertions_evidence(context, assertion_ids)
         # Only post-admission support can authorize a source open. The raw candidate
         # may have evidence removed by independent support or visibility rules.
         members = FrozenDict(
-            [
-                (ref.evidence_ref_id, ref)
+            {
+                ref.evidence_ref_id: ref
+                for result in results
+                if result.available and result.completeness.status == "complete"
                 for ref in result.evidence
-                if result.available
-                and result.completeness.status == "complete"
-                and ref.evidence_role == "support"
-            ]
+                if ref.evidence_role == "support"
+            }
         )
         domain = context.domain_contract
-        yield RecordAssertionRead(
-            result,
+        yield RecordAssertionBatch(
+            results,
             NativeTextSourceAccessContext(
                 space_id=space_id,
                 revision_id=revision_id,

@@ -302,3 +302,13 @@ The lookup is read-only and has three possible results.
 
 An exception never authorizes fallback. A lost reply, a denial and an
 unverified result must not be reported as a new committed extension.
+
+### Reopening an assertion grant
+
+Use the internal `open_record_assertions_if_active` reader with the exact
+ordered, distinct assertion IDs authorized by the host. The result preserves
+a slot for every requested assertion. Missing or hidden assertions contribute
+no support. The shared source view contains only admitted support from
+complete results and expires when the transaction closes. Open unique spans
+in one ordered batch so that all assertions share the same transfer limits.
+Only a retained snapshot delegates to the snapshot reader.

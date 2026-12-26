@@ -100,7 +100,7 @@ def test_historical_pin_and_current_withdrawal(admitted, monkeypatch):
     with monkeypatch.context() as guard:
         guard.setattr(Connection, "execute", observe)
         assert read() == expected
-    assert selected == [aid, "entities", "evidence"]
+    assert selected == [[aid], "entities", "evidence"]
     assert not _read(db, source, aid)().available
     assert not _read(db, rid, "absent")().available
     excluded = ExcludeByAssertionIdPolicy("lab.always", frozenset([aid]))

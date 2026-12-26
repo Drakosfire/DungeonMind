@@ -15,7 +15,10 @@ from dungeonmind.application.vnext.native_source_access import (
 )
 from dungeonmind.domain.errors import PersistenceUnavailableError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
-from dungeonmind.infrastructure.postgres.record_assertion import open_record_assertion_if_active
+from dungeonmind.infrastructure.postgres.record_assertion import (
+    open_record_assertion_if_active,
+    open_record_assertions_if_active,
+)
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_assertion import _read
@@ -97,6 +100,10 @@ def test_hidden_claim_or_source_cannot_grant_membership(isolated, private_source
         assert not hidden.result.available
         assert not hidden.support.parsed.evidence_by_id
         assert open_admitted_native_text(hidden.support, ref).status == "unavailable"
+    with _batch(isolated, rid, ("missing", aid), audience=True) as batch:
+        assert not any(row.available for row in batch.results)
+        assert not batch.support.parsed.evidence_by_id
+        assert open_admitted_native_text(batch.support, ref).status == "unavailable"
 
 
 def test_open_checks_source_bytes(admitted):
@@ -109,3 +116,56 @@ def test_open_checks_source_bytes(admitted):
         assert selected.result.available
         with pytest.raises(NativeTextSourceAccessIntegrityError):
             open_admitted_native_text(selected.support, receipt.bindings[0].evidence_ref_id)
+
+
+def _batch(db, rid, keys, **options):
+    read = _read(db, rid, keys, **options)
+    kwargs = read.keywords.copy()
+    kwargs["assertion_ids"] = kwargs.pop("assertion_id")
+    return open_record_assertions_if_active(db, **kwargs)
+
+
+def test_ordered_grant_has_one_admitted_membership(admitted, monkeypatch):
+    db, receipt, make = admitted
+    _, rid, ids = _person(admitted)
+    _publish(db, make("link", rid, ids["entity-op"]))
+    keys = (ids["Guide"], "absent", ids["Scout"])
+    expected = tuple(_read(db, rid, key)() for key in keys)
+    ref = receipt.bindings[0].evidence_ref_id
+    execute = Connection.execute
+    connections, selected = set(), []
+
+    def observe(conn, sql, *args, **kwargs):
+        connections.add(conn)
+        if "knowledge_record_versions" in str(sql):
+            assert "record_id=" in sql
+            selected.append(args[0][1])
+        return execute(conn, sql, *args, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", observe)
+    with _batch(db, rid, keys) as batch:
+        assert batch.results == expected
+        assert [result.available for result in batch.results] == [True, False, True]
+        assert tuple(batch.support.parsed.evidence_by_id) == (ref,)
+        assert open_admitted_native_text(batch.support, ref).status == "available"
+    assert len(connections) == 1
+    assert selected == [list(keys), "entities", "evidence"]
+    with pytest.raises(PersistenceUnavailableError, match="closed"):
+        open_admitted_native_text(batch.support, ref)
+
+
+def test_grant_requires_exact_order_before_any_fact_selection(admitted):
+    db, _, _ = admitted
+    _, rid, ids = _person(admitted)
+    keys = (ids["Guide"], ids["Scout"])
+    read = _read(db, rid, keys)
+    options = read.keywords.copy()
+    del options["assertion_id"]
+    options["project"] = lambda _: pytest.fail("unauthorized projection")
+    with pytest.raises(PermissionError), open_record_assertions_if_active(
+        db, assertion_ids=keys[::-1], **options
+    ):
+        pytest.fail("reordered grant")
+    for invalid in ((), ("",), keys + keys):
+        with pytest.raises(ValueError, match="distinct"), _batch(db, rid, invalid):
+            pytest.fail("invalid grant")
