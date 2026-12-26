@@ -7,7 +7,7 @@ import json
 import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from threading import Lock
 from typing import Any, Generic, TypeVar, cast
@@ -95,6 +95,39 @@ class NativeTextSourceMembership:
 
 
 @dataclass(frozen=True, slots=True)
+class _RecordSourceIdentity:
+    """A source catalog has a revision pin but no reconstructed graph digest."""
+
+    space_id: str
+    revision_id: str
+    graph_schema: str
+    domain_contract_ref: ParsedDomainContractRef
+    semantic_profile_ref: ParsedSemanticProfileRef
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordSourceMembership:
+    """All evidence at one retained event, independent of assertion admission."""
+
+    identity: _RecordSourceIdentity
+    revalidate: Callable[[NativeSourceEvidenceRepository, int], None] = field(
+        compare=False, repr=False
+    )
+    evidence_by_id: FrozenDict[str, ParsedEvidenceRef]
+
+    @property
+    def domain_contract_ref(self) -> ParsedDomainContractRef:
+        return self.identity.domain_contract_ref
+
+    @property
+    def semantic_profile_ref(self) -> ParsedSemanticProfileRef:
+        return self.identity.semantic_profile_ref
+
+    def get_evidence(self, evidence_ref_id: str) -> ParsedEvidenceRef | None:
+        return self.evidence_by_id.get(evidence_ref_id)
+
+
+@dataclass(frozen=True, slots=True)
 class _AdmittedSupportMembership:
     """Only support admitted for this read. Record headers have no graph digest."""
 
@@ -111,6 +144,7 @@ _MembershipT = TypeVar(
         ParsedKnowledgeRevision
         | ParsedGraphOverview
         | NativeTextSourceMembership
+        | _RecordSourceMembership
         | _AdmittedSupportMembership
     ),
     covariant=True,
@@ -533,7 +567,7 @@ def refresh_native_text_source_access_context(
     """
     _validate_refresh_identity(context)
     view = repository.open_native_source_view(context.space_id)
-    return _with_refreshed_view(context, view)
+    return _with_refreshed_view(repository, context, view)
 
 
 @contextmanager
@@ -546,10 +580,11 @@ def refresh_native_text_source_access_scope(
     _validate_refresh_identity(context)
     open_scope = getattr(repository, "open_native_source_read_scope", None)
     if open_scope is None:
-        yield _with_refreshed_view(context, repository.open_native_source_view(context.space_id))
+        view = repository.open_native_source_view(context.space_id)
+        yield _with_refreshed_view(repository, context, view)
         return
     with open_scope(context.space_id) as view:
-        yield _with_refreshed_view(context, view)
+        yield _with_refreshed_view(repository, context, view)
 
 
 def _validate_refresh_identity(context: NativeTextSourceAccessContext) -> None:
@@ -567,8 +602,12 @@ def _validate_refresh_identity(context: NativeTextSourceAccessContext) -> None:
 
 
 def _with_refreshed_view(
-    context: NativeTextSourceAccessContext[_MembershipT], view: NativeTextSourceView,
+    repository: NativeSourceEvidenceRepository,
+    context: NativeTextSourceAccessContext[_MembershipT],
+    view: NativeTextSourceView,
 ) -> NativeTextSourceAccessContext[_MembershipT]:
+    if isinstance(context.parsed, _RecordSourceMembership):
+        context.parsed.revalidate(repository, view.epoch)
     if view.epoch < context.source_view.epoch:
         raise KnowledgeReadContextIntegrityError("native source authority epoch moved backwards")
     return replace(context, source_view=view)
