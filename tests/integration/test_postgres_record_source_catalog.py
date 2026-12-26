@@ -2,6 +2,7 @@
 
 import re
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from psycopg import Connection
@@ -40,13 +41,19 @@ __all__ = ["admitted", "isolated", "mixed"]
 pytestmark = pytest.mark.integration
 
 
-def _pin(space, revision, domain):
+def _pin(space, revision, domain) -> dict[str, Any]:
     return dict(space_id=space, revision_id=revision, domain_contract=domain)
 
 
 def _allow(conn, space, revision):
     assert conn.execute("SHOW transaction_read_only").fetchone()["transaction_read_only"] == "on"
     return True
+
+
+def _active(repo, **pin):
+    context = open_catalog(repo, authorize=_allow, **pin)
+    assert context is not None
+    return context
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])
@@ -73,6 +80,7 @@ def test_only_evidence_for_the_exact_pin_including_unreferenced_sources(mixed, m
     with monkeypatch.context() as patch:
         patch.setattr(Connection, "execute", trace)
         actual = open_catalog(repo, authorize=authorize, **pin)
+        assert actual is not None
         listing = catalog(actual)
     assert checked and listing.complete and len(listing.sources) == index + 1
     assert listing == catalog(expected)
@@ -90,10 +98,10 @@ def test_authorization_precedes_fallback_and_missing_revision(isolated):
     pin = _pin(parent.space_id, parent.revision_id, pins["domain_contract"])
     for rid in (parent.revision_id, "missing"):
         with pytest.raises(PermissionError):
-            open_catalog(repo, authorize=lambda *_: 1, **{**pin, "revision_id": rid})
+            open_catalog(repo, authorize=lambda *_: False, **{**pin, "revision_id": rid})
     assert open_catalog(repo, authorize=_allow, **pin) is None
     convert_fixture(db, parent)
-    assert catalog(open_catalog(repo, authorize=_allow, **pin)).sources == ()
+    assert catalog(_active(repo, **pin)).sources == ()
     with pytest.raises(KnowledgeReadContextIntegrityError):
         open_catalog(repo, authorize=_allow, **{**pin, "revision_id": "missing"})
 
@@ -103,7 +111,7 @@ def test_withdrawal_during_open_and_refresh_of_retained_membership(mixed, monkey
     repo = PostgresNativeSourceEvidenceRepository(db)
     last = receipts[-1]
     pin = _pin(space, last.publication_receipt.published_revision_id, _domain())
-    previous = open_catalog(repo, authorize=_allow, **pin)
+    previous = _active(repo, **pin)
     ref = last.bindings[0].evidence_ref_id
     assert read(previous, ref).status == "available"
     original = repo.open_native_source_view
@@ -122,7 +130,7 @@ def test_withdrawal_during_open_and_refresh_of_retained_membership(mixed, monkey
     current = refresh(repository=repo, context=previous)
     assert current.parsed is previous.parsed
     assert read(current, ref).status == "unavailable"
-    assert catalog(current) == catalog(open_catalog(repo, authorize=_allow, **pin))
+    assert catalog(current) == catalog(_active(repo, **pin))
     assert len(catalog(current).sources) == 2
 
 
@@ -131,7 +139,7 @@ def test_retired_pin_never_delegates(admitted):
     _, person, ids = _person(admitted)
     repo = PostgresNativeSourceEvidenceRepository(db)
     pin = _pin(SPACE, person, _lab_descriptors()[0])
-    assert catalog(open_catalog(repo, authorize=_allow, **pin)).sources
+    assert catalog(_active(repo, **pin)).sources
     host = Host(SimpleNamespace(database=db))
     host.api.confirm(**_fence(host, "assertion", ids["Scout"]), confirmed=True)
     with pytest.raises(KnowledgeReadContextIntegrityError, match="retained graph"):
@@ -140,10 +148,11 @@ def test_retired_pin_never_delegates(admitted):
 
 def test_source_visibility_still_controls_catalog_and_body(isolated):
     saved = _publish(isolated, _audience_creation(isolated, True))
+    assert saved is not None
     repo = PostgresNativeSourceEvidenceRepository(isolated)
     pin = _pin(SPACE, saved.published_revision_id, _lab_descriptors()[0])
-    visible = open_catalog(repo, authorize=_allow, audience_labels=["lab:hidden"], **pin)
-    hidden = open_catalog(repo, authorize=_allow, **pin)
+    visible = _active(repo, audience_labels=["lab:hidden"], **pin)
+    hidden = _active(repo, **pin)
     assert catalog(visible).sources and not catalog(hidden).sources
     for ref in catalog(visible).sources[0].evidence_ref_ids:
         assert read(visible, ref).status == "available"
