@@ -473,3 +473,23 @@ Never fill in missing digests from an unverified result. Before downgrading,
 reverse each eligible conversion and verify its snapshot audit. Downgrade
 refuses to discard any remaining proof. After a record edit or deletion,
 use forward recovery or the verified backup under the recovery procedure.
+
+## Per-World storage transition (0051)
+
+Schedule with writers stopped. PostgreSQL locks the registration and
+revision tables while removing the two temporary activation checks.
+The migration does not select any Worlds, convert rows, change ownership
+or grant the application permission to switch storage. Existing and new
+snapshot Worlds stay on snapshots until a separate maintenance operation.
+The deferred storage foreign key still rejects a mixed-format World.
+
+Use the [history runbook](../Docs/Runbooks/RUNBOOK-relational-history-rehearsal.md#change-storage-on-an-isolated-copy)
+to rehearse on an owner-preserving restore. Bind each conversion to the
+expected database, World, head and history digest. Verify all retained exports
+and recovery before reopening access. Authorize live changes separately.
+
+Downgrade validates both original constraints. It fails atomically while
+any World uses records. Reverse only eligible conversions using the original
+pins, verify every snapshot and then downgrade. After a record append or
+permanent deletion keep the schema and recover forward. Never restore a
+deleted fact to satisfy the downgrade.

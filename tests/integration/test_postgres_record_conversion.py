@@ -207,16 +207,38 @@ def test_empty_graph_still_requires_complete_snapshot_state(copy_db):
         assert _saved(db) == before
 
 
-def test_current_schema_blocks_a_real_transition(pg):
-    db = pg.database
+def test_transition_requires_snapshot_storage_before_schema_rollback(copy_db, monkeypatch):
+    from tests.integration.test_postgres_graph_storage import _migration
+
+    db = copy_db
     repo = PostgresKnowledgeRevisionRepository(db)
     repo.publish_revision(genesis_command())
     pin = _pin(repo)
     import_record_history(db, **pin)
     before = _saved(db)
+    with db.transaction() as conn:
+        _migration(conn, monkeypatch, "0051_record_storage")["downgrade"]()
     with pytest.raises(PersistenceIntegrityError, match="graph_storage_activation_pending"):
         transition.convert_record_history(db, **pin)
     assert transition.history_storage(db, **pin) == "snapshots"
+    assert _saved(db) == before
+    with db.transaction() as conn:
+        _migration(conn, monkeypatch, "0051_record_storage")["upgrade"]()
+    assert _saved(db) == before
+    transition.convert_record_history(db, **pin)
+    converted = _saved(db)
+    with (
+        pytest.raises(PersistenceIntegrityError, match="graph_storage_activation_pending"),
+        db.transaction() as conn,
+    ):
+        _migration(conn, monkeypatch, "0051_record_storage")["downgrade"]()
+    assert transition.history_storage(db, **pin) == "records"
+    assert _saved(db) == converted
+    transition.restore_snapshot_history(db, **pin)
+    with db.transaction() as conn:
+        migration = _migration(conn, monkeypatch, "0051_record_storage")
+        migration["downgrade"]()
+        migration["upgrade"]()
     assert _saved(db) == before
 
 

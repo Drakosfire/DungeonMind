@@ -38,7 +38,7 @@ pytestmark = pytest.mark.integration
 
 @pytest.fixture(scope="module")
 def isolated(database_url):
-    # Never lift the activation check in the supplied database.
+    # Exercise the shipped schema without altering storage constraints.
     name = "append_" + uuid4().hex
     url = _replace_db(database_url, name)
     with psycopg.connect(_admin_url(database_url), autocommit=True) as admin:
@@ -54,10 +54,6 @@ def isolated(database_url):
             with database.transaction() as conn:
                 assert conn.info.dbname == name
                 conn.execute("""
-                    ALTER TABLE dungeonmind.knowledge_revisions
-                        DROP CONSTRAINT native_record_activation_pending;
-                    ALTER TABLE dungeonmind.knowledge_graph_storage
-                        DROP CONSTRAINT graph_storage_activation_pending;
                     CREATE TABLE companion (
                         space_id text, publication_id text, child text, writer integer,
                         PRIMARY KEY (space_id, publication_id)
