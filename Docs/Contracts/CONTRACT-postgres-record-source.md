@@ -328,3 +328,23 @@ no support. The shared source view contains only admitted support from
 complete results and expires when the transaction closes. Open unique spans
 in one ordered batch so that all assertions share the same transfer limits.
 Only a retained snapshot delegates to the snapshot reader.
+
+## Recover a source by its original admission ID
+
+For workspace and recap recovery, use the internal
+[receipt reader](../../src/dungeonmind/infrastructure/postgres/record_source_receipts.py).
+Authorize the exact World and admission ID before lookup. A missing
+operation returns no receipt. A conflicting publication or damaged source
+raises an error. The reader preserves the original receipt format and
+checks a record introduction against the stored publication, source bytes,
+evidence and ordered spans. The existing snapshot API remains unchanged.
+
+Compare the result with the saved request and independently verify current
+source access. A historical receipt can survive withdrawal. It cannot grant
+access to the text or authorize another publication.
+
+For document reconciliation, authorize the exact origin and page bounds.
+Keep the upper source epoch fixed and advance the cursor to the last
+returned epoch. This metadata read checks the indexed proofs and record
+publication identities without loading document bodies. Recheck current
+document policy before acting on a selection.
