@@ -404,3 +404,17 @@ A fresh request at the current head can reuse identical evidence.
 
 Withdrawal prevents reuse and readback. Internal deletion checks still
 authenticate the original registration and protect retained PDF references.
+
+## Edits supported by a PDF
+
+Use `RecordPdfUse` for a reviewed set of public region locators and optional
+text admissions, such as an authored draft and separately admitted extracted
+text. The host checks the exact selection, including its intended provenance,
+and passes the resulting `PdfPassageIntent` through preparation and commit.
+Core verifies each upload, registration, text admission, selected passage
+and their membership at the parent. The edit must cite exactly that set.
+
+An epoch change prevents new writes. A saved operation can reconcile after
+an unrelated epoch change while all sources remain available. Withdrawal
+denies ordinary readback. A receipt for a single text source cannot authorize
+recovery of a mixed selection.

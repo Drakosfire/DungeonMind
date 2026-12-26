@@ -1,4 +1,4 @@
-"""Accepted record creations with a verified native text admission as evidence."""
+"""Accepted record creations with a verified native source as evidence."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from dungeonmind.application.vnext.record_add import (
     RecordAdd,
     plan_record_add,
 )
-from dungeonmind.application.vnext.record_document import DocumentPassageIntent
+from dungeonmind.application.vnext.record_document import DocumentPassageIntent, PdfPassageIntent
 from dungeonmind.application.vnext.record_publication import RecordPublicationIntent
 from dungeonmind.application.vnext.record_revision import RecordRevision
 from dungeonmind.contracts.vnext.contribution import ContributionDisposition
@@ -49,6 +49,7 @@ from .record_converted_passage import ConvertedPassage, _use_converted_passage
 from .record_document import RecordDocumentUse
 from .record_extension_passage import RecordExtensionUse
 from .record_head import _current_record_parent, _registered_header
+from .record_pdf_support import RecordPdfUse
 from .record_source import RecordSourceCommand, _read_source
 from .vnext_knowledge import _insert_prospective_result, _read_head, _read_result_row
 
@@ -59,9 +60,13 @@ if TYPE_CHECKING:
         RecordTargetAdmission,
     )
 
-_Source = RecordSourceCommand | RecordAdmissionUse | RecordExtensionUse | RecordDocumentUse
-_SourceIntent = RecordPublicationIntent | ConvertedPassageIntent | DocumentPassageIntent
-_Verified = RecordTransition | ConvertedPassage | DocumentPassageIntent
+_Source = (
+    RecordSourceCommand | RecordAdmissionUse | RecordExtensionUse | RecordDocumentUse | RecordPdfUse
+)
+_SourceIntent = (
+    RecordPublicationIntent | ConvertedPassageIntent | DocumentPassageIntent | PdfPassageIntent
+)
+_Verified = RecordTransition | ConvertedPassage | DocumentPassageIntent | PdfPassageIntent
 _Contribution = ProspectiveKnowledgeContribution | ProspectiveKnowledgeContributionV2
 
 
@@ -84,9 +89,7 @@ def _matches(
     return {row["record_id"]: row["body"] for row in rows}
 
 
-def _membership(
-    conn: Connection[Any], lookup: AddLookup, step: int | None
-) -> AddDependencies:
+def _membership(conn: Connection[Any], lookup: AddLookup, step: int | None) -> AddDependencies:
     return AddDependencies(
         lookup,
         frozenset(_matches(conn, lookup, step, "entities", lookup.entity_ids)),
@@ -130,7 +133,7 @@ def _dependencies(
         ):
             raise PersistenceIntegrityError("evidence differs from verified source")
         evidence.append(EvidenceRefV3.model_validate(body))
-    if isinstance(source, DocumentPassageIntent):
+    if isinstance(source, (DocumentPassageIntent, PdfPassageIntent)):
         accepted = {
             item.evidence_ref_id: canonical_sha256(item.model_dump(mode="json"))
             for item in evidence
@@ -172,6 +175,17 @@ def _edit_source(
     *,
     publication_id: str | None = None,
 ) -> _Verified:
+    if isinstance(source, RecordPdfUse) or isinstance(intent, PdfPassageIntent):
+        if (
+            not isinstance(source, RecordPdfUse)
+            or not isinstance(intent, PdfPassageIntent)
+            or intent.space_id != space
+            or intent.parent_revision_id != revision
+            or type(intent.source_epoch) is not int
+            or source._verify(conn, publication_id=publication_id) != intent
+        ):
+            raise PersistenceIntegrityError("PDF support differs from reviewed selection")
+        return intent
     if isinstance(source, RecordDocumentUse) or isinstance(intent, DocumentPassageIntent):
         if (
             not isinstance(source, RecordDocumentUse)
@@ -236,7 +250,7 @@ def read_record_preparation(
         )
         parent = (
             _registered_header(conn, space_id, expected_parent_revision_id)
-            if isinstance(transition, (ConvertedPassage, DocumentPassageIntent))
+            if isinstance(transition, (ConvertedPassage, DocumentPassageIntent, PdfPassageIntent))
             else _current_record_parent(conn, space_id, expected_parent_revision_id)
         )
         return RecordPreparation(
@@ -330,8 +344,12 @@ class RecordAddCommand:
         space = contribution.space_id
         rid = self.publication.expected_parent_revision_id
         parent, step = _header(conn, space, rid)
-        if isinstance(source, (ConvertedPassage, DocumentPassageIntent)):
-            proof = source if isinstance(source, DocumentPassageIntent) else source.intent
+        if isinstance(source, (ConvertedPassage, DocumentPassageIntent, PdfPassageIntent)):
+            proof = (
+                source
+                if isinstance(source, (DocumentPassageIntent, PdfPassageIntent))
+                else source.intent
+            )
             if (
                 self.expected_parent_header_sha256 is not None
                 or canonical_sha256(parent.model_dump(mode="json")) != proof.parent_envelope_sha256
@@ -442,6 +460,8 @@ class RecordAddCommand:
             if pin.space_id != contribution.space_id:
                 raise PersistenceIntegrityError("foreign source admission")
             source: _Verified | None
+            if isinstance(pin, PdfPassageIntent) or isinstance(self.source, RecordPdfUse):
+                raise PermissionError("a text receipt cannot recover PDF support")
             if isinstance(pin, DocumentPassageIntent) or isinstance(self.source, RecordDocumentUse):
                 if (
                     not isinstance(pin, DocumentPassageIntent)
