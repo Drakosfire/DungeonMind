@@ -418,3 +418,14 @@ An epoch change prevents new writes. A saved operation can reconcile after
 an unrelated epoch change while all sources remain available. Withdrawal
 denies ordinary readback. A receipt for a single text source cannot authorize
 recovery of a mixed selection.
+
+## Opening a reserved World
+
+Use `read_record_genesis` with the expected head and the reservation's
+initialization operation. Check the caller's right to open this reservation
+in the authorization callback. Core verifies the empty native revision,
+its receipt and the retained parent chain. Before a reviewed save, only
+source registrations may follow initialization. For recovery after a save,
+supply the child revision from the independently verified operation receipt.
+Core checks that it descends from this initialization. The host must still
+match the domain and profile and enforce the binding's ownership.
