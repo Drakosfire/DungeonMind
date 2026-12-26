@@ -103,3 +103,65 @@ def test_only_saved_publication_may_recover_after_epoch_advance(selected):
         rival.dispatch(db, other)
     command.dispatch(db, intent)
     assert command.read(db, intent) == result
+
+
+def test_reuse_governed_passage_with_original_after_conversion(isolated):
+    from hashlib import sha256
+
+    from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+    from dungeonmind.infrastructure.postgres.record_add import RecordAddCommand
+    from dungeonmind.infrastructure.postgres.record_admission import RecordAdmissionSelection
+    from tests.integration.record_conversion import convert_fixture
+    from tests.unit.test_vnext_native_source_admission import BODY
+    from tests.unit.test_vnext_native_source_publication import exercise_success
+    from tests.unit.test_vnext_prospective_publication import _publication
+
+    db = isolated
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    domain, profile, root, request, saved = exercise_success(repo, "new_intervals")
+    rid = saved.publication_receipt.published_revision_id
+    space = root.space_id
+    convert_fixture(db, repo.get_revision(space, rid).revision)
+    seed = root.bindings[0].evidence_ref_id
+    keys = frozenset({seed, saved.bindings[0].evidence_ref_id})
+    pin = RecordAdmissionSelection(
+        space,
+        rid,
+        saved.source_authority_epoch_after,
+        root.admission_id,
+        seed,
+        root.source_artifact_id,
+        root.source_revision_id,
+        sha256(BODY.encode()).hexdigest(),
+    )
+
+    def allowed(conn, selected, ids):
+        return selected == pin and ids == keys
+
+    use = RecordDocumentUse(pin, keys, allowed, allowed)
+    contribution = request.contribution.model_copy(deep=True)
+    contribution.items[1].metadata.evidence_ref_ids = sorted(keys)
+    command = RecordAddCommand(
+        contribution=contribution,
+        dispositions=tuple(request.dispositions[:2]),
+        publication=replace(_publication(rid), operation_ids=("reuse",)),
+        publication_id="reuse",
+        domain_contract=domain,
+        semantic_profile=profile,
+        source=use,
+        source_intent=use.prepare(db),
+        authorize=lambda *_: True,
+    )
+    intent = command.prepare(db)
+    command.dispatch(db, intent)
+    command.dispatch(db, intent)
+    result = command.read(db, intent)
+    assert result.published_revision_id == intent.expected_published_revision_id
+    repo.withdraw_native_source(
+        space_id=space,
+        source_artifact_id=pin.source_artifact_id,
+        source_revision_id=pin.source_revision_id,
+    )
+    with pytest.raises(PermissionError):
+        command.read(db, intent)
+    assert command.read_withdrawn_commit(db, source_receipt=root).result == result

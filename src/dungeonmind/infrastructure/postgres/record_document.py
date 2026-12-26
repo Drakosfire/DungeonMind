@@ -2,16 +2,20 @@
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 from typing import Any
 
 from psycopg import Connection
 
+from ...application.vnext.native_source_admission import allocate_native_source_id
 from ...application.vnext.record_document import DocumentPassageIntent
+from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...contracts.vnext.native_source import (
     MAX_NATIVE_TEXT_SPANS,
     NativeSourceAdmissionReceiptV1,
     NativeSourceAdmissionReceiptV2,
 )
+from ...contracts.vnext.source import EvidenceRefV3
 from ...domain.canonical import canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase, jsonb
@@ -24,7 +28,11 @@ from .record_converted_passage import (
 )
 from .record_extension_passage import RecordExtensionLookup, _verified_extension_passage
 from .record_head import _registered_header, _retained_metadata
-from .vnext_sources import _reject_cross_format_admission
+from .vnext_sources import (
+    _read_native_record,
+    _read_source_publication,
+    _reject_cross_format_admission,
+)
 
 _Check = Callable[[Connection[Any], RecordAdmissionSelection, frozenset[str]], bool]
 _Receipt = NativeSourceAdmissionReceiptV1 | NativeSourceAdmissionReceiptV2
@@ -128,17 +136,24 @@ def _extension_hash(
     # An indexed proof locates the extension. The verifier checks the exact
     # original publication, membership at the requested parent and withdrawal.
     rows = conn.execute(
-        """SELECT e.extension_id, p.schema_version
+        """SELECT e.extension_id, p.schema_version, false AS governed
            FROM dungeonmind.knowledge_native_source_extensions e
            JOIN dungeonmind.knowledge_publication_receipts p
              ON p.space_id=e.space_id AND p.publication_id=e.extension_id
            WHERE e.space_id=%s AND e.original_admission_id=%s AND e.source_revision_id=%s
-             AND e.receipt_payload->'proofs' @> %s""",
-        (pin.space_id, pin.admission_id, pin.source_revision_id, jsonb([{"evidence_ref_id": key}])),
+             AND e.receipt_payload->'proofs' @> %s
+           UNION ALL
+           SELECT publication_id, NULL, true FROM dungeonmind.knowledge_native_source_publications
+           WHERE space_id=%s AND original_admission_id=%s AND source_revision_id=%s
+             AND mode='new_intervals' AND receipt_payload->'proofs' @> %s""",
+        (pin.space_id, pin.admission_id, pin.source_revision_id, jsonb([{"evidence_ref_id": key}]))
+        * 2,
     ).fetchall()
     if len(rows) != 1:
         raise PersistenceIntegrityError("missing or ambiguous document extension")
     extension = rows[0]["extension_id"]
+    if rows[0]["governed"]:
+        return _governed_hash(conn, pin, key, extension, root)
     if rows[0]["schema_version"] == "dm_knowledge_publication_receipt_v1":
         if not isinstance(root, NativeSourceAdmissionReceiptV1):
             raise PersistenceIntegrityError("converted extension requires original admission")
@@ -165,3 +180,71 @@ def _extension_hash(
     ):
         raise PersistenceIntegrityError("extension differs from document")
     return saved.transition.opened["evidence", key][1]
+
+
+def _governed_hash(
+    conn: Connection[Any], pin: RecordAdmissionSelection, key: str, operation: str, root: _Receipt
+) -> str:
+    """A converted combined publication introduced a passage alongside its claims."""
+    space = pin.space_id
+    receipt = _read_source_publication(conn, space, operation)
+    if (
+        receipt is None
+        or not isinstance(root, NativeSourceAdmissionReceiptV1)
+        or receipt.original_admission_sha256 != canonical_sha256(root.model_dump(mode="json"))
+        or receipt.source_artifact_id != pin.source_artifact_id
+        or receipt.source_revision_id != pin.source_revision_id
+        or receipt.source_authority_epoch_before < root.source_authority_epoch
+        or receipt.source_authority_epoch_after > pin.source_epoch
+    ):
+        raise PersistenceIntegrityError("governed passage differs from original admission")
+    pub = receipt.publication_receipt
+    child, start = _header(conn, space, pub.published_revision_id)
+    _, original = _header(conn, space, root.published_revision_id)
+    _, at = _header(conn, space, pin.revision_id)
+    if (
+        not isinstance(child, KnowledgeRevision)
+        or not original < start <= at
+        or child.graph_payload_sha256 != pub.graph_payload_sha256
+        or child.parent_revision_id != pub.expected_parent_revision_id
+        or operation not in child.operation_ids
+    ):
+        raise PersistenceIntegrityError("governed passage outside selected history")
+    row = conn.execute(
+        """SELECT body FROM dungeonmind.knowledge_record_versions
+           WHERE space_id=%s AND kind='evidence' AND record_id=%s AND start_at=%s
+             AND (end_at IS NULL OR end_at>%s)""",
+        (space, key, start, at),
+    ).fetchone()
+    stored = _read_native_record(conn, space, pin.admission_id, include_body=True)
+    if row is None or stored is None:
+        raise PersistenceIntegrityError("missing governed passage")
+    try:
+        ref = EvidenceRefV3.model_validate(row["body"])
+        (proof,) = [p for p in receipt.proofs if p.evidence_ref_id == key]
+        (binding,) = [b for b in receipt.bindings if b.evidence_ref_id == key]
+        body = stored["body"]
+        raw = body[proof.start_byte : proof.end_byte]
+        raw.decode("utf-8")
+        if (
+            proof.end_byte > len(body)
+            or sha256(raw).hexdigest() != proof.slice_sha256
+            or ref.source_artifact_id != pin.source_artifact_id
+            or ref.source_revision_id != pin.source_revision_id
+            or ref.evidence_ref_id != key
+            or ref.source_span_ref_id != proof.span_id
+            or any(
+                allocate_native_source_id(
+                    space_id=space,
+                    admission_id=operation,
+                    identity_kind=kind,
+                    client_ref=binding.client_ref,
+                )
+                != value
+                for kind, value in (("span", proof.span_id), ("evidence", key))
+            )
+        ):
+            raise ValueError("governed proof differs")
+        return canonical_sha256(ref.model_dump(mode="json"))
+    except (TypeError, ValueError) as exc:
+        raise PersistenceIntegrityError("invalid governed evidence") from exc
