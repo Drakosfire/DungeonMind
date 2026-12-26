@@ -1,5 +1,6 @@
 """Plan additional spans on an authorized immutable source without a graph payload."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 
@@ -10,14 +11,16 @@ from dungeonmind.contracts.vnext.domain import (
 )
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
 from dungeonmind.contracts.vnext.native_source import (
+    GovernedNativeSourceEvidenceExtensionV1,
+    GovernedNativeSourceEvidenceExtensionV2,
     NativeSourceAdmissionReceiptV1,
     NativeSourceAdmissionReceiptV2,
     NativeSourceEvidenceExtensionV1,
 )
-from dungeonmind.domain.canonical import canonical_sha256
+from dungeonmind.domain.canonical import canonical_sha256, sha256_text
 
 from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
-from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA
+from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, GovernedPublicationIdentity
 from .native_source_admission import _descriptor_refs, _fail
 from .native_source_extension import (
     ExtensionParts,
@@ -25,7 +28,8 @@ from .native_source_extension import (
     extension_intent,
     snapshot_extension_inputs,
 )
-from .record_extension_receipt import RecordExtensionProof
+from .record_add import AddDependencies, AddLookup, plan_record_add
+from .record_extension_receipt import GovernedExtensionProof, RecordExtensionProof
 from .record_revision import RecordRevision, change_digest
 
 
@@ -35,6 +39,7 @@ class RecordExtensionPlan:
     proof: RecordExtensionProof
     parts: ExtensionParts
     revision: RecordRevision
+    graph_rows: tuple[tuple[str, str, str], ...] = ()
 
 
 def plan_record_extension(
@@ -47,13 +52,14 @@ def plan_record_extension(
     registered_intervals: set[tuple[int, int]],
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
+    read: Callable[[AddLookup], AddDependencies] | None = None,
 ) -> RecordExtensionPlan:
     """The repository supplies the authorized root, verified parent and interval conflicts.
 
-    This plans evidence only. Never discard an accompanying governed contribution.
+    A governed extension also requires an authorized endpoint lookup.
     The caller must recheck access, epoch, conflicts and parent under the publication locks.
     """
-    if type(request) is not NativeSourceEvidenceExtensionV1:
+    if type(request) is not NativeSourceEvidenceExtensionV1 and read is None:
         _fail("extension_requires_evidence_only")
     request, domain_contract, semantic_profile = snapshot_extension_inputs(
         request, domain_contract, semantic_profile
@@ -89,7 +95,7 @@ def plan_record_extension(
         body=body,
         registered_intervals=registered_intervals,
     )
-    opened = {
+    opened: dict[tuple[str, str], tuple[int | None, str]] = {
         ("evidence", item.evidence_ref_id): (None, canonical_sha256(item.model_dump(mode="json")))
         for item in parts.evidence
     }
@@ -109,6 +115,42 @@ def plan_record_extension(
         bindings=[binding.model_copy(deep=True) for binding in parts.bindings],
         proofs=[item.model_copy(deep=True) for item in parts.proofs],
     )
+    graph_rows: tuple[tuple[str, str, str], ...] = ()
+    if isinstance(
+        request, (GovernedNativeSourceEvidenceExtensionV1, GovernedNativeSourceEvidenceExtensionV2)
+    ):
+        if read is None:
+            _fail("extension_requires_evidence_only")
+
+        def dependencies(lookup: AddLookup) -> AddDependencies:
+            matches = read(lookup)
+            if matches.evidence or any(e.evidence_role != "support" for e in parts.evidence):
+                _fail("extension_requires_new_support")
+            return AddDependencies(
+                matches.lookup, matches.entity_ids, matches.assertion_ids, parts.evidence
+            )
+
+        addition = plan_record_add(
+            parent=parent,
+            prospective_contribution=request.contribution,
+            dispositions=request.dispositions,
+            publication_id=request.extension_id,
+            publication=GovernedPublicationIdentity(
+                operation_ids=(request.extension_id,),
+                created_at=request.created_at,
+                expected_parent_revision_id=request.expected_parent_revision_id,
+            ),
+            domain_contract=domain_contract,
+            semantic_profile=semantic_profile,
+            read=dependencies,
+        )
+        proof = GovernedExtensionProof(
+            **proof.model_dump(), result_bindings=list(addition.bindings)
+        )
+        graph_rows = addition.rows
+        opened.update({(kind, key): (None, sha256_text(data)) for kind, key, data in graph_rows})
+    elif type(request) is not NativeSourceEvidenceExtensionV1:
+        _fail("extension_requires_evidence_only")
     revision = RecordRevision(
         space_id=parent.space_id,
         parent_revision_id=parent.revision_id,
@@ -127,4 +169,4 @@ def plan_record_extension(
         opened=len(opened),
         closed=0,
     )
-    return RecordExtensionPlan(request, proof, parts, revision)
+    return RecordExtensionPlan(request, proof, parts, revision, graph_rows)

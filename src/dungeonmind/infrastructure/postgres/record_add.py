@@ -65,6 +65,36 @@ _Verified = RecordTransition | ConvertedPassage | DocumentPassageIntent
 _Contribution = ProspectiveKnowledgeContribution | ProspectiveKnowledgeContributionV2
 
 
+def _matches(
+    conn: Connection[Any], lookup: AddLookup, step: int | None, kind: str, keys: frozenset[str]
+) -> dict[str, Any]:
+    if not keys:
+        return {}
+    query = """
+        SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+        WHERE space_id=%s AND kind=%s AND record_id=ANY(%s::text[])
+    """
+    params = (lookup.space_id, kind, sorted(keys))
+    if step is None:
+        rows = conn.execute(query + " AND end_at IS NULL", params)
+    else:
+        rows = conn.execute(
+            query + " AND int8range(start_at,end_at,'[)') @> %s::bigint", (*params, step)
+        )
+    return {row["record_id"]: row["body"] for row in rows}
+
+
+def _membership(
+    conn: Connection[Any], lookup: AddLookup, step: int | None
+) -> AddDependencies:
+    return AddDependencies(
+        lookup,
+        frozenset(_matches(conn, lookup, step, "entities", lookup.entity_ids)),
+        frozenset(_matches(conn, lookup, step, "assertions", lookup.assertion_ids)),
+        (),
+    )
+
+
 def _dependencies(
     conn: Connection[Any],
     lookup: AddLookup,
@@ -85,24 +115,8 @@ def _dependencies(
     ):
         raise PermissionError("dependent edit must cite exactly the selected document passages")
 
-    def matches(kind: str, keys: frozenset[str]) -> dict[str, Any]:
-        if not keys:
-            return {}
-        query = """
-            SELECT record_id,body FROM dungeonmind.knowledge_record_versions
-            WHERE space_id=%s AND kind=%s AND record_id=ANY(%s::text[])
-        """
-        params = (lookup.space_id, kind, sorted(keys))
-        if step is None:
-            rows = conn.execute(query + " AND end_at IS NULL", params)
-        else:
-            rows = conn.execute(
-                query + " AND int8range(start_at,end_at,'[)') @> %s::bigint", (*params, step)
-            )
-        return {row["record_id"]: row["body"] for row in rows}
-
     evidence = []
-    for key, body in matches("evidence", lookup.evidence_ids).items():
+    for key, body in _matches(conn, lookup, step, "evidence", lookup.evidence_ids).items():
         if isinstance(source, ConvertedPassage):
             if (
                 key != source.intent.evidence_ref_id
@@ -127,12 +141,8 @@ def _dependencies(
             or canonical_sha256(accepted) != source.evidence_sha256
         ):
             raise PersistenceIntegrityError("document evidence differs from selection")
-    return AddDependencies(
-        lookup,
-        frozenset(matches("entities", lookup.entity_ids)),
-        frozenset(matches("assertions", lookup.assertion_ids)),
-        tuple(evidence),
-    )
+    matched = _membership(conn, lookup, step)
+    return AddDependencies(lookup, matched.entity_ids, matched.assertion_ids, tuple(evidence))
 
 
 def _verified_source(

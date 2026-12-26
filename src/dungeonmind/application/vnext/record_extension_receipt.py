@@ -1,4 +1,4 @@
-"""Internal companion for an evidence-only extension on a record revision."""
+"""Internal companion for a native text extension on a record revision."""
 
 from collections.abc import Sequence
 from hashlib import sha256
@@ -16,6 +16,7 @@ from dungeonmind.contracts.vnext.native_source import (
     NativeTextSourceOriginV1,
     NativeUtf8SpanProofV1,
 )
+from dungeonmind.contracts.vnext.prospective import ProspectiveResultBinding
 from dungeonmind.contracts.vnext.publication import KnowledgePublicationReceiptV2
 from dungeonmind.contracts.vnext.source import EvidenceRefV3
 from dungeonmind.domain.canonical import canonical_sha256
@@ -23,7 +24,7 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .native_source_admission import allocate_native_source_id
 from .record_publication import RecordPublicationIntent
-from .record_revision import RecordRevision
+from .record_revision import RecordRevision, RecordVersions
 
 
 class RecordExtensionProof(DungeonMindModel):
@@ -78,14 +79,21 @@ class RecordExtensionProof(DungeonMindModel):
     @property
     def command_sha256(self) -> str:
         # The receipt adds the child address. Only the prior proof enters the command.
+        model = (
+            GovernedExtensionProof
+            if isinstance(self, GovernedExtensionProof)
+            else RecordExtensionProof
+        )
         return canonical_sha256(
             {
                 "schema": "dm_record_extension_command_v1",
-                "proof": self.model_dump(
-                    mode="json", include=set(RecordExtensionProof.model_fields)
-                ),
+                "proof": self.model_dump(mode="json", include=set(model.model_fields)),
             }
         )
+
+
+class GovernedExtensionProof(RecordExtensionProof):
+    result_bindings: list[ProspectiveResultBinding] = Field(min_length=1)
 
 
 class RecordExtensionReceipt(RecordExtensionProof):
@@ -104,6 +112,15 @@ class RecordExtensionReceipt(RecordExtensionProof):
         return self
 
 
+class GovernedExtensionReceipt(GovernedExtensionProof, RecordExtensionReceipt):
+    """The same source proof plus the exact allocations from this child."""
+
+
+def parse_extension_receipt(payload: dict) -> RecordExtensionReceipt:
+    model = GovernedExtensionReceipt if "result_bindings" in payload else RecordExtensionReceipt
+    return model.model_validate(payload)
+
+
 def verify_record_extension(
     *,
     intent: RecordPublicationIntent,
@@ -115,10 +132,11 @@ def verify_record_extension(
     evidence: Sequence[EvidenceRefV3],
     current_epoch: int,
     withdrawn: bool,
+    graph_rows: RecordVersions | None = None,
 ) -> RecordExtensionReceipt | None:
     """Verify even withdrawn history. The caller authenticates the event and root first."""
     try:
-        receipt = RecordExtensionReceipt.model_validate(companion.model_dump(mode="json"))
+        receipt = parse_extension_receipt(companion.model_dump(mode="json"))
     except (ValueError, TypeError) as exc:
         raise PersistenceIntegrityError("invalid extension receipt") from exc
     if (
@@ -156,9 +174,17 @@ def verify_record_extension(
             or sha256(selected).hexdigest() != proof.slice_sha256
         ):
             raise PersistenceIntegrityError("record extension evidence mismatch")
-    opened = {
+    bindings = receipt.result_bindings if isinstance(receipt, GovernedExtensionReceipt) else []
+    created = graph_rows or {}
+    keys = {
+        ("entities" if b.result_kind == "entity" else "assertions", b.durable_id) for b in bindings
+    }
+    if len(keys) != len(bindings) or keys != created.keys():
+        raise PersistenceIntegrityError("extension allocation mismatch")
+    opened: dict[tuple[str, str], tuple[int | None, str]] = {
         ("evidence", key): (None, canonical_sha256(item.model_dump(mode="json")))
         for key, item in rows.items()
     }
+    opened.update(created)
     intent.verify(receipt=publication, revision=revision, read_change=lambda *_: (opened, {}))
     return None if withdrawn else receipt

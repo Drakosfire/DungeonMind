@@ -38,8 +38,7 @@ __all__ = ["isolated"]
 pytestmark = pytest.mark.integration
 
 
-@pytest.fixture(params=["converted", "record"])
-def selected(isolated, request):
+def _ready(isolated, kind):
     db = isolated
     with db.transaction() as conn:
         assert conn.info.dbname.startswith("append_")
@@ -49,7 +48,7 @@ def selected(isolated, request):
     domain, profile = _lab_descriptors()
     pins = dict(domain_contract=domain, semantic_profile=profile)
     text = "Map — harbor"
-    if request.param == "converted":
+    if kind == "converted":
         root = publish_native_text_source_evidence(
             repository=repo,
             request=_request(space_id=SPACE, parent_revision_id=genesis.revision_id, body=text),
@@ -66,6 +65,12 @@ def selected(isolated, request):
     with db.transaction() as conn:
         parent, _ = _header(conn, SPACE, root.publication_receipt.published_revision_id)
     writer = _command(parent, pins, root, root.source_authority_epoch, text.encode())
+    return db, repo, root, writer, pins
+
+
+@pytest.fixture(params=["converted", "record"])
+def selected(isolated, request):
+    db, repo, root, writer, pins = _ready(isolated, request.param)
     intent = writer.prepare(db)
     writer.dispatch(db, intent)
     added = writer.read(db, intent)

@@ -9,8 +9,14 @@ from psycopg import Connection
 from ...application.vnext.errors import KnowledgeStaleParentRevisionError
 from ...application.vnext.native_source_access import open_admitted_native_text
 from ...application.vnext.native_source_admission import _fail
+from ...application.vnext.record_add import AddDependencies, AddLookup
+from ...application.vnext.record_document import DocumentPassageIntent
 from ...application.vnext.record_extension import RecordExtensionPlan, plan_record_extension
-from ...application.vnext.record_extension_receipt import RecordExtensionReceipt
+from ...application.vnext.record_extension_receipt import (
+    GovernedExtensionProof,
+    GovernedExtensionReceipt,
+    RecordExtensionReceipt,
+)
 from ...application.vnext.record_publication import RecordPublicationIntent
 from ...application.vnext.record_revision import RecordRevision
 from ...contracts.vnext.knowledge import KnowledgeRevision
@@ -19,6 +25,7 @@ from ...contracts.vnext.publication import KnowledgePublicationReceiptV2
 from ...domain.canonical import canonical_json, canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase, jsonb
+from .record_add import RecordPreparation, _membership
 from .record_admission import RecordAdmissionSelection, _verify_selection
 from .record_append import (
     RecordAppend,
@@ -30,7 +37,7 @@ from .record_append import (
 )
 from .record_assertion import RecordAssertionProjection
 from .record_converted_passage import _verified_passage
-from .record_head import RecordHead
+from .record_head import RecordHead, _registered_header
 from .record_passage import _selected_passage
 from .record_source_audit import _audit_extension
 from .vnext_knowledge import _read_head
@@ -82,7 +89,12 @@ def _store_extension(
     ).fetchone()
     if changed is None or changed["epoch"] != proof.source_authority_epoch:
         raise PersistenceIntegrityError("extension source authority changed")
-    value = RecordExtensionReceipt(
+    model = (
+        GovernedExtensionReceipt
+        if isinstance(proof, GovernedExtensionProof)
+        else RecordExtensionReceipt
+    )
+    value = model(
         schema_version="dm_native_source_evidence_extension_receipt_v2",
         **proof.model_dump(),
         publication_receipt=publication,
@@ -185,7 +197,7 @@ class RecordExtensionCommand:
         )
         verified = _verify_selection(conn, pin)
         root = _verified_passage(conn, pin).receipt if verified is None else verified[1]
-        parent, _ = _header(conn, space, pin.revision_id)
+        parent, step = _header(conn, space, pin.revision_id)
         body = opened.body_text.encode("utf-8")
         # Reconstruct the historical command first. Its own committed intervals
         # and epoch advance must never invalidate an exact retry.
@@ -198,6 +210,7 @@ class RecordExtensionCommand:
             registered_intervals=set(),
             domain_contract=projection.domain_contract,
             semantic_profile=projection.semantic_profile,
+            read=lambda lookup: _membership(conn, lookup, step),
         )
         if (
             intent is not None
@@ -205,6 +218,52 @@ class RecordExtensionCommand:
         ):
             raise PersistenceIntegrityError("extension differs from prepared intent")
         return plan, body, selected.head.source_epoch
+
+    def preview(
+        self,
+        database: PostgresDatabase,
+        *,
+        entity_ids: frozenset[str],
+        authorize: Callable[[Connection[Any], AddLookup], bool],
+    ) -> RecordPreparation:
+        """Check a proposed passage and its endpoints without admitting the passage."""
+        request = self.request.model_copy(deep=True)
+        if type(request) is not NativeSourceEvidenceExtensionV1:
+            raise ValueError("preview requires an evidence-only extension")
+        with database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            plan, _, epoch = self._resolve(conn, request)
+            parent = _registered_header(conn, request.space_id, request.expected_parent_revision_id)
+            _check_new(conn, request, epoch)
+            hashes = {
+                e.evidence_ref_id: canonical_sha256(e.model_dump(mode="json"))
+                for e in plan.parts.evidence
+            }
+            lookup = AddLookup(
+                request.space_id,
+                parent.revision_id,
+                frozenset(entity_ids),
+                frozenset(),
+                frozenset(hashes),
+            )
+            if authorize(conn, lookup) is not True:
+                raise PermissionError("relationship preview denied")
+            matched = _membership(conn, lookup, None)
+            return RecordPreparation(
+                parent,
+                DocumentPassageIntent(
+                    request.space_id,
+                    parent.revision_id,
+                    canonical_sha256(parent.model_dump(mode="json")),
+                    request.original_admission_id,
+                    plan.proof.original_admission_sha256,
+                    epoch,
+                    canonical_sha256(hashes),
+                ),
+                AddDependencies(
+                    lookup, matched.entity_ids, matched.assertion_ids, plan.parts.evidence
+                ),
+            )
 
     def prepare(self, database: PostgresDatabase) -> RecordPublicationIntent:
         with database.transaction() as conn:
@@ -244,7 +303,9 @@ class RecordExtensionCommand:
                 for item in plan.parts.evidence
             )
             return RecordAppend(
-                plan.revision, rows, lambda c, r: _store_extension(c, plan, body, r)
+                plan.revision,
+                rows + plan.graph_rows,
+                lambda c, r: _store_extension(c, plan, body, r),
             )
 
         commit_record_append(

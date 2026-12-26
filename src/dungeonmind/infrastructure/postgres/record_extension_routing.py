@@ -1,4 +1,4 @@
-"""Resolve an evidence-only request across conversion without a caller-provided seed."""
+"""Resolve a native evidence extension across conversion without a caller-provided seed."""
 
 from collections.abc import Callable
 from typing import Any
@@ -9,10 +9,14 @@ from ...application.vnext.errors import KnowledgePublicationIdempotencyConflictE
 from ...application.vnext.record_extension import RecordExtensionPlan
 from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...contracts.vnext.native_source import (
+    GovernedNativeSourceEvidenceExtensionReceiptV1,
+    GovernedNativeSourceEvidenceExtensionV1,
+    GovernedNativeSourceEvidenceExtensionV2,
     NativeSourceEvidenceExtensionReceiptV1,
     NativeSourceEvidenceExtensionV1,
 )
 from ...contracts.vnext.source import EvidenceRefV3
+from ...domain.canonical import canonical_json
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import _header
@@ -36,9 +40,13 @@ def resolve_record_extension_if_active(
     request. Core verifies independent passage access before returning anything.
     A returned command still requires prepare, dispatch and verified readback.
     """
-    if type(request) is not NativeSourceEvidenceExtensionV1:
-        raise ValueError("expected an evidence-only extension")
-    request = NativeSourceEvidenceExtensionV1.model_validate(request.model_dump(mode="json"))
+    if type(request) not in (
+        NativeSourceEvidenceExtensionV1,
+        GovernedNativeSourceEvidenceExtensionV1,
+        GovernedNativeSourceEvidenceExtensionV2,
+    ):
+        raise ValueError("expected a native source extension")
+    request = type(request).model_validate(request.model_dump(mode="json"))
     space = request.space_id
     with database.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -94,7 +102,7 @@ def _converted_save(
         )
     old = _verify_extension_row(conn, space, row)
     if (
-        type(old) is not NativeSourceEvidenceExtensionReceiptV1
+        isinstance(old, GovernedNativeSourceEvidenceExtensionReceiptV1) != bool(plan.graph_rows)
         or old.intent_sha256 != proof.intent_sha256
     ):
         raise KnowledgePublicationIdempotencyConflictError(
@@ -131,4 +139,21 @@ def _converted_save(
         raise PersistenceIntegrityError("invalid converted extension evidence") from exc
     if observed != {e.evidence_ref_id: e for e in plan.parts.evidence}:
         raise PersistenceIntegrityError("converted extension evidence differs")
+    if isinstance(old, GovernedNativeSourceEvidenceExtensionReceiptV1):
+        from ...application.vnext.record_extension_receipt import GovernedExtensionProof
+
+        rows = {
+            (r["kind"], r["record_id"], canonical_json(r["body"]))
+            for r in conn.execute(
+                """SELECT kind,record_id,body FROM dungeonmind.knowledge_record_versions
+                   WHERE space_id=%s AND kind IN ('entities','assertions') AND start_at=%s""",
+                (space, introduced),
+            )
+        }
+        if (
+            not isinstance(proof, GovernedExtensionProof)
+            or old.result_bindings != proof.result_bindings
+            or rows != set(plan.graph_rows)
+        ):
+            raise PersistenceIntegrityError("converted extension allocations differ")
     return old
