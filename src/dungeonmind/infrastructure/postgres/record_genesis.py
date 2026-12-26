@@ -56,59 +56,64 @@ def read_record_genesis(
     with _read_snapshot(database) as conn:
         if authorize(conn, pin) is not True:
             raise PermissionError("initialization verification denied")
-        space = pin.space_id
-        _registered_header(conn, space, pin.head_revision_id)
-        positions = _lineage(conn, space)
-        first, rid = positions[0]
-        receipt = _read_receipt(conn, space, pin.initialization_id)
-        root, step = _header(conn, space, rid)
-        if (
-            receipt is None
-            or receipt.published_revision_id != rid
-            or receipt.expected_parent_revision_id is not None
-            or not isinstance(root, KnowledgeRevision)
-            or step != first
-            or root.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}
-            or conn.execute(
-                """SELECT 1 FROM dungeonmind.knowledge_record_versions
-                   WHERE space_id=%s AND start_at<=%s LIMIT 1""",
-                (space, first),
-            ).fetchone()
-        ):
-            raise PersistenceIntegrityError("missing or nonempty native genesis")
-        command = PublishKnowledgeRevisionCommand(
-            space_id=space,
-            operation_ids=[pin.initialization_id],
-            graph_schema=root.graph_schema,
-            graph_payload=encode_native_graph_payload(
-                entities={}, assertions={}, aliases={}, evidence={}
-            ),
-            domain_contract_ref=root.domain_contract_ref,
-            semantic_profile_ref=root.semantic_profile_ref,
-            created_at=root.created_at,
-        )
-        if (
-            revision_from_command(command) != root
-            or receipt.graph_payload_sha256 != root.graph_payload_sha256
-            or receipt.command_sha256 != canonical_sha256(command.model_dump(mode="json"))
-        ):
-            raise PersistenceIntegrityError("initialization receipt differs from empty genesis")
-        if pin.published_revision_id is not None:
-            if not any(child == pin.published_revision_id for _, child in positions[1:]):
-                raise PersistenceIntegrityError("publication does not descend from genesis")
-        elif conn.execute(
+        return _verify_initialization(conn, pin)
+
+
+def _verify_initialization(conn: Connection[Any], pin: GenesisSelection) -> RecordGenesis:
+    """Requires a stable read snapshot or the publication lock for this space."""
+    space = pin.space_id
+    _registered_header(conn, space, pin.head_revision_id)
+    positions = _lineage(conn, space)
+    first, rid = positions[0]
+    receipt = _read_receipt(conn, space, pin.initialization_id)
+    root, step = _header(conn, space, rid)
+    if (
+        receipt is None
+        or receipt.published_revision_id != rid
+        or receipt.expected_parent_revision_id is not None
+        or not isinstance(root, KnowledgeRevision)
+        or step != first
+        or root.graph_schema not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}
+        or conn.execute(
             """SELECT 1 FROM dungeonmind.knowledge_record_versions
-               WHERE space_id=%s AND kind<>'evidence' LIMIT 1""",
-            (space,),
-        ).fetchone():
-            raise PersistenceIntegrityError("initialization requires source-only history")
-        for position, child in positions[1:]:
-            revision, event = _header(conn, space, child)
-            if (
-                event != position
-                or revision.migration_origin_ref is not None
-                or revision.graph_schema
-                not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}
-            ):
-                raise PersistenceIntegrityError("unexpected native initialization history")
-        return RecordGenesis(root, receipt)
+               WHERE space_id=%s AND start_at<=%s LIMIT 1""",
+            (space, first),
+        ).fetchone()
+    ):
+        raise PersistenceIntegrityError("missing or nonempty native genesis")
+    command = PublishKnowledgeRevisionCommand(
+        space_id=space,
+        operation_ids=[pin.initialization_id],
+        graph_schema=root.graph_schema,
+        graph_payload=encode_native_graph_payload(
+            entities={}, assertions={}, aliases={}, evidence={}
+        ),
+        domain_contract_ref=root.domain_contract_ref,
+        semantic_profile_ref=root.semantic_profile_ref,
+        created_at=root.created_at,
+    )
+    if (
+        revision_from_command(command) != root
+        or receipt.graph_payload_sha256 != root.graph_payload_sha256
+        or receipt.command_sha256 != canonical_sha256(command.model_dump(mode="json"))
+    ):
+        raise PersistenceIntegrityError("initialization receipt differs from empty genesis")
+    if pin.published_revision_id is not None:
+        if not any(child == pin.published_revision_id for _, child in positions[1:]):
+            raise PersistenceIntegrityError("publication does not descend from genesis")
+    elif conn.execute(
+        """SELECT 1 FROM dungeonmind.knowledge_record_versions
+           WHERE space_id=%s AND kind<>'evidence' LIMIT 1""",
+        (space,),
+    ).fetchone():
+        raise PersistenceIntegrityError("initialization requires source-only history")
+    for position, child in positions[1:]:
+        revision, event = _header(conn, space, child)
+        if (
+            event != position
+            or revision.migration_origin_ref is not None
+            or revision.graph_schema
+            not in {NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA}
+        ):
+            raise PersistenceIntegrityError("unexpected native initialization history")
+    return RecordGenesis(root, receipt)

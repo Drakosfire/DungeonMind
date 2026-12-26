@@ -429,3 +429,24 @@ source registrations may follow initialization. For recovery after a save,
 supply the child revision from the independently verified operation receipt.
 Core checks that it descends from this initialization. The host must still
 match the domain and profile and enforce the binding's ownership.
+
+## First publication on records
+
+For a new World or a reservation with only initial source records, pass
+the verified reservation and operation IDs to `InitialPublication` in
+`postgres.record_first_publication`. The host must authenticate the reviewed
+intent and retain its existing per-write authorization checks. Supply only
+the admission ID when staging a source before review. A signed import can
+also supply its extension, profile and final publication IDs.
+
+`PostgresFirstPublicationRepository` preserves the v1 initialization, source,
+profile and prospective receipt formats so that the original signed command
+can be verified on retry. It stores headers and new intervals only. It reads
+the source-only parent for initial compilation. A profile change adds no
+graph records. Adding the first objects stores the binding proof with the
+results. No step can replace or remove earlier evidence.
+
+Once any semantic record or v2 edit exists, use the ordinary scoped record
+writers. To recover a committed import use the original signed request and
+receipt, verify the original stages and check retained ancestry to the head.
+Do not rerun the stages as new operations.
