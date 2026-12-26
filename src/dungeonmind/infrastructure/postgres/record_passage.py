@@ -60,19 +60,22 @@ def _selected_passage(
     key: str,
     project: Callable[[RecordHead], RecordAssertionProjection],
     source_projection: NativeSourceReadProjection,
+    *,
+    related: frozenset[str] = frozenset(),
 ) -> tuple[RecordPassageRead, RecordAssertionProjection] | None:
     """Resolve one authorized selection inside the caller's snapshot or writer locks."""
     selected = _retained_selection(conn, space_id, revision_id, project, source_projection)
     if selected is None:
         return None
     revision, event, head, projection = selected
+    keys = related | {key}
     facts = _candidate_facts(
         conn,
         head,
         [],
         audience=isinstance(projection.request, ProjectionRequestV2),
         event=event,
-        extra_evidence=frozenset({key}),
+        extra_evidence=keys,
     )
     view = _PostgresNativeTextSourceView(
         _ScopedReadTransactions(conn), space_id, head.source_epoch, source_projection
@@ -89,17 +92,17 @@ def _selected_passage(
     access = NativeTextSourceAccessContext(
         space_id=space_id,
         revision_id=revision_id,
-        parsed=_AdmittedSupportMembership(revision, FrozenDict([(key, facts.evidence[key])])),
+        parsed=_AdmittedSupportMembership(revision, FrozenDict(facts.evidence)),
         source_view=view,
         audience_labels=frozenset(context.request.audience_labels),
         declared_visibility_labels=frozenset(domain.visibility_labels),
         source_annotation_schemas=frozenset(domain.source_annotation_schemas),
     )
-    catalog = list_admitted_native_text_sources(access, evidence_ref_ids=(key,))
+    catalog = list_admitted_native_text_sources(access, evidence_ref_ids=tuple(keys))
     if (
         not catalog.complete
         or len(catalog.sources) != 1
-        or catalog.sources[0].evidence_ref_ids != (key,)
+        or catalog.sources[0].evidence_ref_ids != tuple(sorted(keys))
         or catalog.source_authority_epoch != head.source_epoch
     ):
         raise PermissionError("record passage unavailable")
