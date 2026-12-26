@@ -72,7 +72,17 @@ def open_record_source_catalog_if_active(
                 raise PersistenceIntegrityError("inconsistent source catalog evidence")
             evidence[key] = ref
 
-    membership = _RecordSourceMembership(identity, FrozenDict(evidence))
+    def revalidate(owner: object, epoch: int) -> None:
+        if owner is not repository:
+            raise PermissionError("record source catalog repository changed")
+        with _read_snapshot(repository._database) as conn:
+            if authorize(conn, space_id, revision_id) is not True:
+                raise PermissionError("record source catalog access denied")
+            current = _retained_metadata(conn, space_id, revision_id)
+            if current is None or current[1] != event or current[2].source_epoch != epoch:
+                raise PermissionError("record source catalog authority changed")
+
+    membership = _RecordSourceMembership(identity, revalidate, FrozenDict(evidence))
     access = _open_source_context(
         repository, space_id, revision_id, membership, domain, audience_labels
     )

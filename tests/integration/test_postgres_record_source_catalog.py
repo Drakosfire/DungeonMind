@@ -16,6 +16,7 @@ from dungeonmind.application.vnext.native_source_access import (
 )
 from dungeonmind.application.vnext.native_source_access import (
     open_native_text_source_access_context,
+    refresh_native_text_source_access_scope,
 )
 from dungeonmind.application.vnext.native_source_access import (
     refresh_native_text_source_access_context as refresh,
@@ -139,11 +140,35 @@ def test_retired_pin_never_delegates(admitted):
     _, person, ids = _person(admitted)
     repo = PostgresNativeSourceEvidenceRepository(db)
     pin = _pin(SPACE, person, _lab_descriptors()[0])
-    assert catalog(_active(repo, **pin)).sources
+    previous = _active(repo, **pin)
+    assert catalog(previous).sources
     host = Host(SimpleNamespace(database=db))
     host.api.confirm(**_fence(host, "assertion", ids["Scout"]), confirmed=True)
     with pytest.raises(KnowledgeReadContextIntegrityError, match="retained graph"):
         open_catalog(repo, authorize=_allow, **pin)
+    with pytest.raises(KnowledgeReadContextIntegrityError, match="retained graph"):
+        refresh(repository=repo, context=previous)
+    with (
+        pytest.raises(KnowledgeReadContextIntegrityError, match="retained graph"),
+        refresh_native_text_source_access_scope(repository=repo, context=previous),
+    ):
+        pytest.fail("retired catalog refreshed")
+
+
+def test_refresh_rechecks_the_original_grant_and_repository(mixed):
+    db, space, _, receipts = mixed
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    pin = _pin(space, receipts[-1].publication_receipt.published_revision_id, _domain())
+    allowed = True
+    previous = open_catalog(repo, authorize=lambda *_: allowed, **pin)
+    assert previous is not None
+    with refresh_native_text_source_access_scope(repository=repo, context=previous) as current:
+        assert current.parsed is previous.parsed
+    with pytest.raises(PermissionError, match="repository changed"):
+        refresh(repository=PostgresNativeSourceEvidenceRepository(db), context=previous)
+    allowed = False
+    with pytest.raises(PermissionError, match="access denied"):
+        refresh(repository=repo, context=previous)
 
 
 def test_source_visibility_still_controls_catalog_and_body(isolated):

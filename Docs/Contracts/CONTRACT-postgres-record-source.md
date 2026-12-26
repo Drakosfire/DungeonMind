@@ -80,7 +80,9 @@ Full lineage verification remains part of conversion and canonical export.
 A retained snapshot delegates. Missing or retired revisions fail closed.
 
 Use the existing source readers for current projection, withdrawal, origin,
-and byte verification. Refresh source access before later selections. The
+and byte verification. Refresh source access before later selections with
+the original repository. Both refresh paths recheck authorization, retained
+event identity and epoch without reading the evidence rows again. The
 catalog supplies no assertion visibility or permission to edit. A citation
 grant alone must use its own scoped support reader.
 
