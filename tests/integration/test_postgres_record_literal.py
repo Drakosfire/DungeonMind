@@ -78,6 +78,7 @@ def test_python_equivalence(pg):
 def test_candidates_rebuild_and_policy_mismatch(rows, monkeypatch):
     with rows.transaction() as conn:
         move = _migration(conn, monkeypatch, "0043_record_literal")
+        aliases = _migration(conn, monkeypatch, "0050_record_alias")
 
         def hits(value, space=SPACE):
             return sorted(
@@ -93,6 +94,8 @@ def test_candidates_rebuild_and_policy_mismatch(rows, monkeypatch):
             assert hits("ss" * 5000) == ["long"]
 
         check()
+        # The alias index also depends on record_literal_key.
+        aliases["downgrade"]()
         move["downgrade"]()
         assert (
             conn.execute(
@@ -101,6 +104,13 @@ def test_candidates_rebuild_and_policy_mismatch(rows, monkeypatch):
             is None
         )
         move["upgrade"]()
+        aliases["upgrade"]()
+        assert (
+            conn.execute(
+                "SELECT to_regclass('dungeonmind.native_current_alias_name') AS idx"
+            ).fetchone()["idx"]
+            is not None
+        )
         check()
         literal_key = literal._key(NAME, "strasse")
         monkeypatch.setattr(literal, "_key", lambda *_: literal_key)
