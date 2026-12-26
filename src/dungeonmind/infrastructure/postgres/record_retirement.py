@@ -149,7 +149,16 @@ def _check_links(
             ):
                 raise PersistenceIntegrityError("invalid record history link")
             records[rid] = rid in retired
-        elif records or latest is not None or _checkpoint_candidate(child.operation_ids):
+        elif (records or latest is not None) and not _checkpoint_candidate(child.operation_ids):
+            # _graph_at already checked the profile receipt and zero interval changes
+            # for v1 links after record appends. Also check after a v1-only purge.
+            from .record_import import _profile_link
+
+            if previous is None or (previous.revision_id in retired) != (rid in retired):
+                raise PersistenceIntegrityError("profile retirement mismatch")
+            if not records:
+                _profile_link(conn, previous, child, step)
+        elif _checkpoint_candidate(child.operation_ids):
             if previous is None or previous.revision_id not in retired:
                 raise PersistenceIntegrityError("checkpoint requires a retired parent")
             _verify_checkpoint_decision(conn, previous, child)
