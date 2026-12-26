@@ -306,3 +306,17 @@ grants no access to a name from the original request or an older receipt.
 
 Standalone relationship receipts continue to use the original child's
 labels through `read_admitted_link_strings`.
+
+### Selecting endpoints for reviewed creations
+
+Use `read_record_identities` at the current authorized revision with the
+selected IDs, proposed labels and domain name predicate. PostgreSQL finds
+possible owners through the literal and alias indexes. Core checks each
+candidate's visible names and aliases under the requested projection.
+A hidden match cannot nominate an entity for the caller. An explicit ID
+still requires an admitted read. A stale parent requires fresh selection.
+
+Migration 0050 adds a reversible index over current aliases and fallback display IDs. It uses the
+same Unicode policy as current literal lookup. If the interpreter policy
+changes, check the selected World's current aliases and IDs until the index and
+function have been rebuilt together.
