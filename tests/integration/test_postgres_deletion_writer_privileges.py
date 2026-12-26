@@ -19,11 +19,13 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def restricted_role(pg):
+def restricted_role(pg, request):
     # Roll back role creation and every grant even when a privilege assertion fails.
     name = f"test_graph_{uuid4().hex}"
     role = sql.Identifier(name)
     with pg.database.connect() as conn, conn.transaction(force_rollback=True):
+        if getattr(request, "param", None) == "repeatable_read":
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(role))
         conn.execute(sql.SQL("GRANT USAGE ON SCHEMA dungeonmind TO {}").format(role))
         yield conn, role, name

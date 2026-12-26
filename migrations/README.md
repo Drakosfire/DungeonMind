@@ -493,3 +493,23 @@ any World uses records. Reverse only eligible conversions using the original
 pins, verify every snapshot and then downgrade. After a record append or
 permanent deletion keep the schema and recover forward. Never restore a
 deleted fact to satisfy the downgrade.
+
+## Direct creation of empty record Worlds (0052)
+
+Install after 0051 before selecting record initialization in a host. The
+registration trigger checks a transaction-local request for the exact
+space key during insertion by the existing registrar. It changes no grants
+and cannot update any existing registration. The request selects a format.
+The host must still authorize the World reservation.
+
+Use `PostgresRecordGenesisRepository` from
+`dungeonmind.infrastructure.postgres.record_initialization` with the
+existing `initialize_empty_knowledge_space` call. The initialization ID,
+revision, empty graph digest and receipt use the existing native contract.
+The revision stores a header with zero graph records. Normal record edits can
+begin immediately. A retry must use the same initialization ID and command.
+Existing snapshot Worlds still require the separate maintenance procedure.
+
+Roll back host selection first. Downgrading to 0051 removes the opt-in
+trigger and leaves record Worlds readable. A record creation request on an
+older schema fails closed. Ordinary snapshot creation remains available.
