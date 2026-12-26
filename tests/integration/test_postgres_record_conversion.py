@@ -388,7 +388,7 @@ def test_restoring_during_a_read_keeps_one_consistent_view(copy_db, monkeypatch)
     transition.convert_record_history(copy_db, **pin)
     load = record_import._read_imported_revision
 
-    def restore_after_header(conn, space, rid):
+    def restore_after_header(conn, space, rid, *, keep_rows=None):
         assert (
             conn.execute("SHOW transaction_read_only").fetchone()["transaction_read_only"] == "on"
         )
@@ -397,10 +397,12 @@ def test_restoring_during_a_read_keeps_one_consistent_view(copy_db, monkeypatch)
             "SELECT record_backed FROM dungeonmind.knowledge_graph_storage WHERE space_id=%s",
             (space,),
         ).fetchone()["record_backed"]
-        return load(conn, space, rid)
+        return load(conn, space, rid, keep_rows=keep_rows)
 
     monkeypatch.setattr(record_import, "_read_imported_revision", restore_after_header)
-    assert repo.get_head_revision_for_native_read(SPACE)[0] == original
+    stored, load_rows = repo.get_head_revision_for_native_read(SPACE)
+    assert stored == original
+    assert load_rows is not None and load_rows() == original.graph_payload
     assert transition.history_storage(copy_db, **pin) == "snapshots"
 
 
