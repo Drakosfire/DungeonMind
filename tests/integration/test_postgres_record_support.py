@@ -7,9 +7,11 @@ import pytest
 from dungeonmind.infrastructure.postgres.record_support import _exclusive_record_support
 from dungeonmind.infrastructure.postgres.vnext_knowledge import PostgresKnowledgeRevisionRepository
 from tests.integration.test_postgres_graph_storage import _migration
+from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_versions import OTHER, _insert, _position
 from tests.unit.test_vnext_cas_publication import SPACE, genesis_command
 
+__all__ = ["isolated"]
 pytestmark = pytest.mark.integration
 
 
@@ -99,3 +101,75 @@ def test_support_is_bound_to_all_identities_and_survives_rebuild(rows, monkeypat
         for key in ("source_artifact_id", "source_revision_id", "assertion_id", "evidence_ref_id"):
             assert not check(**{key: "missing"})
         assert not check(space_id=OTHER)
+
+
+def test_converted_support_checks_both_revisions_and_current_head(isolated):
+    from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
+    from dungeonmind.infrastructure.postgres.record_support import converted_support_is_exclusive
+    from tests.integration.conftest import TRUNCATE_SQL
+    from tests.integration.record_conversion import convert_fixture
+
+    with isolated.transaction() as conn:
+        conn.execute(TRUNCATE_SQL)
+    repo = PostgresKnowledgeRevisionRepository(isolated)
+    original = repo.publish_revision(genesis_command()).revision
+    rid = original.revision_id
+    later = repo.publish_revision(
+        genesis_command(parent_revision_id=rid, expected_parent_revision_id=rid)
+    ).revision
+    convert_fixture(isolated, later)
+    check = partial(
+        converted_support_is_exclusive,
+        isolated,
+        space_id=SPACE,
+        expected_head=later.revision_id,
+        original_revision_id=rid,
+        original_graph_sha256=original.graph_payload_sha256,
+        assertion_id="asrt:alice-title",
+        evidence_ref_id="ev:lab",
+        source_artifact_id="art:lab",
+        source_revision_id="srcrev:lab",
+        authorize=lambda _, space, start, head: (
+            (space, start, head) == (SPACE, rid, later.revision_id)
+        ),
+    )
+    assert check()
+    assert not check(original_graph_sha256="0" * 64)
+    with pytest.raises(PermissionError):
+        check(authorize=lambda *_: False)
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        check(expected_head=rid, authorize=lambda *_: True)
+    with isolated.transaction() as conn:
+        step = _position(conn)
+        first = conn.execute(
+            "SELECT event_id FROM dungeonmind.knowledge_head_events WHERE target_revision_id=%s",
+            (rid,),
+        ).fetchone()["event_id"]
+        _insert(
+            conn,
+            first,
+            step,
+            kind="aliases",
+            key="old",
+            body={"alias_id": "old", "evidence_ref_ids": ["ev:lab"]},
+        )
+    assert not check()
+    with isolated.transaction() as conn:
+        conn.execute("DELETE FROM dungeonmind.knowledge_record_versions WHERE record_id='old'")
+        _insert(
+            conn,
+            step,
+            kind="aliases",
+            key="new",
+            body={"alias_id": "new", "evidence_ref_ids": ["ev:lab"]},
+        )
+    assert not check()
+    with isolated.transaction() as conn:
+        conn.execute("DELETE FROM dungeonmind.knowledge_record_versions WHERE record_id='new'")
+        body = conn.execute(
+            """DELETE FROM dungeonmind.knowledge_record_versions
+               WHERE kind='assertions' AND record_id='asrt:alice-title' RETURNING body""",
+        ).fetchone()["body"]
+        _insert(conn, first, step, kind="assertions", key="asrt:alice-title", body=body)
+        _insert(conn, step, kind="assertions", key="asrt:alice-title", body=body)
+    assert not check()
