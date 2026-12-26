@@ -348,3 +348,17 @@ Keep the upper source epoch fixed and advance the cursor to the last
 returned epoch. This metadata read checks the indexed proofs and record
 publication identities without loading document bodies. Recheck current
 document policy before acting on a selection.
+
+## Reusing passages from one saved document
+
+Use `read_record_intervals_if_active` with the current head, source epoch,
+original admission and seed evidence. Authorize the document and requested
+byte pairs together. Core finds the original and added intervals for that
+admission, checks their visibility and bytes, and returns only matching
+ranges in request order with their role, digest and evidence ID. An empty
+result means no exact matches. Only snapshot storage returns `None`.
+
+Compare the role and slice digest before reuse. A context passage cannot
+support a claim. Register missing ranges through the extension command
+against the same parent and epoch, then resolve the complete set again.
+A conflict requires a fresh selection. This lookup grants no write access.
