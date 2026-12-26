@@ -20,14 +20,12 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import (
     RecordAppend,
-    RecordTransition,
-    _header,
+    _publication_header,
     _verify_transition,
     commit_record_append,
     read_record_append,
 )
 from .record_head import RecordHead, _read_record_head, _retained_metadata
-from .record_neighborhood import _read_snapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +138,8 @@ def register_record_pdf_region(
             raise PermissionError("PDF registration denied")
         return _bind(conn, space, selected)
 
+    from .record_neighborhood import _read_snapshot
+
     with _read_snapshot(database) as conn:
         evidence = authorized(conn)
         retained = _retained_metadata(conn, space, head.revision_id)
@@ -189,11 +189,17 @@ def register_record_pdf_region(
     return RegisteredRegion(evidence, revision.revision_id)
 
 
-def _audit_pdf_region(conn: Connection[Any], saved: RecordTransition, step: int) -> None:
+def _audit_pdf_region(
+    conn: Connection[Any],
+    child: RecordRevision,
+    publication_id: str,
+    step: int,
+    *,
+    retired: bool = False,
+) -> None:
     """Authenticate a registration from the retained upload even after withdrawal."""
-    child = saved.revision
     space = child.space_id
-    parent, _ = _header(conn, space, child.parent_revision_id)
+    parent, _ = _publication_header(conn, space, child.parent_revision_id, retired=retired)
     row = conn.execute(
         """SELECT body FROM dungeonmind.knowledge_record_versions
            WHERE space_id=%s AND kind='evidence' AND start_at=%s""",
@@ -205,5 +211,5 @@ def _audit_pdf_region(conn: Connection[Any], saved: RecordTransition, step: int)
     except (PermissionError, TypeError, ValueError) as exc:
         raise PersistenceIntegrityError("invalid PDF region history") from exc
     expected = _plan(parent, evidence, child.created_at)
-    if expected != child or expected.operation_ids != (saved.receipt.publication_id,):
+    if expected != child or expected.operation_ids != (publication_id,):
         raise PersistenceIntegrityError("PDF region publication drift")

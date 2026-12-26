@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres import record_pdf_region as pdf
 from dungeonmind.infrastructure.postgres.record_head import read_record_head_if_active
 from tests.integration.test_postgres_record_append import isolated
@@ -142,3 +143,30 @@ def test_revoked_before_dispatch(copy_db):
     with pytest.raises(PermissionError):
         pdf.register_record_pdf_region(db, **args)
     assert _counts(db) == before
+
+
+def test_deleting_earlier_entity_preserves_registration_history(copy_db):
+    from tests.integration.test_postgres_record_deletion_confirm import _fence
+    from tests.integration.test_postgres_record_export import _export
+    from tests.integration.test_postgres_vnext_deletion import Host, _graph
+    from tests.integration.test_postgres_vnext_pdf_deletion import _upload
+
+    db = copy_db
+    pg = SimpleNamespace(database=db)
+
+    _graph(pg)
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    _, _, revision = _upload(repo)
+    _convert_head(db, repo)
+    registration = pdf.register_record_pdf_region(db, **_args(db, revision))
+    host = Host(pg)
+    fence = _fence(host, "entity", "ent:alice")
+    saved = host.api.confirm(**fence, confirmed=True)
+    assert _export(db, registration.revision_id) is None
+    after = _export(db, saved["result_revision_id"])
+    assert (
+        after
+        and b"ent:alice" not in after
+        and registration.evidence.evidence_ref_id.encode() in after
+    )
+    assert _fence(Host(pg), "entity", "ent:bob")

@@ -188,7 +188,7 @@ def audit_record_publication(
 
         # The retained upload and the registration itself supply the proof.
         # PDF deletion checks all historical references independently.
-        _audit_pdf_region(conn, transition, step)
+        _audit_pdf_region(conn, child, publication_id, step)
         return False
     request = _stored_request(conn, child, step, publication_id)
     # Recompute the original command, bindings and proofs using the same

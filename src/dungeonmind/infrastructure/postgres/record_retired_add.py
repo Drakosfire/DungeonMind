@@ -48,6 +48,15 @@ def _audit_retired_add(conn: Connection[Any], child: RecordRevision, step: int) 
         raise PersistenceIntegrityError("retired publication receipt drift")
 
     binding = _read_result_row(conn, space, publication)
+    if binding is None and child.opened == 1 and publication.startswith("pdf-region:"):
+        from .record_pdf_region import _audit_pdf_region
+
+        # Entity and assertion erasure cannot remove a region. Its complete
+        # original transition must still authenticate, including the upload.
+        opened, closed = _endpoints(conn, space, step, 1, 0)
+        child.verify_change(expected_id=rid, opened=opened, closed=closed)
+        _audit_pdf_region(conn, child, publication, step, retired=True)
+        return
     if binding is None:
         raise PersistenceIntegrityError("missing retired creation result")
     fingerprint = binding.pop("record_fingerprint")
