@@ -291,3 +291,13 @@ independent report before taking further action. If staging lost its
 first response and there is no baseline, follow the pinned import retry
 procedure above. A changed head or record deletion requires investigation
 and forward recovery. Never restore an old backup over newer decisions.
+
+## Lost acknowledgment across conversion
+
+A prepared v1 change may have committed before its caller recorded the reply.
+Retry the same signed packet with its original publication ID. Core verifies the
+converted receipt, sealed bindings, request and command against the saved child.
+The retained parent and child can be opened for historical verification. A
+different digest or damaged proof must stop recovery. A packet with no committed
+receipt needs a fresh record preparation after conversion. Do not recreate a
+snapshot parent or move the current head to settle a journal.

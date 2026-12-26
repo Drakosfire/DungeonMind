@@ -375,9 +375,11 @@ class PostgresKnowledgeRevisionRepository:
     def get_prospective_publication(
         self, space_id: str, publication_id: str
     ) -> KnowledgeProspectivePublication | None:
-        with self._database.transaction() as conn:
+        with self._revision_read() as conn:
             receipt = _read_receipt(conn, space_id, publication_id)
-            result = _read_prospective_result(conn, space_id, publication_id)
+            result = _converted_result(conn, receipt)
+            if result is None:
+                result = _read_prospective_result(conn, space_id, publication_id)
             if result is not None and receipt is None:
                 raise PersistenceIntegrityError("prospective result exists without receipt")
             if receipt is not None and result is None:
@@ -432,29 +434,33 @@ class PostgresKnowledgeRevisionRepository:
 
         with self._database.transaction() as conn:
             _lock_space(conn, command.space_id, created_at=command.created_at)
-            parent_id = command.expected_parent_revision_id
-            parent = None
-            if parent_id is not None:
-                verified = (
-                    _read_verified_revision(
-                        conn, command.space_id, parent_id, self._verification_cache
-                    )
-                    if self._verification_cache is not None
-                    else False
-                )
-                parent = (
-                    _read_revision(conn, command.space_id, parent_id)
-                    if verified is False
-                    else verified
-                )
-            if parent is not None:
-                validate_prospective_result_absent_from_parent(
-                    parent_graph_payload=parent.graph_payload,
-                    result_bindings=result_bindings,
-                )
+            # Conversion and record appends take this same space lock. A saved
+            # v1 command may replay, but must never synthesize a writable parent.
             receipt = _read_receipt(conn, command.space_id, publication_id)
-            result = _read_prospective_result(conn, command.space_id, publication_id)
             command_sha = canonical_sha256(command.model_dump(mode="json"))
+            result = _converted_result(conn, receipt)
+            if result is None:
+                parent_id = command.expected_parent_revision_id
+                parent = None
+                if parent_id is not None:
+                    verified = (
+                        _read_verified_revision(
+                            conn, command.space_id, parent_id, self._verification_cache
+                        )
+                        if self._verification_cache is not None
+                        else False
+                    )
+                    parent = (
+                        _read_revision(conn, command.space_id, parent_id)
+                        if verified is False
+                        else verified
+                    )
+                if parent is not None:
+                    validate_prospective_result_absent_from_parent(
+                        parent_graph_payload=parent.graph_payload,
+                        result_bindings=result_bindings,
+                    )
+                result = _read_prospective_result(conn, command.space_id, publication_id)
             if result is not None and receipt is None:
                 raise PersistenceIntegrityError("prospective result exists without receipt")
             if receipt is not None:
@@ -932,6 +938,31 @@ def _read_result_row(
         ).format(sql.Identifier(SCHEMA)),
         (space_id, publication_id),
     ).fetchone()
+
+
+def _converted_result(
+    conn: Connection[Any], receipt: KnowledgePublicationReceipt | None
+) -> KnowledgeProspectivePublicationResult | None:
+    """Read only the sealed v1 allocation under a stable snapshot or space lock."""
+    if receipt is None:
+        return None
+    from ...application.vnext.errors import KnowledgeReadContextIntegrityError
+    from .record_head import _retained_metadata
+    from .record_search_publication import _publication
+
+    try:
+        selected = _retained_metadata(conn, receipt.space_id, receipt.published_revision_id)
+    except KnowledgeReadContextIntegrityError as exc:
+        raise PersistenceIntegrityError("prospective result references missing revision") from exc
+    if selected is None:
+        return None
+    child, event, _ = selected
+    if not isinstance(child, KnowledgeRevision):
+        raise PersistenceIntegrityError("record publication requires record verification")
+    verified = _publication(conn, receipt.space_id, event, receipt.publication_id)
+    if verified is None:
+        raise PersistenceIntegrityError("missing converted publication")
+    return verified
 
 
 def _read_prospective_result(
