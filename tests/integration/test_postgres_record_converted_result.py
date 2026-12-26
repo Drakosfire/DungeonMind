@@ -3,7 +3,9 @@
 import pytest
 from psycopg import Connection
 
+from dungeonmind.application.vnext.errors import KnowledgePublicationIdempotencyConflictError
 from dungeonmind.application.vnext.prospective import get_prospective_publication
+from dungeonmind.application.vnext.publication import _command_from_stored
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres.record_conversion import restore_snapshot_history
@@ -49,6 +51,10 @@ def test_receipt_and_ordered_results_survive_conversion_and_later_edit(converted
     command = RecordSourceCommand(request, *_lab_descriptors(), lambda *_: True)
     intent = command.prepare(db)
     command.dispatch(db, intent)
+    assert get_prospective_publication(SPACE, result.publication_id, repository=repo) == expected
+    child = repo.get_revision(SPACE, rid)
+    original = _command_from_stored(child)
+    args = (original, result.publication_id, result.prospective_request_sha256, result.results)
     execute = Connection.execute
 
     def observe(conn, query, *args, **kwargs):
@@ -61,6 +67,14 @@ def test_receipt_and_ordered_results_survive_conversion_and_later_edit(converted
         return execute(conn, query, *args, **kwargs)
 
     monkeypatch.setattr(Connection, "execute", observe)
+    assert repo.get_prospective_publication(SPACE, result.publication_id) == expected
+    assert repo.publish_prospective_publication(*args) == expected
+    with pytest.raises(KnowledgePublicationIdempotencyConflictError):
+        repo.publish_prospective_publication(*args[:2], "0" * 64, result.results)
+    with pytest.raises(KnowledgePublicationIdempotencyConflictError):
+        changed = original.model_copy(update={"operation_ids": ["other"]})
+        repo.publish_prospective_publication(changed, *args[1:])
+    assert repo.get_head(SPACE).head_revision_id == intent.expected_published_revision_id
     assert _read(db, result, revision_id=intent.expected_published_revision_id) == expected
     assert _read(db, result) == expected
     with pytest.raises(PersistenceIntegrityError, match="after selected"):
@@ -96,6 +110,10 @@ def test_proof_drift_cannot_return_a_receipt(converted, field):
         )
     with pytest.raises(PersistenceIntegrityError):
         _read(db, result)
+    with pytest.raises(PersistenceIntegrityError):
+        PostgresNativeSourceEvidenceRepository(db).get_prospective_publication(
+            SPACE, result.publication_id
+        )
 
 
 def test_no_synthetic_snapshot_receipt_for_record_publication(admitted):
