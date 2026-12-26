@@ -193,7 +193,7 @@ original text receipt (v1 or v2), source bytes, descriptors and the
 authority epoch. Supply the set of requested byte intervals already
 registered on that source. Exact duplicates are invalid. Overlapping
 intervals can describe different passages. A request carrying a governed
-contribution requires a separate combined operation.
+contribution also requires an authorized endpoint lookup.
 
 The planner allocates evidence, byte proofs and bindings using the same
 rules as snapshot publication. The command pins the request, descriptors,
@@ -247,7 +247,7 @@ still requires a complete inventory. This check grants no deletion authority.
 
 ### Publishing additional evidence on record storage
 
-Use the internal `RecordExtensionCommand` only for an evidence-only request.
+Use the internal `RecordExtensionCommand` for a text extension.
 Supply the reviewed evidence ID from the original admission, the current
 principal's edit authorization, the exact parent projection and the host's
 current source restrictions. Core opens that passage in the same transaction
@@ -269,6 +269,21 @@ Both converted and record admissions are supported.
 
 Existing snapshot APIs and governed contributions retain their own contracts.
 This internal command does not select the live writer or activate a World.
+
+### Publishing a passage with a governed creation
+
+Call `RecordExtensionCommand.preview` on the text request to check the
+selected endpoints and proposed support in one read. The host authorizes
+those IDs. Preview leaves the source epoch, graph and intervals unchanged.
+
+For confirmation, pass the signed review’s complete governed extension
+to `resolve_record_extension_if_active`. Authorize the contribution and
+source together. Core accepts creations citing exactly the new support.
+It resolves endpoint membership and checks proposed IDs at the parent,
+then appends the evidence and created rows in one child. The internal
+receipt binds the allocated IDs to the same command. Plain extension
+receipts keep their original representation. Replaying an earlier snapshot
+save checks the recorded allocations and rows without creating a child.
 
 ### Selecting an existing extension for a later statement
 

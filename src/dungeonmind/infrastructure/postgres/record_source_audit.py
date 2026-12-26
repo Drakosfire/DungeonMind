@@ -151,6 +151,7 @@ def _audit_extension(
         evidence=evidence,
         current_epoch=stored["epoch"],
         withdrawn=withdrawn_at is not None,
+        graph_rows={k: v for k, v in transition.opened.items() if k[0] != "evidence"},
     )
 
 

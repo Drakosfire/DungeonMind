@@ -31,7 +31,10 @@ from dungeonmind.application.vnext.provenance import (
     KnowledgeProvenanceSnapshot,
     _build_snapshot_from_loaded,
 )
-from dungeonmind.application.vnext.record_extension_receipt import RecordExtensionReceipt
+from dungeonmind.application.vnext.record_extension_receipt import (
+    RecordExtensionReceipt,
+    parse_extension_receipt,
+)
 from dungeonmind.contracts.vnext.domain import (
     DomainContractDescriptor,
     SemanticProfileDescriptorV2,
@@ -1480,7 +1483,7 @@ def _view_extensions(
             legacy.append(row)
             continue
         try:
-            receipt = RecordExtensionReceipt.model_validate(payload)
+            receipt = parse_extension_receipt(payload)
         except ValueError as exc:
             raise PersistenceIntegrityError("invalid record extension") from exc
         if (
