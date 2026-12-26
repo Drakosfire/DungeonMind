@@ -11,7 +11,6 @@ from ...application.vnext.records import StoredKnowledgeRevision
 from ...contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
 from ...domain.canonical import canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
-from .record_append import _header
 from .record_export import _verify_suffix
 from .record_head import _registered_header
 from .record_import import _read_imported_revision, _record_graph
@@ -41,7 +40,7 @@ class PostgresRecordProfileRepository(PostgresKnowledgeRevisionRepository):
         if stage != "profile" or not rid or command.operation_ids != [publication_id]:
             raise PersistenceIntegrityError("invalid profile publication")
         # publish_publication holds the space lock across verification, CAS and receipt.
-        parent = _registered_header(conn, space, rid)
+        parent, step = _registered_header(conn, space, rid)
         if (
             parent.graph_schema != command.graph_schema
             or parent.domain_contract_ref != command.domain_contract_ref
@@ -53,7 +52,6 @@ class PostgresRecordProfileRepository(PostgresKnowledgeRevisionRepository):
             raise PersistenceIntegrityError("invalid profile transition descriptors")
         if isinstance(parent, RecordRevision):
             _verify_suffix(conn, space, parent)
-            _, step = _header(conn, space, rid)
             digest = canonical_sha256(_record_graph(conn, parent, step))
         else:
             imported = _read_imported_revision(conn, space, rid)

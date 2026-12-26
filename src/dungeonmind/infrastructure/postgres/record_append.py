@@ -20,7 +20,7 @@ from dungeonmind.domain.canonical import canonical_sha256, sha256_text
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase, jsonb
-from .vnext_knowledge import _read_head, _read_revision_header, _verify_publication_receipt_row
+from .vnext_knowledge import _read_head, _verify_publication_receipt_row, _verify_revision_header
 from .vnext_sources import _lock_native_epoch
 
 _Result = TypeVar("_Result")
@@ -48,7 +48,8 @@ def _publication_header(
     row = conn.execute(
         """
         SELECT r.parent_revision_id, r.created_at, r.graph_schema, r.schema_version,
-               r.record_fingerprint, r.revision_payload, e.event_id, e.previous_revision_id,
+               r.graph_payload_sha256, r.record_fingerprint, r.revision_payload,
+               e.event_id, e.previous_revision_id,
                e.occurred_at
         FROM dungeonmind.knowledge_revisions r
         JOIN dungeonmind.knowledge_head_events e
@@ -65,10 +66,7 @@ def _publication_header(
     if row is None or row["parent_revision_id"] != row["previous_revision_id"]:
         raise PersistenceIntegrityError("missing or inconsistent record publication event")
     if row["schema_version"] == "dm_knowledge_revision_v1":
-        parent = _read_revision_header(conn, space, rid, retired_only=retired)
-        if parent is None:
-            raise PersistenceIntegrityError("missing snapshot parent")
-        return parent, row["event_id"]
+        return _verify_revision_header(row, space, rid), row["event_id"]
     return _verify_record_header(row, space, rid), row["event_id"]
 
 

@@ -14,7 +14,7 @@ from dungeonmind.application.vnext.errors import (
 )
 from dungeonmind.application.vnext.record_revision import RecordRevision
 from dungeonmind.application.vnext.records import ParsedDomainContractRef, ParsedSemanticProfileRef
-from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
+from dungeonmind.contracts.vnext.knowledge import KnowledgeHead, KnowledgeRevision
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase
@@ -34,7 +34,7 @@ class RecordHead:
 
 def _registered_header(
     conn: Connection[Any], space_id: str, expected_parent_revision_id: str | None
-) -> KnowledgeRevision | RecordRevision:
+) -> tuple[KnowledgeRevision | RecordRevision, int]:
     head = _read_head(conn, space_id)
     if expected_parent_revision_id is not None and (
         head is None or head.head_revision_id != expected_parent_revision_id
@@ -46,7 +46,13 @@ def _registered_header(
         )
     if head is None:
         raise PersistenceIntegrityError("missing record head")
-    parent, step = _header(conn, space_id, head.head_revision_id)
+    return _verify_registered_header(conn, head)
+
+
+def _verify_registered_header(
+    conn: Connection[Any], head: KnowledgeHead
+) -> tuple[KnowledgeRevision | RecordRevision, int]:
+    parent, step = _header(conn, head.space_id, head.head_revision_id)
     if (
         parent.created_at != head.updated_at
         or not conn.execute(
@@ -57,18 +63,18 @@ def _registered_header(
                    SELECT FROM dungeonmind.knowledge_head_events e
                    WHERE e.space_id=g.space_id AND e.event_id>%s
                )""",
-            (space_id, step, parent.created_at, step),
+            (head.space_id, step, parent.created_at, step),
         ).fetchone()
     ):
         raise PersistenceIntegrityError("invalid current record parent")
-    return parent
+    return parent, step
 
 
 def _current_record_parent(
     conn: Connection[Any], space_id: str, expected_parent_revision_id: str | None
 ) -> RecordRevision:
     """After source admission the parent must carry a record proof."""
-    parent = _registered_header(conn, space_id, expected_parent_revision_id)
+    parent, _ = _registered_header(conn, space_id, expected_parent_revision_id)
     if not isinstance(parent, RecordRevision):
         raise PersistenceIntegrityError("invalid current record parent")
     return parent
@@ -93,7 +99,7 @@ def read_record_head_if_active(
         if authorize(conn, space_id, expected_revision_id) is not True:
             raise PermissionError("record head access denied")
         row = conn.execute(
-            """SELECT h.head_revision_id, r.schema_version,
+            """SELECT h.head_revision_id, h.updated_at, r.schema_version,
                       r.graph_payload IS NOT NULL AS has_snapshot
                FROM dungeonmind.knowledge_heads h
                JOIN dungeonmind.knowledge_revisions r
@@ -115,7 +121,11 @@ def read_record_head_if_active(
             if row["schema_version"] != "dm_knowledge_revision_v1":
                 raise PersistenceIntegrityError("unexpected snapshot revision")
             return None
-        return _read_record_head(conn, space_id, current)
+        head = KnowledgeHead(
+            space_id=space_id, head_revision_id=current, updated_at=row["updated_at"]
+        )
+        parent, _ = _verify_registered_header(conn, head)
+        return _record_metadata(conn, parent)
 
 
 def read_record_head(
@@ -137,7 +147,7 @@ def _read_record_head(
     conn: Connection[Any], space_id: str, expected_revision_id: str | None
 ) -> RecordHead:
     """The caller must first authorize the selection in this transaction."""
-    parent = _registered_header(conn, space_id, expected_revision_id)
+    parent, _ = _registered_header(conn, space_id, expected_revision_id)
     return _record_metadata(conn, parent)
 
 
@@ -200,7 +210,8 @@ def _retained_metadata(
         if row["schema_version"] != "dm_knowledge_revision_v1":
             raise PersistenceIntegrityError("unexpected snapshot revision")
         return None
-    _registered_header(conn, space_id, None)
-    revision, event = _header(conn, space_id, revision_id)
+    revision, event = _registered_header(conn, space_id, None)
+    if revision.revision_id != revision_id:
+        revision, event = _header(conn, space_id, revision_id)
     pin = _record_metadata(conn, revision)
     return revision, event, pin
