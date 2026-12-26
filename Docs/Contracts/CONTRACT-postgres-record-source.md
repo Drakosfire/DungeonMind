@@ -70,6 +70,20 @@ still determine the returned artifact status. A view cannot prove that
 an operation committed or authorize another edit. Use exact reconciliation
 for that purpose. Snapshot extensions cannot add spans to a record receipt.
 
+### Reading a retained source catalog
+
+Use the internal `open_record_source_catalog_if_active` only with independent
+authority over the source catalog. It selects the evidence intervals at the
+requested publication event, including evidence unreferenced by assertions.
+The read relies on the registered record store and its version constraints.
+Full lineage verification remains part of conversion and canonical export.
+A retained snapshot delegates. Missing or retired revisions fail closed.
+
+Use the existing source readers for current projection, withdrawal, origin,
+and byte verification. Refresh source access before later selections. The
+catalog supplies no assertion visibility or permission to edit. A citation
+grant alone must use its own scoped support reader.
+
 ## Reopening an admission for an authorized text read
 
 After admitting text at a retained revision, a host can use

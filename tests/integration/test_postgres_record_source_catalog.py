@@ -1,0 +1,150 @@
+"""The corpus follows retained evidence membership and current source authority."""
+
+import re
+from types import SimpleNamespace
+
+import pytest
+from psycopg import Connection
+
+from dungeonmind.application.vnext.errors import KnowledgeReadContextIntegrityError
+from dungeonmind.application.vnext.native_source_access import (
+    list_admitted_native_text_sources as catalog,
+)
+from dungeonmind.application.vnext.native_source_access import (
+    open_admitted_native_text as read,
+)
+from dungeonmind.application.vnext.native_source_access import (
+    open_native_text_source_access_context,
+)
+from dungeonmind.application.vnext.native_source_access import (
+    refresh_native_text_source_access_context as refresh,
+)
+from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres.record_source_catalog import (
+    open_record_source_catalog_if_active as open_catalog,
+)
+from tests.integration.record_conversion import convert_fixture
+from tests.integration.test_postgres_record_add import admitted
+from tests.integration.test_postgres_record_append import _snapshot_seed, isolated
+from tests.integration.test_postgres_record_checkpoint_history import _person
+from tests.integration.test_postgres_record_deletion_confirm import _fence
+from tests.integration.test_postgres_record_export import _publish
+from tests.integration.test_postgres_record_object import _audience_creation
+from tests.integration.test_postgres_record_source_view import mixed
+from tests.integration.test_postgres_vnext_deletion import Host
+from tests.unit.test_vnext_cas_publication import SPACE
+from tests.unit.test_vnext_governed_materialization import _lab_descriptors
+from tests.unit.test_vnext_native_source_admission import _domain
+
+__all__ = ["admitted", "isolated", "mixed"]
+pytestmark = pytest.mark.integration
+
+
+def _pin(space, revision, domain):
+    return dict(space_id=space, revision_id=revision, domain_contract=domain)
+
+
+def _allow(conn, space, revision):
+    assert conn.execute("SHOW transaction_read_only").fetchone()["transaction_read_only"] == "on"
+    return True
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_only_evidence_for_the_exact_pin_including_unreferenced_sources(mixed, monkeypatch, index):
+    db, space, _, receipts = mixed
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    rid = receipts[index].publication_receipt.published_revision_id
+    pin = _pin(space, rid, _domain())
+    expected = open_native_text_source_access_context(repository=repo, **pin)
+    original = Connection.execute
+    checked = []
+
+    def trace(conn, query, *args, **kwargs):
+        sql = " ".join(str(query).split())
+        assert not re.search(r"\bgraph_payload\b(?! IS NOT NULL)|jsonb_agg|body_bytes", sql, re.I)
+        if "knowledge_record_versions" in sql:
+            assert "kind='evidence'" in sql
+            checked.append(sql)
+        return original(conn, query, *args, **kwargs)
+
+    def authorize(conn, selected, revision):
+        return (selected, revision) == (space, rid) and _allow(conn, selected, revision)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Connection, "execute", trace)
+        actual = open_catalog(repo, authorize=authorize, **pin)
+        listing = catalog(actual)
+    assert checked and listing.complete and len(listing.sources) == index + 1
+    assert listing == catalog(expected)
+    assert actual.parsed.evidence_by_id == expected.parsed.evidence_by_id
+    for i, receipt in enumerate(receipts):
+        ref = receipt.bindings[0].evidence_ref_id
+        result = read(actual, ref)
+        assert result == read(expected, ref)
+        assert result.status == ("available" if i <= index else "unavailable")
+
+
+def test_authorization_precedes_fallback_and_missing_revision(isolated):
+    db, parent, pins = _snapshot_seed(isolated)
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    pin = _pin(parent.space_id, parent.revision_id, pins["domain_contract"])
+    for rid in (parent.revision_id, "missing"):
+        with pytest.raises(PermissionError):
+            open_catalog(repo, authorize=lambda *_: 1, **{**pin, "revision_id": rid})
+    assert open_catalog(repo, authorize=_allow, **pin) is None
+    convert_fixture(db, parent)
+    assert catalog(open_catalog(repo, authorize=_allow, **pin)).sources == ()
+    with pytest.raises(KnowledgeReadContextIntegrityError):
+        open_catalog(repo, authorize=_allow, **{**pin, "revision_id": "missing"})
+
+
+def test_withdrawal_during_open_and_refresh_of_retained_membership(mixed, monkeypatch):
+    db, space, _, receipts = mixed
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    last = receipts[-1]
+    pin = _pin(space, last.publication_receipt.published_revision_id, _domain())
+    previous = open_catalog(repo, authorize=_allow, **pin)
+    ref = last.bindings[0].evidence_ref_id
+    assert read(previous, ref).status == "available"
+    original = repo.open_native_source_view
+
+    def withdraw(*args, **kwargs):
+        repo.withdraw_native_source(
+            space_id=space, source_artifact_id=last.source_artifact_id,
+            source_revision_id=last.source_revision_id,
+        )
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "open_native_source_view", withdraw)
+        with pytest.raises(PermissionError, match="authority changed"):
+            open_catalog(repo, authorize=_allow, **pin)
+    current = refresh(repository=repo, context=previous)
+    assert current.parsed is previous.parsed
+    assert read(current, ref).status == "unavailable"
+    assert catalog(current) == catalog(open_catalog(repo, authorize=_allow, **pin))
+    assert len(catalog(current).sources) == 2
+
+
+def test_retired_pin_never_delegates(admitted):
+    db, _, _ = admitted
+    _, person, ids = _person(admitted)
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    pin = _pin(SPACE, person, _lab_descriptors()[0])
+    assert catalog(open_catalog(repo, authorize=_allow, **pin)).sources
+    host = Host(SimpleNamespace(database=db))
+    host.api.confirm(**_fence(host, "assertion", ids["Scout"]), confirmed=True)
+    with pytest.raises(KnowledgeReadContextIntegrityError, match="retained graph"):
+        open_catalog(repo, authorize=_allow, **pin)
+
+
+def test_source_visibility_still_controls_catalog_and_body(isolated):
+    saved = _publish(isolated, _audience_creation(isolated, True))
+    repo = PostgresNativeSourceEvidenceRepository(isolated)
+    pin = _pin(SPACE, saved.published_revision_id, _lab_descriptors()[0])
+    visible = open_catalog(repo, authorize=_allow, audience_labels=["lab:hidden"], **pin)
+    hidden = open_catalog(repo, authorize=_allow, **pin)
+    assert catalog(visible).sources and not catalog(hidden).sources
+    for ref in catalog(visible).sources[0].evidence_ref_ids:
+        assert read(visible, ref).status == "available"
+        assert read(hidden, ref).status == "unavailable"

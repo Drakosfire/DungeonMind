@@ -95,6 +95,36 @@ class NativeTextSourceMembership:
 
 
 @dataclass(frozen=True, slots=True)
+class _RecordSourceIdentity:
+    """A source catalog has a revision pin but no reconstructed graph digest."""
+
+    space_id: str
+    revision_id: str
+    graph_schema: str
+    domain_contract_ref: ParsedDomainContractRef
+    semantic_profile_ref: ParsedSemanticProfileRef
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordSourceMembership:
+    """All evidence at one retained event, independent of assertion admission."""
+
+    identity: _RecordSourceIdentity
+    evidence_by_id: FrozenDict[str, ParsedEvidenceRef]
+
+    @property
+    def domain_contract_ref(self) -> ParsedDomainContractRef:
+        return self.identity.domain_contract_ref
+
+    @property
+    def semantic_profile_ref(self) -> ParsedSemanticProfileRef:
+        return self.identity.semantic_profile_ref
+
+    def get_evidence(self, evidence_ref_id: str) -> ParsedEvidenceRef | None:
+        return self.evidence_by_id.get(evidence_ref_id)
+
+
+@dataclass(frozen=True, slots=True)
 class _AdmittedSupportMembership:
     """Only support admitted for this read. Record headers have no graph digest."""
 
@@ -111,6 +141,7 @@ _MembershipT = TypeVar(
         ParsedKnowledgeRevision
         | ParsedGraphOverview
         | NativeTextSourceMembership
+        | _RecordSourceMembership
         | _AdmittedSupportMembership
     ),
     covariant=True,
