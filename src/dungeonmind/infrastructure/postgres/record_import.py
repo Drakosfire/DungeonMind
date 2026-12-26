@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from psycopg import Connection
@@ -221,7 +222,8 @@ def _v1_graph(
 
 
 def _read_imported_revision(
-    conn: Connection[Any], space_id: str, revision_id: str
+    conn: Connection[Any], space_id: str, revision_id: str,
+    *, keep_rows: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[StoredKnowledgeRevision, int] | None:
     # Resolve only the pinned publication. A missing event for a retained
     # header indicates damage, not an absent revision.
@@ -252,7 +254,10 @@ def _read_imported_revision(
     )
     # Preserve original v1 verification, including the full canonical digest
     # and the envelope fingerprint. This is deliberately a full export.
-    return _reconstruct({**row, "graph_payload": graph}), sum(map(len, graph.values()))
+    stored = _reconstruct({**row, "graph_payload": graph})
+    if keep_rows is not None:
+        keep_rows(graph)
+    return stored, sum(map(len, graph.values()))
 
 
 def read_imported_revision(

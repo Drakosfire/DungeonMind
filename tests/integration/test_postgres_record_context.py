@@ -16,17 +16,74 @@ from dungeonmind.application.vnext.native_source_access import (
     open_native_graph_overview_context,
     open_native_text_source_access_context,
 )
+from dungeonmind.application.vnext.native_source_admission import (
+    publish_native_text_source_evidence,
+)
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres.vnext_knowledge import VerifiedKnowledgeRevisionCache
+from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_postgres_record_add import admitted
-from tests.integration.test_postgres_record_append import isolated
+from tests.integration.test_postgres_record_append import _snapshot_seed, isolated
 from tests.integration.test_postgres_record_export import _export, _publish
 from tests.unit.test_vnext_cas_publication import SPACE, genesis_command
 from tests.unit.test_vnext_governed_materialization import _lab_descriptors
+from tests.unit.test_vnext_native_source_admission import _request
 
 __all__ = ["admitted", "isolated"]
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.parametrize("cache_enabled", [False, True])
+def test_converted_read_uses_verified_rows_and_reopens_source_authority(
+    isolated, monkeypatch, cache_enabled,
+):
+    db, parent, pins = _snapshot_seed(isolated)
+    repo = PostgresNativeSourceEvidenceRepository(
+        db, verification_cache=(
+            VerifiedKnowledgeRevisionCache(max_bytes=1_000_000) if cache_enabled else None
+        ),
+    )
+    receipt = publish_native_text_source_evidence(
+        repository=repo,
+        request=_request(space_id=parent.space_id, parent_revision_id=parent.revision_id),
+        **pins,
+    )
+    rid = receipt.published_revision_id
+    evidence = receipt.bindings[0].evidence_ref_id
+    args = dict(repository=repo, space_id=parent.space_id, domain_contract=pins["domain_contract"])
+    original = open_native_text_source_access_context(**args, revision_id=rid)
+    saved = repo.get_revision(parent.space_id, rid)
+    assert saved is not None
+    assert open_admitted_native_text(original, evidence).status == "available"
+    convert_fixture(db, saved.revision)
+
+    def no_artifact(*args, **kwargs):
+        pytest.fail("converted revision read a snapshot artifact")
+
+    monkeypatch.setattr(repo, "get_native_read_artifact", no_artifact)
+    parsed_cache = NativeParsedRevisionCache()
+
+    def full():
+        return open_native_text_source_access_context(
+            **args, revision_id=rid, prefer_verified_source_rows=True, parsed_cache=parsed_cache,
+        )
+
+    converted = full()
+    head = open_native_graph_overview_context(**args, revision_id=None)
+    assert converted.parsed == original.parsed
+    assert head.parsed.identity == original.parsed.identity
+    assert head.parsed.evidence_by_id == original.parsed.evidence_by_id
+    assert open_admitted_native_text(converted, evidence).status == "available"
+    repo.withdraw_native_source(
+        space_id=parent.space_id,
+        source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    withdrawn = full()
+    assert withdrawn.parsed is converted.parsed
+    assert withdrawn.source_view.epoch > converted.source_view.epoch
+    assert open_admitted_native_text(withdrawn, evidence).status == "unavailable"
 
 
 @pytest.mark.parametrize("prefer_rows", [True, False])

@@ -136,13 +136,13 @@ class PostgresKnowledgeRevisionRepository:
     def _read_revision_for_native_read(
         self, conn: Connection[Any], space_id: str, revision_id: str,
     ) -> tuple[StoredKnowledgeRevision | None, Callable[[], dict[str, Any]] | None]:
+        payload: dict[str, Any] | None = None
+
+        def keep_rows(rows: dict[str, Any]) -> None:
+            nonlocal payload
+            payload = rows
+
         if self._verification_cache is not None:
-            payload: dict[str, Any] | None = None
-
-            def keep_rows(rows: dict[str, Any]) -> None:
-                nonlocal payload
-                payload = rows
-
             result = _read_verified_revision(
                 conn, space_id, revision_id, self._verification_cache,
                 keep_rows=keep_rows,
@@ -157,8 +157,11 @@ class PostgresKnowledgeRevisionRepository:
                     return result, lambda: json.loads(verified_json)
                 verified_rows = payload
                 return result, lambda: verified_rows
-        stored = _read_revision(conn, space_id, revision_id, materialize_import=True)
-        return stored, None
+        stored = _read_revision(
+            conn, space_id, revision_id, materialize_import=True, keep_imported_rows=keep_rows,
+        )
+        verified_rows = payload
+        return stored, None if verified_rows is None else lambda: verified_rows
 
     def _read_record_graph(self, space_id: str, revision_id: str) -> RecordGraphRead:
         from .record_export import _full_record_read
@@ -596,6 +599,7 @@ def _read_revision(
     *,
     lock: bool = False,
     materialize_import: bool = False,
+    keep_imported_rows: Callable[[dict[str, Any]], None] | None = None,
 ) -> StoredKnowledgeRevision | None:
     row = conn.execute(
         sql.SQL(
@@ -627,7 +631,9 @@ def _read_revision(
             (space_id, revision_id),
         ).fetchone():
             raise PersistenceIntegrityError("record storage and stable snapshot required")
-        imported = _read_imported_revision(conn, space_id, revision_id)
+        imported = _read_imported_revision(
+            conn, space_id, revision_id, keep_rows=keep_imported_rows,
+        )
         if imported is None:
             raise PersistenceIntegrityError("missing imported revision")
         return imported[0]
