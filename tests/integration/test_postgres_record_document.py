@@ -39,7 +39,8 @@ def _group(db, root, edit):
     )
 
 
-def test_document_verifies_one_extension_and_checks_each_selected_span(isolated, monkeypatch):
+@pytest.mark.parametrize("split", [False, True])
+def test_document_batches_extension_locators_and_visibility(isolated, monkeypatch, split):
     db, _, root, writer, _ = _ready(isolated, "record")
     other = writer.request.spans[0].model_copy(
         update={
@@ -49,19 +50,38 @@ def test_document_verifies_one_extension_and_checks_each_selected_span(isolated,
             "expected_slice_sha256": sha256("Map —".encode()).hexdigest(),
         }
     )
-    request = writer.request.model_copy(update={"spans": [*writer.request.spans, other]})
-    writer = replace(writer, request=request)
+    if not split:
+        request = writer.request.model_copy(update={"spans": [*writer.request.spans, other]})
+        writer = replace(writer, request=request)
     intent = writer.prepare(db)
     writer.dispatch(db, intent)
     extension = writer.read(db, intent)
+    extensions = [extension]
+    if split:
+        request = writer.request.model_copy(
+            update={
+                "extension_id": "extension:second",
+                "expected_parent_revision_id": extension.publication_receipt.published_revision_id,
+                "expected_source_authority_epoch": extension.source_authority_epoch,
+                "spans": [other],
+            }
+        )
+        writer = replace(writer, request=request)
+        intent = writer.prepare(db)
+        writer.dispatch(db, intent)
+        extensions.append(writer.read(db, intent))
+
     admission = root.publication_receipt.publication_id
-    pin = _lookup(extension)._root(admission, root.bindings[0].evidence_ref_id)
-    extension_keys = {binding.evidence_ref_id for binding in extension.bindings}
-    keys = frozenset(extension_keys | {pin.evidence_ref_id})
+    pin = _lookup(extensions[-1])._root(admission, root.bindings[0].evidence_ref_id)
+    groups = {frozenset(binding.evidence_ref_id for binding in e.bindings) for e in extensions}
+    extension_keys = frozenset().union(*groups)
+    keys = extension_keys | {pin.evidence_ref_id}
     use = RecordDocumentUse(pin, keys, lambda _, choice, refs: choice == pin and refs == keys)
 
     proofs = []
+    locators = []
     checked = []
+    hidden = None
     verify = record_extension_passage._verify_transition
     execute = Connection.execute
 
@@ -71,15 +91,31 @@ def test_document_verifies_one_extension_and_checks_each_selected_span(isolated,
 
     def inspect(conn, query, *args, **kwargs):
         params = args[0] if args else kwargs.get("params", ())
-        if "kind='evidence' AND record_id=%s AND start_at=%s" in str(query):
-            checked.append(params[1])
-        return execute(conn, query, *args, **kwargs)
+        result = execute(conn, query, *args, **kwargs)
+        if "FROM unnest(%s::text[]) AS selected(key)" in str(query):
+            locators.append(frozenset(params[0]))
+        if "kind='evidence' AND record_id=ANY(%s) AND start_at=%s" in str(query):
+            checked.append(frozenset(params[1]))
+            if hidden is not None:
+                return iter(row for row in result if row["record_id"] != hidden)
+        return result
 
     monkeypatch.setattr(record_extension_passage, "_verify_transition", count)
     monkeypatch.setattr(Connection, "execute", inspect)
     assert use.prepare(db).admission_id == admission
-    assert proofs == [extension.extension_id]
-    assert set(checked) == extension_keys and len(checked) == 2
+    assert locators == [extension_keys]
+    assert sorted(proofs) == sorted(e.extension_id for e in extensions)
+    assert set(checked) == groups and len(checked) == len(extensions)
+
+    hidden = max(extension_keys)
+    with pytest.raises(PersistenceIntegrityError, match="extension evidence absent"):
+        use.prepare(db)
+    hidden = None
+    missing = keys | {"evidence:missing"}
+    with pytest.raises(PersistenceIntegrityError, match="missing or ambiguous document extension"):
+        replace(
+            use, evidence_ref_ids=missing, authorize=lambda _, choice, refs: refs == missing
+        ).prepare(db)
 
 
 @pytest.mark.parametrize("selected", ["record"], indirect=True)
