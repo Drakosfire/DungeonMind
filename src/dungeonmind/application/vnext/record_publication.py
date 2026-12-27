@@ -50,6 +50,17 @@ class RecordPublicationIntent:
         The repository must authenticate the receipt row and resolve the event
         for this child in the same read snapshot as the endpoint queries.
         """
+        self.verify_header(receipt=receipt, revision=revision)
+        # Never use untrusted database counts as query limits.
+        opened, closed = read_change(revision.opened, revision.closed)
+        revision.verify_change(
+            expected_id=receipt.published_revision_id, opened=opened, closed=closed,
+        )
+
+    def verify_header(
+        self, *, receipt: KnowledgePublicationReceiptV2, revision: RecordRevision,
+    ) -> None:
+        """Check the identity of the receipt and revision header."""
         if (
             receipt.schema_version != "dm_knowledge_publication_receipt_v2"
             or receipt.status != "published"
@@ -72,7 +83,3 @@ class RecordPublicationIntent:
             )
         if self.header_sha256 != receipt.header_sha256:
             raise PersistenceIntegrityError("record publication differs from prepared intent")
-        # Never use untrusted database counts as query limits.
-        child_id = receipt.published_revision_id
-        opened, closed = read_change(revision.opened, revision.closed)
-        revision.verify_change(expected_id=child_id, opened=opened, closed=closed)
