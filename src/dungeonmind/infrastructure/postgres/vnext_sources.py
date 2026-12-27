@@ -1700,10 +1700,39 @@ class _PostgresNativeTextSourceView:
         """Resolve persisted proofs and bounds without transferring source bodies."""
         return self._read_native_span_records(keys, include_body=False)
 
+    def _read_evidence_excerpt_bytes(
+        self,
+        keys: Sequence[tuple[str, str, str]],
+        *,
+        allow: Callable[[tuple[str, str, str], _NativeSpanRecord], bool],
+        max_bytes: int,
+    ) -> tuple[StoredNativeTextSpan, ...] | None:
+        """Read selected excerpts in the caller's verified record snapshot."""
+        with self._database.transaction() as conn:
+            records = self._read_native_span_records(
+                keys, include_body=False, connection=conn, project_individually=True,
+            )
+            selected = []
+            total = 0
+            for key, record in zip(keys, records, strict=True):
+                if record is None or not allow(key, record):
+                    continue
+                proof = record.proof
+                if (proof.source_revision_id, proof.span_id) != key[1:] or (
+                    not 0 <= proof.start_byte < proof.end_byte <= record.body_size
+                ):
+                    raise PersistenceIntegrityError("native excerpt differs from its source")
+                total += proof.end_byte - proof.start_byte
+                if total > max_bytes:
+                    return None
+                selected.append((key, record))
+            return self._read_span_bytes(conn, selected)
+
     def _read_native_span_records(
         self, keys: Sequence[tuple[str, str, str]], *, include_body: bool,
         connection: Connection[Any] | None = None,
         hash_stored_body: bool = True,
+        project_individually: bool = False,
     ) -> tuple[_NativeSpanRecord | None, ...]:
         if not keys:
             return ()
@@ -1769,7 +1798,16 @@ class _PostgresNativeTextSourceView:
                 for row in rows
             ]
             _check_view_publications(conn, self._space_id, records)
-            projected = self._project_artifacts(records, withdrawn)
+            if project_individually and self._projection is not None:
+                # Full source open projects one source. Keep that policy input
+                # even when neighboring sources share the excerpt query.
+                projected = {
+                    pair: artifact
+                    for record in records
+                    for pair, artifact in self._project_artifacts((record,), withdrawn).items()
+                }
+            else:
+                projected = self._project_artifacts(records, withdrawn)
             for row, record in zip(rows, records, strict=True):
                 pair = (row["source_artifact_id"], row["source_revision_id"])
                 admission_id = row["admission_id"]

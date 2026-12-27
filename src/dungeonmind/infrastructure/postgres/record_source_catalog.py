@@ -2,7 +2,9 @@
 
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from typing import Any
+from dataclasses import dataclass
+from hashlib import sha256
+from typing import Any, cast
 
 from psycopg import Connection
 
@@ -11,6 +13,8 @@ from dungeonmind.application.vnext.frozen_json import FrozenDict
 from dungeonmind.application.vnext.native_source_access import (
     NativeTextSourceAccessContext,
     _AdmittedSupportMembership,
+    _eligible_evidence,
+    _metadata_allowed,
     _open_source_context,
     _RecordSourceIdentity,
     _RecordSourceMembership,
@@ -25,7 +29,22 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 from .database import _ScopedReadTransactions
 from .record_head import _retained_metadata
 from .record_neighborhood import _read_snapshot
-from .vnext_sources import PostgresNativeSourceEvidenceRepository
+from .vnext_sources import (
+    PostgresNativeSourceEvidenceRepository,
+    _NativeSpanRecord,
+    _PostgresNativeTextSourceView,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RecordEvidenceExcerpt:
+    text: str
+    byte_count: int
+    role: str
+
+
+class RecordEvidenceExcerptLimitError(ValueError):
+    """Selected record excerpts exceed the request's byte allowance."""
 
 
 def open_record_source_catalog_if_active(
@@ -117,6 +136,78 @@ def open_record_evidence_scope_if_active(
             declared_visibility_labels=frozenset(domain.visibility_labels),
             source_annotation_schemas=frozenset(domain.source_annotation_schemas),
         )
+
+
+def read_record_evidence_excerpts_if_active(
+    repository: PostgresNativeSourceEvidenceRepository,
+    *,
+    space_id: str,
+    revision_id: str,
+    evidence_ref_ids: Sequence[str],
+    authorize: Callable[[Connection[Any], str, str], bool],
+    domain_contract: DomainContractDescriptor,
+    audience_labels: Sequence[str] = (),
+    max_bytes: int,
+) -> dict[str, RecordEvidenceExcerpt] | None:
+    """Read selected published text with the same authority as a full source open.
+
+    A published excerpt can cover the whole source. PostgreSQL verifies the
+    admitted body digest in place and sends only selected ranges. Missing or
+    denied evidence is omitted. An inactive record revision delegates.
+    """
+    if not 0 <= max_bytes <= 2 * 1024 * 1024 or len(evidence_ref_ids) > 128:
+        raise ValueError("record excerpt selection exceeds its limits")
+    with open_record_evidence_scope_if_active(
+        repository, space_id=space_id, revision_id=revision_id,
+        evidence_ref_ids=evidence_ref_ids, authorize=authorize,
+        domain_contract=domain_contract, audience_labels=audience_labels,
+    ) as context:
+        if context is None:
+            return None
+        by_key = {}
+        by_id = context.parsed.evidence_by_id
+        for identity in dict.fromkeys(evidence_ref_ids):
+            evidence = by_id.get(identity)
+            if evidence is None or not _eligible_evidence(context, evidence):
+                continue
+            key = (
+                evidence.source_artifact_id,
+                cast(str, evidence.source_revision_id),
+                cast(str, evidence.source_span_ref_id),
+            )
+            if key in by_key:
+                raise PersistenceIntegrityError("multiple evidence IDs bind one record excerpt")
+            by_key[key] = evidence
+
+        def allow(key: tuple[str, str, str], record: _NativeSpanRecord) -> bool:
+            evidence = by_key[key]
+            if not _metadata_allowed(context, evidence, record.artifact, record.revision):
+                return False
+            if record.proof.evidence_ref_id != evidence.evidence_ref_id:
+                raise PersistenceIntegrityError("record excerpt evidence mismatch")
+            return True
+
+        view = cast(_PostgresNativeTextSourceView, context.source_view)
+        spans = view._read_evidence_excerpt_bytes(tuple(by_key), allow=allow, max_bytes=max_bytes)
+        if spans is None:
+            raise RecordEvidenceExcerptLimitError("record evidence excerpts exceed the byte limit")
+        excerpts = {}
+        for span in spans:
+            proof = span.span_proof
+            if (
+                not 0 <= span.authority_epoch <= view.epoch
+                or len(span.span_bytes) != proof.end_byte - proof.start_byte
+                or sha256(span.span_bytes).hexdigest() != proof.slice_sha256
+            ):
+                raise PersistenceIntegrityError("record excerpt differs from committed bytes")
+            try:
+                text = span.span_bytes.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise PersistenceIntegrityError("record excerpt is not valid UTF-8") from exc
+            excerpts[proof.evidence_ref_id] = RecordEvidenceExcerpt(
+                text, len(span.span_bytes), by_id[proof.evidence_ref_id].evidence_role,
+            )
+        return excerpts
 
 
 def _read_catalog_evidence(
