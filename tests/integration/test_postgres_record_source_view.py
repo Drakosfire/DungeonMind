@@ -120,7 +120,17 @@ def test_record_excerpts_return_only_selected_bytes(mixed, monkeypatch):
         return [artifact]
 
     restricted = PostgresNativeSourceEvidenceRepository(db, source_read_projection=restrict)
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_native_source_admissions "
+            "SET body_bytes = body_bytes || 'x'::bytea WHERE admission_id=%s",
+            (first.publication_receipt.publication_id,),
+        )
+    # Hidden bodies are outside the byte query. The same corruption is fatal
+    # when a caller has access to that source.
     assert read(repository=restricted) == {partial.evidence_ref_id: result[partial.evidence_ref_id]}
+    with pytest.raises(PersistenceIntegrityError, match="body digest drift"):
+        read()
     repo.withdraw_native_source(
         space_id=space, source_artifact_id=first.source_artifact_id,
         source_revision_id=first.source_revision_id,

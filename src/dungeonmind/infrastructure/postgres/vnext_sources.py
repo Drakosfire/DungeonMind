@@ -1710,7 +1710,8 @@ class _PostgresNativeTextSourceView:
         """Read selected excerpts in the caller's verified record snapshot."""
         with self._database.transaction() as conn:
             records = self._read_native_span_records(
-                keys, include_body=False, connection=conn, project_individually=True,
+                keys, include_body=False, connection=conn,
+                hash_stored_body=False, project_individually=True,
             )
             selected = []
             total = 0
@@ -1726,13 +1727,14 @@ class _PostgresNativeTextSourceView:
                 if total > max_bytes:
                     return None
                 selected.append((key, record))
-            return self._read_span_bytes(conn, selected)
+            return self._read_span_bytes(conn, selected, verify_body_digest=True)
 
     def _read_native_span_records(
         self, keys: Sequence[tuple[str, str, str]], *, include_body: bool,
         connection: Connection[Any] | None = None,
         hash_stored_body: bool = True,
         project_individually: bool = False,
+        diagnose_missing: bool = True,
     ) -> tuple[_NativeSpanRecord | None, ...]:
         if not keys:
             return ()
@@ -1823,7 +1825,7 @@ class _PostgresNativeTextSourceView:
                     proofs.update(
                         self._read_additional_spans(
                             conn, pair, record, missing, narrow=True,
-                            diagnose_missing=hash_stored_body,
+                            diagnose_missing=diagnose_missing,
                         )
                     )
 
@@ -1959,7 +1961,8 @@ class _PostgresNativeTextSourceView:
         if len(keys) > MAX_NATIVE_TEXT_PASSAGE_BATCH_SPANS * transfer_waves:
             raise ValueError("native passage batch exceeds its span limit")
         records = self._read_native_span_records(
-            keys, include_body=False, connection=conn, hash_stored_body=False,
+            keys, include_body=False, connection=conn,
+            hash_stored_body=False, diagnose_missing=False,
         )
         waves = []
         selected = []
