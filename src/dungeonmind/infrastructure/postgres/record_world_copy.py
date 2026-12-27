@@ -337,6 +337,7 @@ def copy_record_native_world(
     source, graph, groups = _source_material(
         source_repo, source_space_id, source_revision_id, domain_contract, audience_labels,
         check_source=check_source if allocation is None else None,
+        group_source_reads=True,
     )
     _check_profile(source, semantic_profile)
     allocation = create_empty_space(

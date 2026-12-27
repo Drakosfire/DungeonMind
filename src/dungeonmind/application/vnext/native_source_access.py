@@ -1040,10 +1040,24 @@ def open_admitted_native_text_batch(
 ) -> tuple[NativeTextSourceAccessV1, ...]:
     """Open evidence in caller order using one pinned source view."""
     load = getattr(context.source_view, "get_native_text_sources", None)
-    if load is None:
-        return tuple(open_admitted_native_text(context, item) for item in evidence_ref_ids)
+    records = _open_admitted_native_text_records(context, evidence_ref_ids, load=load)
+    return tuple(opened for opened, _ in records)
 
-    results = [_unavailable() for _ in evidence_ref_ids]
+
+def _open_admitted_native_text_records(
+    context: NativeTextSourceAccessContext,
+    evidence_ref_ids: Sequence[str],
+    *,
+    load: Callable[
+        [Sequence[tuple[str, str, str]]], Sequence[StoredNativeTextSource | None]
+    ] | None,
+) -> tuple[tuple[NativeTextSourceAccessV1, StoredNativeTextSource | None], ...]:
+    if load is None:
+        return tuple(_open_admitted_native_text_record(context, item) for item in evidence_ref_ids)
+
+    results: list[tuple[NativeTextSourceAccessV1, StoredNativeTextSource | None]] = [
+        (_unavailable(), None) for _ in evidence_ref_ids
+    ]
     eligible = []
     for index, evidence_id in enumerate(evidence_ref_ids):
         if not isinstance(evidence_id, str) or not evidence_id.strip():
@@ -1067,7 +1081,8 @@ def open_admitted_native_text_batch(
         raise NativeTextSourceAccessIntegrityError("source record integrity failed") from exc
     verified_bodies: dict[int, tuple[str, str]] = {}
     for (index, evidence), source in zip(eligible, sources, strict=True):
-        results[index] = _verify_opened_source(context, evidence, source, verified_bodies)
+        opened = _verify_opened_source(context, evidence, source, verified_bodies)
+        results[index] = opened, source if opened.status == "available" else None
     return tuple(results)
 
 
