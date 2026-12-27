@@ -86,6 +86,15 @@ def _source_material(
     ):
         raise NativeWorldCopyError("source revision unavailable")
     domain_snapshot = _verified_source_domain(stored.revision, domain_contract)
+    if isinstance(stored, RecordGraphRead):
+        graph = json.loads(stored._payload_json)
+
+        def load_copy_rows() -> dict[str, Any]:
+            return graph
+
+        load_rows = load_copy_rows
+    else:
+        graph = stored.graph_payload
     context = _open_native_text_source_access_from_graph(
         repository, source_space_id, source_revision_id, stored, load_rows,
         domain_snapshot, audience_labels,
@@ -107,10 +116,8 @@ def _source_material(
             else canonical_json(stored.graph_payload)
         )
         check_source(context.parsed, len(payload_json.encode("utf-8")))
-    if isinstance(stored, RecordGraphRead):
-        graph = json.loads(stored._payload_json)
-    else:
-        graph = copy.deepcopy(stored.graph_payload)
+    if not isinstance(stored, RecordGraphRead):
+        graph = copy.deepcopy(graph)
     evidence_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for evidence in graph["evidence"]:
         # Native text admission cannot reproduce opaque external locators.
