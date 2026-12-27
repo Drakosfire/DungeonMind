@@ -19,6 +19,9 @@ from dungeonmind.contracts.vnext.domain import (
 )
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres.database import PostgresDatabase
+from dungeonmind.infrastructure.postgres.record_initialization import (
+    PostgresRecordGenesisRepository,
+)
 from dungeonmind.infrastructure.postgres.vnext_knowledge import (
     PostgresKnowledgeRevisionRepository,
 )
@@ -27,8 +30,15 @@ pytestmark = pytest.mark.integration
 NOW = datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
 
 
-def _repo(database_url: str, **kwargs) -> PostgresKnowledgeRevisionRepository:
-    return PostgresKnowledgeRevisionRepository(PostgresDatabase(database_url), **kwargs)
+@pytest.fixture(params=[PostgresKnowledgeRevisionRepository, PostgresRecordGenesisRepository])
+def repo_type(request):
+    return request.param
+
+
+def _repo(
+    database_url: str, repo_type=PostgresKnowledgeRevisionRepository, **kwargs,
+) -> PostgresKnowledgeRevisionRepository:
+    return repo_type(PostgresDatabase(database_url), **kwargs)
 
 
 def _domain() -> DomainContractDescriptor:
@@ -107,7 +117,7 @@ def _assert_empty_genesis(database_url: str, receipt) -> None:
 
 
 def test_same_key_concurrent_replay_returns_one_space_and_one_genesis(
-    migrated_database: str, pg
+    migrated_database: str, pg, repo_type
 ) -> None:
     del pg
     workers = 8
@@ -115,7 +125,8 @@ def test_same_key_concurrent_replay_returns_one_space_and_one_genesis(
 
     def provision(_index: int):
         barrier.wait(timeout=10)
-        return _create(migrated_database, "allocation:pg-concurrent-same-key")
+        return _create(migrated_database, "allocation:pg-concurrent-same-key",
+                       repo=_repo(migrated_database, repo_type))
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         receipts = list(pool.map(provision, range(workers)))
@@ -168,7 +179,7 @@ def test_same_key_changed_semantics_conflicts_without_second_space(
 
 
 def test_existing_space_collision_retries_without_aliasing(
-    migrated_database: str, pg, monkeypatch
+    migrated_database: str, pg, monkeypatch, repo_type
 ) -> None:
     del pg
     existing_id = "space:dm:pg-occupied"
@@ -186,7 +197,10 @@ def test_existing_space_collision_retries_without_aliasing(
         lambda: next(candidates),
     )
 
-    provisioned = _create(migrated_database, "allocation:pg-after-collision")
+    provisioned = _create(
+        migrated_database, "allocation:pg-after-collision",
+        repo=_repo(migrated_database, repo_type),
+    )
 
     assert provisioned.space_id == "space:dm:pg-fresh"
     assert _repo(migrated_database).get_publication_receipt(
@@ -201,7 +215,7 @@ def test_existing_space_collision_retries_without_aliasing(
 
 
 def test_failure_inside_transaction_leaves_no_allocation_or_genesis(
-    migrated_database: str, pg, monkeypatch
+    migrated_database: str, pg, monkeypatch, repo_type
 ) -> None:
     del pg
     def fail_after_publication_receipt() -> None:
@@ -211,7 +225,7 @@ def test_failure_inside_transaction_leaves_no_allocation_or_genesis(
         "dungeonmind.application.vnext.space_provisioning._new_space_id",
         lambda: "space:dm:pg-rollback",
     )
-    repo = _repo(migrated_database, after_receipt_insert=fail_after_publication_receipt)
+    repo = _repo(migrated_database, repo_type, after_receipt_insert=fail_after_publication_receipt)
 
     with pytest.raises(RuntimeError, match="injected rollback"):
         _create(migrated_database, "allocation:pg-rollback", repo=repo)
@@ -254,7 +268,7 @@ def test_repository_recomputes_request_digest_before_any_mutation(
 
 
 def test_post_commit_response_loss_retry_recovers_same_durable_space(
-    migrated_database: str, pg, monkeypatch
+    migrated_database: str, pg, monkeypatch, repo_type
 ) -> None:
     del pg
     calls = 0
@@ -270,7 +284,7 @@ def test_post_commit_response_loss_retry_recovers_same_durable_space(
         "dungeonmind.application.vnext.space_provisioning._new_space_id",
         lambda: next(candidates),
     )
-    repo = _repo(migrated_database, after_space_provisioning_commit=lose_response_once)
+    repo = _repo(migrated_database, repo_type, after_space_provisioning_commit=lose_response_once)
 
     with pytest.raises(RuntimeError, match="response loss"):
         _create(migrated_database, "allocation:pg-response-loss", repo=repo)
@@ -281,3 +295,22 @@ def test_post_commit_response_loss_retry_recovers_same_durable_space(
         migrated_database, "allocation:pg-response-loss", recovered.space_id
     ) == (1, 1, 1, 1, 1, 1)
     _assert_empty_genesis(migrated_database, recovered)
+
+
+def test_record_allocator_refuses_legacy_replay_without_creating_other_space(
+    migrated_database: str, pg
+) -> None:
+    del pg
+    key = "allocation:pg-existing-snapshot"
+    first = _create(migrated_database, key)
+
+    with pytest.raises(PersistenceIntegrityError, match="requires new record storage"):
+        _create(
+            migrated_database, key, repo=_repo(migrated_database, PostgresRecordGenesisRepository)
+        )
+
+    assert _create(migrated_database, key) == first
+    with PostgresDatabase(migrated_database).connect() as conn:
+        assert conn.execute(
+            "SELECT space_id, record_backed FROM dungeonmind.knowledge_graph_storage"
+        ).fetchall() == [dict(space_id=first.space_id, record_backed=False)]

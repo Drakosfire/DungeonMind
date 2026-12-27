@@ -334,24 +334,13 @@ class PostgresKnowledgeRevisionRepository:
                     raise KnowledgeSpaceProvisioningConflictError(
                         allocation_id=allocation_id
                     )
+                self._validate_provisioning_replay(conn, existing.space_id)
                 return existing
 
-            inserted_space = conn.execute(
-                sql.SQL(
-                    """
-                    INSERT INTO {}.knowledge_spaces (space_id, created_at)
-                    VALUES (%s, %s)
-                    ON CONFLICT (space_id) DO NOTHING
-                    RETURNING space_id
-                    """
-                ).format(sql.Identifier(SCHEMA)),
-                (space_id, command.created_at),
-            ).fetchone()
-            if inserted_space is None:
-                raise _KnowledgeSpaceIdCollisionError
+            self._insert_allocated_space(conn, command)
 
             def insert_revision(value: StoredKnowledgeRevision) -> None:
-                _insert_revision(conn, value)
+                self._insert_provisioning_revision(conn, value)
                 if self._after_revision_insert is not None:
                     self._after_revision_insert()
 
@@ -389,6 +378,31 @@ class PostgresKnowledgeRevisionRepository:
         if self._after_space_provisioning_commit is not None:
             self._after_space_provisioning_commit()
         return provisioning
+
+    def _validate_provisioning_replay(self, conn: Connection[Any], space_id: str) -> None:
+        """Allow replay of any stored allocation receipt by default."""
+
+    def _insert_allocated_space(
+        self, conn: Connection[Any], command: PublishKnowledgeRevisionCommand
+    ) -> None:
+        inserted_space = conn.execute(
+            sql.SQL(
+                """
+                INSERT INTO {}.knowledge_spaces (space_id, created_at)
+                VALUES (%s, %s)
+                ON CONFLICT (space_id) DO NOTHING
+                RETURNING space_id
+                """
+            ).format(sql.Identifier(SCHEMA)),
+            (command.space_id, command.created_at),
+        ).fetchone()
+        if inserted_space is None:
+            raise _KnowledgeSpaceIdCollisionError
+
+    def _insert_provisioning_revision(
+        self, conn: Connection[Any], stored: StoredKnowledgeRevision
+    ) -> None:
+        _insert_revision(conn, stored)
 
     def get_space_provisioning_receipt(
         self, allocation_id: str

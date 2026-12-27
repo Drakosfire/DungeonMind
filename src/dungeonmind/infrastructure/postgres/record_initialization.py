@@ -1,5 +1,7 @@
 """Create the canonical empty native revision in a new record-backed space."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from psycopg import Connection
@@ -24,19 +26,29 @@ from .vnext_knowledge import (
 )
 
 
-def _register(conn: Connection[Any], command: PublishKnowledgeRevisionCommand) -> None:
-    space = command.space_id
+@contextmanager
+def _record_genesis_registration(conn: Connection[Any], space_id: str) -> Iterator[None]:
     key = "dungeonmind.record_genesis_key"
     previous = conn.execute("SELECT current_setting(%s, true) AS value", (key,)).fetchone()
-    conn.execute("SELECT set_config(%s, %s, true)", (key, sha256_text(space)))
-    _lock_space(conn, space, created_at=command.created_at)
+    conn.execute("SELECT set_config(%s, %s, true)", (key, sha256_text(space_id)))
+    # Failure exits the enclosing transaction, which restores the local setting.
+    yield
     conn.execute("SELECT set_config(%s, %s, true)", (key, previous["value"] or ""))
+
+
+def _require_record_storage(conn: Connection[Any], space_id: str) -> None:
     if not conn.execute(
         """SELECT 1 FROM dungeonmind.knowledge_graph_storage
            WHERE space_id=%s AND record_backed""",
-        (space,),
+        (space_id,),
     ).fetchone():
         raise PersistenceIntegrityError("record initialization requires new record storage")
+
+
+def _register(conn: Connection[Any], command: PublishKnowledgeRevisionCommand) -> None:
+    with _record_genesis_registration(conn, command.space_id):
+        _lock_space(conn, command.space_id, created_at=command.created_at)
+    _require_record_storage(conn, command.space_id)
 
 
 def _insert_initial_header(conn: Connection[Any], stored: StoredKnowledgeRevision) -> None:
@@ -64,7 +76,22 @@ def _insert_initial_header(conn: Connection[Any], stored: StoredKnowledgeRevisio
 
 
 class PostgresRecordGenesisRepository(PostgresKnowledgeRevisionRepository):
-    """Use only with initialize_empty_knowledge_space after authorizing the reservation."""
+    """Initialize empty record storage by reservation or idempotent allocation."""
+
+    def _validate_provisioning_replay(self, conn: Connection[Any], space_id: str) -> None:
+        _require_record_storage(conn, space_id)
+
+    def _insert_allocated_space(
+        self, conn: Connection[Any], command: PublishKnowledgeRevisionCommand
+    ) -> None:
+        with _record_genesis_registration(conn, command.space_id):
+            super()._insert_allocated_space(conn, command)
+        _require_record_storage(conn, command.space_id)
+
+    def _insert_provisioning_revision(
+        self, conn: Connection[Any], stored: StoredKnowledgeRevision
+    ) -> None:
+        _insert_initial_header(conn, stored)
 
     def publish_publication(
         self, command: PublishKnowledgeRevisionCommand, publication_id: str
