@@ -15,7 +15,7 @@ from ...contracts.vnext.native_source import (
 )
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
-from .record_admission import RecordAdmissionSelection, _verify_selection
+from .record_admission import RecordAdmissionSelection, _VerifiedAdmission, _verify_selection
 from .record_append import RecordTransition, _header, _verify_transition
 from .record_converted_passage import (
     ConvertedExtensionSelection,
@@ -138,7 +138,9 @@ def _verified_extension_passage(
     withdrawn_receipt: NativeSourceAdmissionReceiptV1
     | NativeSourceAdmissionReceiptV2
     | None = None,
+    verified_root: _VerifiedAdmission | None = None,
 ) -> _VerifiedExtension | ConvertedPassage:
+    """Resolve the extension after authorization. Any root proof is from this transaction."""
     space = pin.space_id
     selected = _retained_metadata(conn, space, pin.revision_id)
     if selected is None:
@@ -195,9 +197,17 @@ def _verified_extension_passage(
     if isinstance(withdrawn_receipt, NativeSourceAdmissionReceiptV1):
         receipt = _verified_passage(conn, original, withdrawn_receipt=withdrawn_receipt).receipt
     else:
-        verified = _verify_selection(
-            conn, original, withdrawn_receipt=withdrawn_receipt, retained_context=(at, metadata)
-        )
+        if (
+            verified_root is not None
+            and verified_root.selection == original
+            and withdrawn_receipt
+            == (verified_root.receipt if verified_root.source.receipt is None else None)
+        ):
+            verified = verified_root
+        else:
+            verified = _verify_selection(
+                conn, original, withdrawn_receipt=withdrawn_receipt, retained_context=(at, metadata)
+            )
         if verified is None and withdrawn_receipt is not None:
             raise PersistenceIntegrityError("wrong extension admission journal")
         receipt = (
