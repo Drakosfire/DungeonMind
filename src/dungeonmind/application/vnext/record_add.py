@@ -74,6 +74,8 @@ class RecordAdd:
     bindings: tuple[ProspectiveResultBinding, ...]
     # Collection, durable ID and canonical body. No inherited records.
     rows: tuple[tuple[str, str, str], ...]
+    parent: KnowledgeRevision | RecordRevision
+    dependencies: AddDependencies
 
 
 def _lookup(contribution: _Contribution, revision_id: str, publication_id: str) -> AddLookup:
@@ -230,4 +232,4 @@ def plan_record_add(
         opened=len(opened),
         closed=0,
     )
-    return RecordAdd(revision, resolved.committed_result_bindings, rows)
+    return RecordAdd(revision, resolved.committed_result_bindings, rows, parent, matches)

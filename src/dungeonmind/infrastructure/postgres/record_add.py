@@ -124,7 +124,8 @@ def _dependencies(
         raise PermissionError("dependent edit must cite exactly the selected document passages")
 
     evidence = []
-    for key, body in _matches(conn, lookup, step, "evidence", lookup.evidence_ids).items():
+    bodies = _matches(conn, lookup, step, "evidence", lookup.evidence_ids)
+    for key, body in sorted(bodies.items()):
         if isinstance(source, ConvertedPassage):
             if (
                 key != source.intent.evidence_ref_id
@@ -357,31 +358,33 @@ class RecordAddCommand:
         RecordLinkAdmission | RecordConnectedAdmission | RecordTargetAdmission | None
     ) = None
 
-    def _authorized_contribution(self, conn: Connection[Any]) -> _Contribution:
-        contribution = self.contribution.model_copy(deep=True)
+    def _check_access(self, conn: Connection[Any], contribution: _Contribution) -> None:
         if self.authorize(conn, contribution.model_copy(deep=True)) is not True:
             raise PermissionError("record creation denied")
+
+    def _authorized_contribution(self, conn: Connection[Any]) -> _Contribution:
+        contribution = self.contribution.model_copy(deep=True)
+        self._check_access(conn, contribution)
         return contribution
 
-    def _plan(self, conn: Connection[Any]) -> RecordAdd:
-        contribution = self._authorized_contribution(conn)
-        source = _edit_source(
+    def _checked_source(self, conn: Connection[Any], space: str) -> _Verified:
+        return _edit_source(
             conn,
-            contribution.space_id,
+            space,
             self.publication.expected_parent_revision_id,
             self.source,
             self.source_intent,
             publication_id=self.publication_id,
         )
+
+    def _plan(self, conn: Connection[Any]) -> RecordAdd:
+        contribution = self._authorized_contribution(conn)
+        source = self._checked_source(conn, contribution.space_id)
         return self._plan_against(conn, contribution, source)
 
-    def _plan_against(
-        self,
-        conn: Connection[Any],
-        contribution: _Contribution,
-        source: _Verified,
-    ) -> RecordAdd:
-        space = contribution.space_id
+    def _dependency_parent(
+        self, conn: Connection[Any], space: str, source: _Verified
+    ) -> tuple[KnowledgeRevision | RecordRevision, int | None]:
         rid = self.publication.expected_parent_revision_id
         parent, step = _header(conn, space, rid)
         if isinstance(source, (ConvertedPassage, DocumentPassageIntent, PdfPassageIntent)):
@@ -409,6 +412,15 @@ class RecordAddCommand:
         if head is None:
             raise PersistenceIntegrityError("missing publication head")
         historical = None if head.head_revision_id == rid else step
+        return parent, historical
+
+    def _plan_against(
+        self,
+        conn: Connection[Any],
+        contribution: _Contribution,
+        source: _Verified,
+    ) -> RecordAdd:
+        parent, historical = self._dependency_parent(conn, contribution.space_id, source)
         return plan_record_add(
             parent=parent,
             prospective_contribution=contribution,
@@ -431,6 +443,42 @@ class RecordAddCommand:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             plan = self._plan(conn)
             return RecordPublicationIntent.from_plan(self.publication_id, plan.revision)
+
+    def prepare_with_readback(
+        self, database: PostgresDatabase
+    ) -> tuple[RecordPublicationIntent, Callable[[], KnowledgeProspectivePublicationResult | None]]:
+        """Prepare an exact append and bind an independent result read to that plan."""
+        with database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            contribution = self._authorized_contribution(conn)
+            source = self._checked_source(conn, contribution.space_id)
+            plan = self._plan_against(conn, contribution, source)
+            intent = RecordPublicationIntent.from_plan(self.publication_id, plan.revision)
+            expected = _result(plan, self.publication_id)
+            parent, dependencies = plan.parent, plan.dependencies
+
+        def check(conn: Connection[Any]) -> None:
+            self._check_access(conn, contribution)
+            source = self._checked_source(conn, intent.space_id)
+            current, step = self._dependency_parent(conn, intent.space_id, source)
+            # The immutable plan is usable only with the same parent and inputs.
+            # Access and source authority are checked anew on the reader's snapshot.
+            if current != parent or (
+                _dependencies(conn, dependencies.lookup, source, step, self.source) != dependencies
+            ):
+                raise PersistenceIntegrityError("record readback dependencies differ from plan")
+
+        def verify(
+            conn: Connection[Any], stored: RecordTransition
+        ) -> KnowledgeProspectivePublicationResult:
+            return _verify_result(conn, intent, stored, expected).model_copy(deep=True)
+
+        def read() -> KnowledgeProspectivePublicationResult | None:
+            return read_record_append(
+                database, intent=intent, check_access=check, verify_companion=verify
+            )
+
+        return intent, read
 
     def dispatch(self, database: PostgresDatabase, intent: RecordPublicationIntent) -> None:
         plan: RecordAdd | None = None

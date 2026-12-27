@@ -129,6 +129,47 @@ def test_verified_person_followup_and_exact_recovery(admitted, monkeypatch):
         )
 
 
+def test_prepared_readback_checks_the_receipt_without_rebuilding_the_change(admitted, monkeypatch):
+    db, receipt, make = admitted
+    allow = True
+
+    def authorize(_conn, _contribution):
+        return allow
+
+    parent = receipt.publication_receipt.published_revision_id
+    command = replace(make("person", parent), authorize=authorize)
+    intent, readback = command.prepare_with_readback(db)
+    command.dispatch(db, intent)
+    saved = command.read(db, intent)
+    assert saved is not None
+
+    # The prepared proof remains tied to its exact child after a descendant.
+    target = next(r.durable_id for r in saved.results if r.result_kind == "entity")
+    follow = make("link", saved.published_revision_id, target)
+    follow.dispatch(db, follow.prepare(db))
+
+    def unexpected_plan(*args, **kwargs):
+        pytest.fail("readback rebuilt the change")
+
+    monkeypatch.setattr(adapter, "plan_record_add", unexpected_plan)
+    result = readback()
+    assert result is not None and result == saved
+    result.results.clear()
+    assert readback() == saved
+    allow = False
+    with pytest.raises(PermissionError, match="creation denied"):
+        readback()
+    allow = True
+
+    PostgresNativeSourceEvidenceRepository(db).withdraw_native_source(
+        space_id=SPACE,
+        source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    with pytest.raises(PermissionError, match="unavailable"):
+        readback()
+
+
 def test_withdrawal_or_denial_between_prepare_and_dispatch_prevents_write(admitted):
     db, receipt, make = admitted
     command = make("person", receipt.publication_receipt.published_revision_id)
@@ -158,7 +199,8 @@ def test_source_must_prove_the_actual_evidence_and_result_binding(admitted):
     with pytest.raises(PersistenceIntegrityError, match="verified source"):
         make("other", parent, ref="ev:lab").prepare(db)
     command = make("person", parent)
-    pin = command.prepare(db)
+    pin, readback = command.prepare_with_readback(db)
+    assert readback() is None
     command.dispatch(db, pin)
     with pytest.raises(PermissionError):
         replace(command, authorize=lambda *_: False).read(db, pin)
@@ -176,6 +218,8 @@ def test_source_must_prove_the_actual_evidence_and_result_binding(admitted):
         )
     with pytest.raises(PersistenceIntegrityError, match="prospective result"):
         command.read(db, pin)
+    with pytest.raises(PersistenceIntegrityError, match="prospective result"):
+        readback()
 
 
 def test_result_insert_failure_rolls_back_and_retries_once(admitted, monkeypatch):
