@@ -25,7 +25,10 @@ from dungeonmind.infrastructure.postgres import record_world_copy as adapter
 from dungeonmind.infrastructure.postgres.record_copy_link import (
     CopiedRecordLink,
     CopiedRecordLinkSelection,
+    CopiedRecordNode,
+    CopiedRecordNodeSelection,
     read_copied_record_link,
+    read_current_copied_record_node,
 )
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.conftest import record_schema
@@ -202,6 +205,9 @@ def test_read_copied_directed_link_at_retained_revision(record_admitted, monkeyp
     pin = CopiedRecordLinkSelection(
         "guest:scoped-link", copy.space_id, copy.revision_id, source, target, "lab:title",
     )
+    node_pin = CopiedRecordNodeSelection(
+        pin.allocation_id, pin.space_id, pin.revision_id, target, pin.name_predicate,
+    )
     expected = CopiedRecordLink(True, names[source], names[target], frozenset({"lab:reports_to"}))
 
     def forbid_export(*_args, **_kwargs):
@@ -225,6 +231,21 @@ def test_read_copied_directed_link_at_retained_revision(record_admitted, monkeyp
     with pytest.raises(PermissionError, match="allocation differs"):
         read(replace(pin, space_id=prepared_link.space_id))
 
+    def read_node(selection):
+        return read_current_copied_record_node(db, selection=selection, authorize=lambda *_: True)
+
+    node = read_node(node_pin)
+    assert node is not None and node.names == names
+    assert [claim.model_dump(mode="json") for claim in node.claims] == [
+        claim for claim in graph["assertions"]
+        if claim["subject_entity_id"] == target or claim["value"].get("entity_id") == target
+    ]
+    assert read_node(replace(node_pin, node_id="ent:missing")) == CopiedRecordNode({}, ())
+    with pytest.raises(PermissionError, match="access denied"):
+        read_current_copied_record_node(db, selection=node_pin, authorize=lambda *_: False)
+    with pytest.raises(PermissionError, match="allocation differs"):
+        read_node(replace(node_pin, space_id=prepared_link.space_id))
+
     request = _request(space_id=copy.space_id, parent_revision_id=copy.revision_id)
     another = RecordSourceCommand(
         request, link.domain_contract, link.semantic_profile, lambda *_: True,
@@ -233,6 +254,8 @@ def test_read_copied_directed_link_at_retained_revision(record_admitted, monkeyp
     another.dispatch(db, intent)
     assert read(pin) == replace(expected, current=False)
     assert read(replace(pin, revision_id=intent.expected_published_revision_id)) == expected
+    assert read_node(node_pin) is None
+    assert read_node(replace(node_pin, revision_id=intent.expected_published_revision_id)) == node
 
 
 def test_record_copy_recovers_a_partial_source_and_rejects_another_pin(record_seed, monkeypatch):
@@ -317,6 +340,13 @@ def test_reopening_legacy_copy_uses_its_saved_receipt_without_publishing(seed, m
         "ent:alice", "ent:other", "lab:title",
     )
     assert read_copied_record_link(db, selection=selection, authorize=lambda *_: True) is None
+    node_selection = CopiedRecordNodeSelection(
+        selection.allocation_id, selection.space_id, selection.revision_id,
+        selection.source_id, selection.name_predicate,
+    )
+    assert read_current_copied_record_node(
+        db, selection=node_selection, authorize=lambda *_: True,
+    ) is None
     assert adapter.read_native_copy_completion(
         db, space_id=result.space_id, expected_revision_id=result.revision_id,
     )

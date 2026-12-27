@@ -25,6 +25,17 @@ _ALIASES = """
 _INTERVAL = """
     AND space_id=%(space)s AND start_at<=%(event)s AND (end_at IS NULL OR end_at>%(event)s)
 """
+_CURRENT = " AND space_id=%(space)s AND end_at IS NULL"
+
+
+def _current_incident_claims(
+    conn: Connection[Any], space: str, entity: str,
+) -> list[dict[str, Any]]:
+    """Select both directions at the verified tip, with self-loops appearing once."""
+    return conn.execute(
+        _SUBJECT + _CURRENT + " UNION ALL " + _INCOMING + _CURRENT,
+        {"space": space, "entity": entity},
+    ).fetchall()
 
 
 def _entity_candidates(

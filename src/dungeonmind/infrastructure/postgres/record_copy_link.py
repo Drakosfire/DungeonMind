@@ -1,4 +1,4 @@
-"""Read an exact directed pair in an authorized, detached record copy."""
+"""Read scoped display facts in an authorized, detached record copy."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -6,10 +6,16 @@ from typing import Any
 
 from psycopg import Connection
 
+from ...application.vnext.materialization import (
+    NATIVE_AUDIENCE_GRAPH_SCHEMA,
+    NATIVE_VNEXT_GRAPH_SCHEMA,
+)
 from ...application.vnext.record_revision import RecordRevision
+from ...contracts.vnext.domain import Assertion, AssertionV2, EntityRefValue
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import _header
+from .record_entity_history import _current_incident_claims
 from .record_head import _registered_header
 from .record_literal import _subject_strings_at
 from .record_world_copy import _COMPLETE
@@ -34,6 +40,73 @@ class CopiedRecordLink:
     predicates: frozenset[str]
 
 
+@dataclass(frozen=True, slots=True)
+class CopiedRecordNodeSelection:
+    allocation_id: str
+    space_id: str
+    revision_id: str
+    node_id: str
+    name_predicate: str
+
+
+@dataclass(frozen=True, slots=True)
+class CopiedRecordNode:
+    names: dict[str, str]
+    claims: tuple[Assertion | AssertionV2, ...]
+
+
+def read_current_copied_record_node(
+    database: PostgresDatabase,
+    *,
+    selection: CopiedRecordNodeSelection,
+    authorize: Callable[[Connection[Any], CopiedRecordNodeSelection], bool],
+) -> CopiedRecordNode | None:
+    """Read a node and its exact incident claims at the native copy's current tip.
+
+    This reads the detached copy's display rows. The caller must authorize
+    source excerpts separately. A moved or legacy pin delegates to the caller.
+    """
+    pin = selection
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if authorize(conn, pin) is not True:
+            raise PermissionError("copied record node access denied")
+        _require_allocation(conn, pin.allocation_id, pin.space_id)
+        if not _native_copy_pin(conn, pin.space_id, pin.revision_id):
+            return None
+        revision, step = _registered_header(conn, pin.space_id, None)
+        if revision.revision_id != pin.revision_id or not isinstance(revision, RecordRevision):
+            return None
+        _require_copy_completion(conn, pin.space_id, step)
+        model: type[Assertion] | type[AssertionV2]
+        if revision.graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA:
+            model = AssertionV2
+        elif revision.graph_schema == NATIVE_VNEXT_GRAPH_SCHEMA:
+            model = Assertion
+        else:
+            raise PersistenceIntegrityError("unexpected copied record node schema")
+
+        claims: dict[str, Assertion | AssertionV2] = {}
+        endpoints = {pin.node_id}
+        for row in _current_incident_claims(conn, pin.space_id, pin.node_id):
+            claim = model.model_validate(row["body"])
+            target = claim.value.entity_id if isinstance(claim.value, EntityRefValue) else None
+            if (
+                row["record_id"] != claim.assertion_id
+                or claim.assertion_id in claims
+                or pin.node_id not in (claim.subject_entity_id, target)
+            ):
+                raise PersistenceIntegrityError("copied record incident claim differs")
+            claims[claim.assertion_id] = claim
+            endpoints.add(claim.subject_entity_id)
+            if target is not None:
+                endpoints.add(target)
+        names = _names(conn, pin.space_id, step, frozenset(endpoints), pin.name_predicate)
+        if claims and names.keys() != endpoints:
+            raise PersistenceIntegrityError("copied record incident endpoint missing")
+        return CopiedRecordNode(names, tuple(claims[key] for key in sorted(claims)))
+
+
 def read_copied_record_link(
     database: PostgresDatabase,
     *,
@@ -52,18 +125,8 @@ def read_copied_record_link(
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         if authorize(conn, pin) is not True:
             raise PermissionError("copied record link access denied")
-        allocation_key = f"native-world-copy:{pin.allocation_id}"
-        allocation = _read_space_provisioning_receipt(conn, allocation_key)
-        if allocation is None or allocation.space_id != space:
-            raise PermissionError("copied record link allocation differs")
-        row = conn.execute(
-            """SELECT schema_version, retired_payload_sha256 IS NOT NULL AS retired
-               FROM dungeonmind.knowledge_revisions WHERE space_id=%s AND revision_id=%s""",
-            (space, pin.revision_id),
-        ).fetchone()
-        if row is None:
-            raise PersistenceIntegrityError("missing copied record link revision")
-        if row["schema_version"] == "dm_knowledge_revision_v1" or row["retired"]:
+        _require_allocation(conn, pin.allocation_id, space)
+        if not _native_copy_pin(conn, space, pin.revision_id):
             return None
         head, step = _registered_header(conn, space, None)
         current = head.revision_id == pin.revision_id
@@ -72,15 +135,7 @@ def read_copied_record_link(
             revision, step = _header(conn, space, pin.revision_id)
         if not isinstance(revision, RecordRevision):
             raise PersistenceIntegrityError("invalid copied record link revision")
-        if not conn.execute(
-            """SELECT 1 FROM dungeonmind.knowledge_publication_receipts p
-               JOIN dungeonmind.knowledge_head_events e
-                 ON e.space_id=p.space_id AND e.target_revision_id=p.published_revision_id
-               WHERE p.space_id=%s AND p.publication_id=%s
-                 AND e.event_kind='publish' AND e.event_id<=%s""",
-            (space, _COMPLETE, step),
-        ).fetchone():
-            raise PersistenceIntegrityError("copied record link precedes copy completion")
+        _require_copy_completion(conn, space, step)
 
         endpoints = frozenset((pin.source_id, pin.target_id))
         names = _names(conn, space, step, endpoints, pin.name_predicate)
@@ -88,6 +143,35 @@ def read_copied_record_link(
         return CopiedRecordLink(
             current, names.get(pin.source_id), names.get(pin.target_id), predicates,
         )
+
+
+def _require_allocation(conn: Connection[Any], allocation_id: str, space: str) -> None:
+    allocation = _read_space_provisioning_receipt(conn, f"native-world-copy:{allocation_id}")
+    if allocation is None or allocation.space_id != space:
+        raise PermissionError("copied record allocation differs")
+
+
+def _native_copy_pin(conn: Connection[Any], space: str, revision_id: str) -> bool:
+    row = conn.execute(
+        """SELECT schema_version, retired_payload_sha256 IS NOT NULL AS retired
+           FROM dungeonmind.knowledge_revisions WHERE space_id=%s AND revision_id=%s""",
+        (space, revision_id),
+    ).fetchone()
+    if row is None:
+        raise PersistenceIntegrityError("missing copied record revision")
+    return row["schema_version"] != "dm_knowledge_revision_v1" and not row["retired"]
+
+
+def _require_copy_completion(conn: Connection[Any], space: str, step: int) -> None:
+    if not conn.execute(
+        """SELECT 1 FROM dungeonmind.knowledge_publication_receipts p
+           JOIN dungeonmind.knowledge_head_events e
+             ON e.space_id=p.space_id AND e.target_revision_id=p.published_revision_id
+           WHERE p.space_id=%s AND p.publication_id=%s
+             AND e.event_kind='publish' AND e.event_id<=%s""",
+        (space, _COMPLETE, step),
+    ).fetchone():
+        raise PersistenceIntegrityError("record revision precedes copy completion")
 
 
 def _names(
