@@ -25,6 +25,7 @@ from ...contracts.vnext.domain import (
 )
 from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...contracts.vnext.native_source import NativeTextSourceAdmissionV1
+from ...contracts.vnext.publication import KnowledgePublicationReceipt
 from ...domain.canonical import canonical_json, canonical_sha256, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
@@ -76,17 +77,17 @@ def _publish_copy_stage(
     return revision.revision_id
 
 
-def read_record_copy_completion(
+def read_native_copy_completion(
     database: PostgresDatabase, *, space_id: str, expected_revision_id: str,
 ) -> bool:
-    """Verify the historical record completion pinned by a guest's local binding."""
+    """Verify the historical completion pinned by a guest's local binding."""
     with database._revision_snapshot() as conn:
-        return _read_record_completion(
+        return _read_copy_completion(
             conn, space_id, expected_revision_id=expected_revision_id,
         ) == expected_revision_id
 
 
-def _read_record_completion(
+def _read_copy_completion(
     conn: Connection[Any],
     space_id: str,
     *,
@@ -94,9 +95,9 @@ def _read_record_completion(
     binding: str | None = None,
 ) -> str | None:
     row = conn.execute(
-        """SELECT published_revision_id FROM dungeonmind.knowledge_publication_receipts
-           WHERE space_id=%s AND publication_id=%s
-             AND schema_version='dm_knowledge_publication_receipt_v2'""",
+        """SELECT schema_version,published_revision_id
+           FROM dungeonmind.knowledge_publication_receipts
+           WHERE space_id=%s AND publication_id=%s""",
         (space_id, _COMPLETE),
     ).fetchone()
     if row is None:
@@ -104,6 +105,13 @@ def _read_record_completion(
     revision_id = row["published_revision_id"]
     if expected_revision_id is not None and expected_revision_id != revision_id:
         return None
+    if row["schema_version"] == "dm_knowledge_publication_receipt_v1":
+        receipt = _read_receipt(conn, space_id, _COMPLETE)
+        if receipt is None:
+            raise PersistenceIntegrityError("copy completion proof is missing")
+        if binding is not None:
+            _verify_legacy_completion(conn, receipt, binding)
+        return revision_id
     revision, _ = _header(conn, space_id, revision_id)
     if not isinstance(revision, RecordRevision) or len(revision.operation_ids) != 1:
         raise PersistenceIntegrityError("copy completion requires a record publication")
@@ -118,12 +126,12 @@ def _read_record_completion(
     return revision_id
 
 
-def _read_legacy_completion(conn: Connection[Any], space_id: str, binding: str) -> str | None:
-    receipt = _read_receipt(conn, space_id, _COMPLETE)
-    if receipt is None:
-        return None
-    revision_id = receipt.published_revision_id
-    stored = _read_revision(conn, space_id, revision_id, materialize_import=True)
+def _verify_legacy_completion(
+    conn: Connection[Any], receipt: KnowledgePublicationReceipt, binding: str,
+) -> None:
+    stored = _read_revision(
+        conn, receipt.space_id, receipt.published_revision_id, materialize_import=True,
+    )
     if (
         stored is None
         or stored.revision.operation_ids != [f"native-copy-graph:{binding}"]
@@ -133,7 +141,6 @@ def _read_legacy_completion(conn: Connection[Any], space_id: str, binding: str) 
         != receipt.command_sha256
     ):
         raise PersistenceIntegrityError("copy completion binding differs")
-    return revision_id
 
 
 def copy_record_native_world(
@@ -161,9 +168,7 @@ def copy_record_native_world(
         if target == source_space_id:
             raise PersistenceIntegrityError("copy destination equals source")
         with database._revision_snapshot() as conn:
-            complete = _read_record_completion(conn, target, binding=binding)
-            if complete is None:
-                complete = _read_legacy_completion(conn, target, binding)
+            complete = _read_copy_completion(conn, target, binding=binding)
         if complete is not None:
             return NativeWorldCopyResult(
                 target, complete, source_space_id, source_revision_id, binding,
@@ -204,7 +209,7 @@ def copy_record_native_world(
         check_access=check_access,
     )
     with database._revision_snapshot() as conn:
-        complete = _read_record_completion(conn, target, binding=binding)
+        complete = _read_copy_completion(conn, target, binding=binding)
     if complete is not None:
         return NativeWorldCopyResult(
             target, complete, source_space_id, source_revision_id, binding,
@@ -253,6 +258,6 @@ def copy_record_native_world(
         rows=rows,
         check_access=check_access,
     )
-    if not read_record_copy_completion(database, space_id=target, expected_revision_id=complete):
+    if not read_native_copy_completion(database, space_id=target, expected_revision_id=complete):
         raise PersistenceIntegrityError("copy completion readback is unavailable")
     return NativeWorldCopyResult(target, complete, source_space_id, source_revision_id, binding)

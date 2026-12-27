@@ -59,10 +59,10 @@ def test_record_copy_preserves_entities_and_remaps_evidence(admitted):
         domain_contract=command.domain_contract,
     )
     assert all(open_admitted_native_text(context, ref).status == "available" for ref in copied_refs)
-    assert adapter.read_record_copy_completion(
+    assert adapter.read_native_copy_completion(
         db, space_id=first.space_id, expected_revision_id=first.revision_id,
     )
-    assert not adapter.read_record_copy_completion(
+    assert not adapter.read_native_copy_completion(
         db, space_id=first.space_id, expected_revision_id=pin,
     )
     assert repo.get_head(params["source_space_id"]).head_revision_id == pin
@@ -101,7 +101,7 @@ def test_record_copy_recovers_a_partial_source_and_rejects_another_pin(seed, mon
 
     repo = PostgresNativeSourceEvidenceRepository(db)
     reserved = repo.get_space_provisioning_receipt("native-world-copy:" + params["operation_id"])
-    assert not adapter.read_record_copy_completion(
+    assert not adapter.read_native_copy_completion(
         db, space_id=reserved.space_id,
         expected_revision_id=reserved.publication_receipt.published_revision_id,
     )
@@ -128,12 +128,12 @@ def test_empty_copy_has_a_completion_and_can_recover_after_lost_reply(seed, monk
         raise RuntimeError("lost final reply")
 
     with monkeypatch.context() as scoped:
-        scoped.setattr(adapter, "read_record_copy_completion", lose_response)
+        scoped.setattr(adapter, "read_native_copy_completion", lose_response)
         with pytest.raises(RuntimeError, match="lost final reply"):
             adapter.copy_record_native_world(db, **params)
     result = adapter.copy_record_native_world(db, **params)
     assert repo.get_head(result.space_id).head_revision_id == result.revision_id
-    assert adapter.read_record_copy_completion(
+    assert adapter.read_native_copy_completion(
         db, space_id=result.space_id, expected_revision_id=result.revision_id,
     )
     with pytest.raises(PersistenceIntegrityError, match="binding"):
@@ -154,6 +154,9 @@ def test_reopening_legacy_copy_uses_its_saved_receipt_without_publishing(seed, m
     )
     result = copy_native_world(repository=repo, **params)
     events = repo.head_events(result.space_id)
+    assert adapter.read_native_copy_completion(
+        db, space_id=result.space_id, expected_revision_id=result.revision_id,
+    )
 
     def unexpected_write(*_args, **_kwargs):
         pytest.fail("reopening a saved guest must not publish")
