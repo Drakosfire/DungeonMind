@@ -44,6 +44,8 @@ def test_backfill_and_snapshot_world_removal_preserve_other_spaces(pg, monkeypat
         release = _migration(conn, monkeypatch, "0041_record_world_release")
         transition = _migration(conn, monkeypatch, "0051_record_storage")
         genesis = _migration(conn, monkeypatch, "0052_record_genesis")
+        retirement = _migration(conn, monkeypatch, "0053_direct_record_retirement")
+        retirement["downgrade"]()
         genesis["downgrade"]()
         transition["downgrade"]()
         release["downgrade"]()
@@ -61,6 +63,7 @@ def test_backfill_and_snapshot_world_removal_preserve_other_spaces(pg, monkeypat
         release["upgrade"]()
         transition["upgrade"]()
         genesis["upgrade"]()
+        retirement["upgrade"]()
         assert _registrations(conn) == [_snapshot(s) for s in sorted([SPACE, "other"])]
     host = Host(pg)
     preview = host.api.preview(request=host.request())
@@ -101,6 +104,7 @@ def test_active_or_missing_registration_blocks_legacy_removal_and_downgrade(pg, 
     with pg.database.connect() as conn, conn.transaction(force_rollback=True):
         migration = _migration(conn, monkeypatch)
         transition = _migration(conn, monkeypatch, "0051_record_storage")
+        _migration(conn, monkeypatch, "0053_direct_record_retirement")["downgrade"]()
         transition["downgrade"]()
         conn.execute("INSERT INTO dungeonmind.knowledge_spaces VALUES ('test', now())")
         switch = "UPDATE dungeonmind.knowledge_graph_storage SET record_backed=true"

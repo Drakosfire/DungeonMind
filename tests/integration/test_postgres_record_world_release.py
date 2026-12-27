@@ -27,6 +27,8 @@ def empty(copy_db):
 
 def test_explicit_permission_required_even_for_space_deleter(empty):
     with empty.connect() as conn, conn.transaction(force_rollback=True):
+        conn.execute("""ALTER TABLE dungeonmind.knowledge_graph_storage
+            ADD CHECK (record_backed)""")
         role = sql.Identifier("release_" + uuid4().hex)
         conn.execute(
             sql.SQL("""
@@ -49,7 +51,6 @@ def test_explicit_permission_required_even_for_space_deleter(empty):
         )
         with pytest.raises(errors.InsufficientPrivilege), conn.transaction():
             conn.execute("DELETE FROM dungeonmind.knowledge_graph_storage")
-        conn.execute(RELEASE, (SPACE,))
         conn.execute("DELETE FROM dungeonmind.knowledge_spaces")
         conn.execute("RESET ROLE")
         _insert(conn, SPACE, True)
@@ -57,15 +58,22 @@ def test_explicit_permission_required_even_for_space_deleter(empty):
         assert _state(conn, SPACE) == {"live": False, "retired": True, "claim": True}
 
 
-@pytest.mark.parametrize("remove_space", [False, True])
-def test_commit_without_retirement_rolls_back_the_release(empty, remove_space):
+def test_compatible_release_check_keeps_the_registration(empty):
+    with empty.transaction() as conn:
+        conn.execute(RELEASE, (SPACE,))
+    with empty.transaction() as conn:
+        assert conn.execute(
+            "SELECT record_backed FROM dungeonmind.knowledge_graph_storage"
+        ).fetchall() == [{"record_backed": True}]
+        assert _state(conn, SPACE) == {"live": True, "retired": False, "claim": False}
+
+
+def test_commit_without_retirement_rolls_back_the_release(empty):
     with (
         pytest.raises(errors.RaiseException, match="incomplete permanent"),
         empty.connect() as conn,
     ):
-        conn.execute(RELEASE, (SPACE,))
-        if remove_space:
-            conn.execute("DELETE FROM dungeonmind.knowledge_spaces")
+        conn.execute("DELETE FROM dungeonmind.knowledge_spaces")
     with empty.transaction() as conn:
         assert conn.execute(
             "SELECT record_backed FROM dungeonmind.knowledge_graph_storage"
@@ -93,12 +101,14 @@ def test_release_refuses_disabled_guard_and_downgrade_preserves_ledger(empty, mo
                 DISABLE TRIGGER require_world_retirement""")
             with pytest.raises(errors.RaiseException, match="missing World"), conn.transaction():
                 conn.execute(RELEASE, (SPACE,))
+            with pytest.raises(errors.RaiseException, match="missing World"), conn.transaction():
+                conn.execute("DELETE FROM dungeonmind.knowledge_spaces")
         conn.execute(RELEASE, (SPACE,))
         conn.execute("DELETE FROM dungeonmind.knowledge_spaces")
         _insert(conn, SPACE, True)
     with empty.transaction() as conn:
         before = _state(conn, SPACE)
-        migration = _migration(conn, monkeypatch, "0041_record_world_release")
+        migration = _migration(conn, monkeypatch, "0053_direct_record_retirement")
         migration["downgrade"]()
         assert _state(conn, SPACE) == before
         migration["upgrade"]()
