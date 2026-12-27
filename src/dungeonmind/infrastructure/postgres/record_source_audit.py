@@ -172,7 +172,7 @@ def audit_record_publication(
     if not isinstance(child, RecordRevision):
         raise PersistenceIntegrityError("record source audit requires a record child")
     intent = RecordPublicationIntent.from_plan(publication_id, child)
-    transition = _verify_transition(conn, intent)
+    transition = _verify_transition(conn, intent, verified_header=(child, step))
     if transition is None or transition.revision != child:
         raise PersistenceIntegrityError("inconsistent record source transition")
     from .record_world_copy import _audit_copy_transition

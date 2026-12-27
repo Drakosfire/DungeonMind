@@ -199,7 +199,7 @@ def _verified_extension_passage(
             raise PersistenceIntegrityError("wrong extension admission journal")
         receipt = _verified_passage(conn, original).receipt if verified is None else verified[1]
     intent = RecordPublicationIntent.from_plan(pin.extension_id, child)
-    transition = _verify_transition(conn, intent)
+    transition = _verify_transition(conn, intent, verified_header=(child, introduced))
     if transition is None or transition.revision != child:
         raise PersistenceIntegrityError("inconsistent extension publication")
     extension = _audit_extension(conn, intent, transition, introduced, row)
