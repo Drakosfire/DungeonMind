@@ -129,6 +129,24 @@ def test_verified_person_followup_and_exact_recovery(admitted, monkeypatch):
         )
 
 
+def test_fresh_dispatch_reuses_the_locked_append_parent(admitted, monkeypatch):
+    db, receipt, make = admitted
+    command = make("person", receipt.publication_receipt.published_revision_id)
+    intent = command.prepare(db)
+
+    def reload(*_args):
+        pytest.fail("locked planner reloaded the parent already checked by append")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(adapter.RecordAddCommand, "_dependency_parent", reload)
+        command.dispatch(db, intent)
+
+    saved = command.read(db, intent)
+    assert saved is not None
+    command.dispatch(db, intent)
+    assert command.read(db, intent) == saved
+
+
 def test_prepared_readback_checks_the_receipt_without_rebuilding_the_change(admitted, monkeypatch):
     db, receipt, make = admitted
     allow = True

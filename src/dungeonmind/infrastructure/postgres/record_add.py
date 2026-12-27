@@ -387,6 +387,16 @@ class RecordAddCommand:
     ) -> tuple[KnowledgeRevision | RecordRevision, int | None]:
         rid = self.publication.expected_parent_revision_id
         parent, step = _header(conn, space, rid)
+        self._check_dependency_parent(parent, source)
+        head = _read_head(conn, space)
+        if head is None:
+            raise PersistenceIntegrityError("missing publication head")
+        historical = None if head.head_revision_id == rid else step
+        return parent, historical
+
+    def _check_dependency_parent(
+        self, parent: KnowledgeRevision | RecordRevision, source: _Verified
+    ) -> None:
         if isinstance(source, (ConvertedPassage, DocumentPassageIntent, PdfPassageIntent)):
             proof = (
                 source
@@ -408,19 +418,20 @@ class RecordAddCommand:
             or parent.header_sha256 != self.expected_parent_header_sha256
         ):
             raise PersistenceIntegrityError("reviewed record parent header mismatch")
-        head = _read_head(conn, space)
-        if head is None:
-            raise PersistenceIntegrityError("missing publication head")
-        historical = None if head.head_revision_id == rid else step
-        return parent, historical
 
     def _plan_against(
         self,
         conn: Connection[Any],
         contribution: _Contribution,
         source: _Verified,
+        *,
+        locked_parent: KnowledgeRevision | RecordRevision | None = None,
     ) -> RecordAdd:
-        parent, historical = self._dependency_parent(conn, contribution.space_id, source)
+        if locked_parent is None:
+            parent, historical = self._dependency_parent(conn, contribution.space_id, source)
+        else:
+            self._check_dependency_parent(locked_parent, source)
+            parent, historical = locked_parent, None
         return plan_record_add(
             parent=parent,
             prospective_contribution=contribution,
@@ -432,11 +443,9 @@ class RecordAddCommand:
             read=lambda lookup: _dependencies(conn, lookup, source, historical, self.source),
         )
 
-    def _pinned_plan(self, conn: Connection[Any], intent: RecordPublicationIntent) -> RecordAdd:
-        plan = self._plan(conn)
+    def _check_intent(self, plan: RecordAdd, intent: RecordPublicationIntent) -> None:
         if RecordPublicationIntent.from_plan(self.publication_id, plan.revision) != intent:
             raise PersistenceIntegrityError("record creation differs from prepared intent")
-        return plan
 
     def prepare(self, database: PostgresDatabase) -> RecordPublicationIntent:
         with database.transaction() as conn:
@@ -481,17 +490,35 @@ class RecordAddCommand:
         return intent, read
 
     def dispatch(self, database: PostgresDatabase, intent: RecordPublicationIntent) -> None:
-        plan: RecordAdd | None = None
+        if (intent.space_id, intent.publication_id) != (
+            self.contribution.space_id, self.publication_id
+        ):
+            raise PersistenceIntegrityError("record creation differs from prepared intent")
+        authorized: tuple[_Contribution, _Verified] | None = None
+        planned_new_child = False
 
         def check(conn: Connection[Any]) -> None:
-            nonlocal plan
-            plan = self._pinned_plan(conn, intent)
+            nonlocal authorized
+            contribution = self._authorized_contribution(conn)
+            authorized = contribution, self._checked_source(conn, contribution.space_id)
+
+        def build(
+            conn: Connection[Any],
+            parent: KnowledgeRevision | RecordRevision | None = None,
+        ) -> RecordAdd:
+            if authorized is None:
+                raise PersistenceIntegrityError("missing authorized creation inputs")
+            contribution, source = authorized
+            plan = self._plan_against(conn, contribution, source, locked_parent=parent)
+            self._check_intent(plan, intent)
+            return plan
 
         def locked(
             conn: Connection[Any], parent: KnowledgeRevision | RecordRevision
         ) -> RecordAppend:
-            if plan is None or parent.revision_id != plan.revision.parent_revision_id:
-                raise PersistenceIntegrityError("record creation parent drift")
+            nonlocal planned_new_child
+            plan = build(conn, parent)
+            planned_new_child = True
             if self.link_admission is not None:
                 self.link_admission.check_locked(
                     conn, plan, self.domain_contract, self.semantic_profile
@@ -501,12 +528,19 @@ class RecordAddCommand:
                 plan.revision, plan.rows, lambda c, _: _insert_prospective_result(c, result)
             )
 
+        def verify_locked(conn: Connection[Any], _stored: RecordTransition) -> None:
+            # A replay may target a historical parent. Check its original
+            # dependencies and exact intent without granting a new append.
+            if not planned_new_child:
+                build(conn)
+
         commit_record_append(
             database,
             intent=intent,
             expected_parent_revision_id=self.publication.expected_parent_revision_id,
             check_access=check,
             plan_locked=locked,
+            verify_locked_transition=verify_locked,
         )
 
     def read(
@@ -516,7 +550,9 @@ class RecordAddCommand:
 
         def check(conn: Connection[Any]) -> None:
             nonlocal expected
-            expected = _result(self._pinned_plan(conn, intent), self.publication_id)
+            plan = self._plan(conn)
+            self._check_intent(plan, intent)
+            expected = _result(plan, self.publication_id)
 
         def verify(
             conn: Connection[Any], stored: RecordTransition
