@@ -235,11 +235,13 @@ def commit_record_append(
     expected_parent_revision_id: str,
     plan_locked: Callable[[Connection[Any], KnowledgeRevision | RecordRevision], RecordAppend],
     allow_empty: bool = False,
+    verify_locked_transition: Callable[[Connection[Any], RecordTransition], None] | None = None,
 ) -> None:
     """Dispatch only. Reconcile on a fresh connection before reporting success.
 
     The command owner checks authority and live dependencies in plan_locked.
     A prior receipt takes precedence over today's head, even after a descendant.
+    A command may audit the already-read transition before releasing the lock.
     """
     space = intent.space_id
     with database.transaction() as conn:
@@ -254,6 +256,8 @@ def commit_record_append(
         if previous is not None:
             if previous.revision.parent_revision_id != expected_parent_revision_id:
                 raise PersistenceIntegrityError("replay parent differs from prepared intent")
+            if verify_locked_transition is not None:
+                verify_locked_transition(conn, previous)
             return
         head = _read_head(conn, space)
         if head is None or head.head_revision_id != expected_parent_revision_id:
@@ -351,3 +355,5 @@ def commit_record_append(
         stored = _verify_transition(conn, intent)
         if stored is None or stored.receipt != receipt:
             raise PersistenceIntegrityError("record transition missing before commit")
+        if verify_locked_transition is not None:
+            verify_locked_transition(conn, stored)
