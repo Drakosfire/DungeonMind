@@ -1,14 +1,21 @@
 """Exact support from several publications of the same saved document."""
 
 from dataclasses import replace
+from hashlib import sha256
 
 import pytest
+from psycopg import Connection
 
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from dungeonmind.infrastructure.postgres import record_admission, vnext_knowledge
+from dungeonmind.infrastructure.postgres import (
+    record_admission,
+    record_extension_passage,
+    vnext_knowledge,
+)
 from dungeonmind.infrastructure.postgres.record_document import RecordDocumentUse
 from tests.integration.test_postgres_record_append import isolated
-from tests.integration.test_postgres_record_extension_dependent import selected
+from tests.integration.test_postgres_record_extension_dependent import _ready, selected
+from tests.integration.test_postgres_record_extension_passage import _lookup
 from tests.integration.test_postgres_record_preparation import _read
 from tests.integration.test_postgres_record_source import _counts
 
@@ -30,6 +37,49 @@ def _group(db, root, edit):
         source_intent=source.prepare(db),
         expected_parent_header_sha256=None,
     )
+
+
+def test_document_verifies_one_extension_and_checks_each_selected_span(isolated, monkeypatch):
+    db, _, root, writer, _ = _ready(isolated, "record")
+    other = writer.request.spans[0].model_copy(
+        update={
+            "client_ref": "other",
+            "start_byte": 0,
+            "end_byte": 7,
+            "expected_slice_sha256": sha256("Map —".encode()).hexdigest(),
+        }
+    )
+    request = writer.request.model_copy(update={"spans": [*writer.request.spans, other]})
+    writer = replace(writer, request=request)
+    intent = writer.prepare(db)
+    writer.dispatch(db, intent)
+    extension = writer.read(db, intent)
+    admission = root.publication_receipt.publication_id
+    pin = _lookup(extension)._root(admission, root.bindings[0].evidence_ref_id)
+    extension_keys = {binding.evidence_ref_id for binding in extension.bindings}
+    keys = frozenset(extension_keys | {pin.evidence_ref_id})
+    use = RecordDocumentUse(pin, keys, lambda _, choice, refs: choice == pin and refs == keys)
+
+    proofs = []
+    checked = []
+    verify = record_extension_passage._verify_transition
+    execute = Connection.execute
+
+    def count(conn, publication, **options):
+        proofs.append(publication.publication_id)
+        return verify(conn, publication, **options)
+
+    def inspect(conn, query, *args, **kwargs):
+        params = args[0] if args else kwargs.get("params", ())
+        if "kind='evidence' AND record_id=%s AND start_at=%s" in str(query):
+            checked.append(params[1])
+        return execute(conn, query, *args, **kwargs)
+
+    monkeypatch.setattr(record_extension_passage, "_verify_transition", count)
+    monkeypatch.setattr(Connection, "execute", inspect)
+    assert use.prepare(db).admission_id == admission
+    assert proofs == [extension.extension_id]
+    assert set(checked) == extension_keys and len(checked) == 2
 
 
 @pytest.mark.parametrize("selected", ["record"], indirect=True)
@@ -122,8 +172,6 @@ def test_only_saved_publication_may_recover_after_epoch_advance(selected):
 
 
 def test_reuse_governed_passage_with_original_after_conversion(isolated):
-    from hashlib import sha256
-
     from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
     from dungeonmind.infrastructure.postgres.record_add import RecordAddCommand
     from dungeonmind.infrastructure.postgres.record_admission import RecordAdmissionSelection

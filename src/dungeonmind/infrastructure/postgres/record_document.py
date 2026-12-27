@@ -20,13 +20,17 @@ from ...domain.canonical import canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase, jsonb
 from .record_admission import RecordAdmissionSelection, _VerifiedAdmission, _verify_selection
-from .record_append import _header
+from .record_append import RecordTransition, _header
 from .record_converted_passage import (
     ConvertedExtensionSelection,
     ConvertedPassage,
     _verified_passage,
 )
-from .record_extension_passage import RecordExtensionLookup, _verified_extension_passage
+from .record_extension_passage import (
+    RecordExtensionLookup,
+    _extension_evidence_hash,
+    _verified_extension_passage,
+)
 from .record_head import _registered_header, _retained_metadata
 from .vnext_sources import (
     _read_native_record,
@@ -112,8 +116,12 @@ class RecordDocumentUse:
                     conn, replace(pin, evidence_ref_id=key), withdrawn_receipt=old
                 )
                 hashes[key] = original.intent.evidence_sha256
+        # Selected extensions share this exact parent and authorization transaction.
+        extensions: dict[str, tuple[RecordTransition, int]] = {}
         for key in keys - root_ids:
-            hashes[key] = _extension_hash(conn, pin, key, root, withdrawn, verified_root=verified)
+            hashes[key] = _extension_hash(
+                conn, pin, key, root, withdrawn, verified_root=verified, extensions=extensions
+            )
         parent, _ = _header(conn, pin.space_id, pin.revision_id)
         return DocumentPassageIntent(
             pin.space_id,
@@ -134,6 +142,7 @@ def _extension_hash(
     withdrawn: _Receipt | None,
     *,
     verified_root: _VerifiedAdmission | None,
+    extensions: dict[str, tuple[RecordTransition, int]],
 ) -> str:
     # An indexed proof locates the extension. The verifier checks the exact
     # original publication, membership at the requested parent and withdrawal.
@@ -164,6 +173,10 @@ def _extension_hash(
         )
         result = _verified_passage(conn, selected, withdrawn_receipt=root if withdrawn else None)
         return result.intent.evidence_sha256
+    cached = extensions.get(extension)
+    if cached is not None:
+        transition, event = cached
+        return _extension_evidence_hash(conn, transition, key, event)
     lookup = RecordExtensionLookup(
         pin.space_id,
         pin.revision_id,
@@ -183,6 +196,7 @@ def _extension_hash(
         or (saved.extension is None) != (withdrawn is not None)
     ):
         raise PersistenceIntegrityError("extension differs from document")
+    extensions[extension] = saved.transition, saved.selected_event_id
     return saved.transition.opened["evidence", key][1]
 
 

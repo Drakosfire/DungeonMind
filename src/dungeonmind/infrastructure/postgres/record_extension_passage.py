@@ -91,6 +91,7 @@ class _VerifiedExtension:
     transition: RecordTransition
     receipt: NativeSourceAdmissionReceiptV1 | NativeSourceAdmissionReceiptV2
     extension: RecordExtensionReceipt | None
+    selected_event_id: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,15 +221,27 @@ def _verified_extension_passage(
     extension = _audit_extension(conn, intent, transition, introduced, row, verified_root=verified)
     # The audit binds the stored epoch and all opened evidence even when
     # withdrawal suppresses the companion. Only the transition is usable then.
+    if row["source_authority_epoch"] > pin.source_epoch:
+        raise PersistenceIntegrityError("extension evidence absent at selected revision")
+    _extension_evidence_hash(conn, transition, pin.evidence_ref_id, at)
+    return _VerifiedExtension(intent, transition, receipt, extension, at)
+
+
+def _extension_evidence_hash(
+    conn: Connection[Any],
+    transition: RecordTransition,
+    evidence_ref_id: str,
+    selected_event_id: int,
+) -> str:
+    opened = transition.opened.get(("evidence", evidence_ref_id))
     if (
-        row["source_authority_epoch"] > pin.source_epoch
-        or ("evidence", pin.evidence_ref_id) not in transition.opened
+        opened is None
         or not conn.execute(
             """SELECT 1 FROM dungeonmind.knowledge_record_versions
-               WHERE space_id=%s AND kind='evidence' AND record_id=%s AND start_at=%s
-                 AND (end_at IS NULL OR end_at>%s)""",
-            (space, pin.evidence_ref_id, introduced, at),
+           WHERE space_id=%s AND kind='evidence' AND record_id=%s AND start_at=%s
+             AND (end_at IS NULL OR end_at>%s)""",
+            (transition.revision.space_id, evidence_ref_id, transition.event_id, selected_event_id),
         ).fetchone()
     ):
         raise PersistenceIntegrityError("extension evidence absent at selected revision")
-    return _VerifiedExtension(intent, transition, receipt, extension)
+    return opened[1]
