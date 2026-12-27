@@ -23,6 +23,9 @@ from dungeonmind.application.vnext.native_source_access import (
 )
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres.record_source_catalog import (
+    open_record_evidence_scope_if_active,
+)
+from dungeonmind.infrastructure.postgres.record_source_catalog import (
     open_record_source_catalog_if_active as open_catalog,
 )
 from tests.integration.record_conversion import convert_fixture
@@ -105,6 +108,69 @@ def test_authorization_precedes_fallback_and_missing_revision(isolated):
     assert catalog(_active(repo, **pin)).sources == ()
     with pytest.raises(KnowledgeReadContextIntegrityError):
         open_catalog(repo, authorize=_allow, **{**pin, "revision_id": "missing"})
+
+
+def test_selected_evidence_reads_only_requested_intervals(mixed, monkeypatch):
+    db, space, _, receipts = mixed
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    kept, omitted, future = (receipt.bindings[0].evidence_ref_id for receipt in receipts)
+    pin = _pin(space, receipts[1].publication_receipt.published_revision_id, _domain())
+    expected = open_native_text_source_access_context(repository=repo, **pin)
+    original = Connection.execute
+    selections = []
+
+    def trace(conn, query, params=None, **kwargs):
+        sql = " ".join(str(query).split())
+        if "knowledge_record_versions" in sql:
+            assert "kind='evidence'" in sql and "record_id=ANY(%s::text[])" in sql
+            assert params is not None
+            selections.append(params[-1])
+        return original(conn, query, params, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", trace)
+    assert read(expected, omitted).status == "available"
+    with open_record_evidence_scope_if_active(
+        repo, authorize=_allow, evidence_ref_ids=[kept, future, kept], **pin,
+    ) as selected:
+        assert selected is not None and tuple(selected.parsed.evidence_by_id) == (kept,)
+        assert read(selected, kept) == read(expected, kept)
+        assert read(selected, omitted).status == "unavailable"
+        assert read(selected, future).status == "unavailable"
+    with open_record_evidence_scope_if_active(
+        repo, authorize=_allow, evidence_ref_ids=[], **pin,
+    ) as empty:
+        assert empty is not None and not empty.parsed.evidence_by_id
+        assert read(empty, kept).status == "unavailable"
+    assert selections == [[kept, future, kept], []]
+
+
+def test_source_snapshot_is_stable_during_concurrent_withdrawal(mixed, monkeypatch):
+    db, space, _, receipts = mixed
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    kept, withdrawn, latest = receipts
+    ids = [receipt.bindings[0].evidence_ref_id for receipt in (kept, withdrawn)]
+    pin = _pin(space, latest.publication_receipt.published_revision_id, _domain())
+    original = repo._open_native_source_view
+
+    def withdraw_then_open(*args, **kwargs):
+        repo.withdraw_native_source(
+            space_id=space, source_artifact_id=withdrawn.source_artifact_id,
+            source_revision_id=withdrawn.source_revision_id,
+        )
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "_open_native_source_view", withdraw_then_open)
+        with open_record_evidence_scope_if_active(
+            repo, authorize=_allow, evidence_ref_ids=ids, **pin,
+        ) as previous:
+            assert previous is not None
+            assert [read(previous, ref).status for ref in ids] == ["available", "available"]
+    with open_record_evidence_scope_if_active(
+        repo, authorize=_allow, evidence_ref_ids=ids, **pin,
+    ) as current:
+        assert current is not None and current.source_view.epoch > previous.source_view.epoch
+        assert [read(current, ref).status for ref in ids] == ["available", "unavailable"]
 
 
 def test_withdrawal_during_open_and_refresh_of_retained_membership(mixed, monkeypatch):
