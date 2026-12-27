@@ -63,11 +63,14 @@ def test_current_labels_follow_original_creation(receipt, admitted, strings, mon
     with pytest.raises(KnowledgeStaleParentRevisionError):
         strings(request=_projection(revision_id=original))
     queries = []
+    revision_reads = []
     execute = Connection.execute
 
     def capture(conn, query, *args, **kwargs):
         if "subject_entity_id" in str(query) and "start_at" in str(query):
             queries.append(args[0])
+        if "e.target_revision_id=r.revision_id" in str(query):
+            revision_reads.append(args[0][1])
         return execute(conn, query, *args, **kwargs)
 
     monkeypatch.setattr(Connection, "execute", capture)
@@ -76,6 +79,8 @@ def test_current_labels_follow_original_creation(receipt, admitted, strings, mon
     assert current.result.creation.child_revision_id == original
     assert current.existing_values == ("Guide", "Later", "Scout")
     assert current.created_values == ("Guide", "Scout")
+    assert revision_reads.count(original) == 1
+    assert revision_reads.count(saved.published_revision_id) == 1
     (query,) = queries
     assert query["ids"] == sorted([key.entity_id, key.intent.existing_id])
 

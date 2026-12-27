@@ -139,6 +139,7 @@ class RecordTransition:
     revision: RecordRevision
     opened: RecordVersions
     closed: RecordVersions
+    event_id: int
     # Only for a scoped current read. Historical recovery must accept closed intervals.
     current: dict[tuple[str, str], Any] | None = field(default=None, repr=False, compare=False)
 
@@ -160,7 +161,9 @@ def _append_receipt(
 
 
 def _read_record_receipt(
-    conn: Connection[Any], space_id: str, publication_id: str,
+    conn: Connection[Any],
+    space_id: str,
+    publication_id: str,
 ) -> KnowledgePublicationReceiptV2 | None:
     row = conn.execute(
         _RECORD_RECEIPT_SELECT + "WHERE space_id=%s AND publication_id=%s",
@@ -172,7 +175,8 @@ def _read_record_receipt(
         del row["header_sha256"], row["change_sha256"]
         _verify_publication_receipt_row(row)
         raise KnowledgePublicationIdempotencyConflictError(
-            space_id=space_id, publication_id=publication_id,
+            space_id=space_id,
+            publication_id=publication_id,
         )
     return _verify_record_receipt_v2(row)
 
@@ -209,7 +213,7 @@ def _verify_transition(
         return opened, closed
 
     intent.verify(receipt=receipt, revision=revision, read_change=read_change)
-    return RecordTransition(receipt, revision, opened, closed, current)
+    return RecordTransition(receipt, revision, opened, closed, step, current)
 
 
 def read_record_append(
