@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Protocol
 
@@ -118,6 +118,8 @@ class StoredNativeTextSource:
     body_bytes: bytes
     span_proof: NativeUtf8SpanProofV1
     authority_epoch: int
+    # Optional provenance supplied by readers that also verified the admission origin.
+    origin: NativeTextSourceOriginV1 | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

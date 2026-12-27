@@ -10,10 +10,12 @@ import pytest
 
 from dungeonmind.application.vnext.errors import KnowledgePublicationIdempotencyConflictError
 from dungeonmind.application.vnext.native_source_access import (
+    list_admitted_native_text_sources,
     open_admitted_native_text,
     open_native_text_source_access_context,
 )
 from dungeonmind.application.vnext.world_copy import NativeWorldCopyError, copy_native_world
+from dungeonmind.contracts.vnext.native_source import NativeTextSourceOriginV1
 from dungeonmind.contracts.vnext.prospective import DurableEntityRef, ProspectiveEntityRefValue
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import (
@@ -428,6 +430,8 @@ def test_record_copy_reads_each_source_body_once_for_all_spans(record_seed, monk
     receipts = []
     for key, body in [("source:coast", "Map — coast"), ("source:woods", "Map — woods")]:
         source = _operation(parent, pins, key=key, body=body)
+        if key == "source:woods":
+            source.request.origin = None
         source.request.expected_parent_revision_id = previous
         intent = source.prepare(db)
         source.dispatch(db, intent)
@@ -440,17 +444,43 @@ def test_record_copy_reads_each_source_body_once_for_all_spans(record_seed, monk
         source_space_id=parent.space_id, source_revision_id=previous, created_at=NOW, **pins,
     )
     source_reads = []
+    metadata_reads = []
     verify = vnext_sources._verify_native_record
+    read_metadata = vnext_sources._PostgresNativeTextSourceView.get_native_metadata_snapshot
 
     def count_source_body(row, span_rows, space_id, admission_id, *, include_body):
         if include_body and space_id == parent.space_id:
             source_reads.append(row["source_revision_id"])
         return verify(row, span_rows, space_id, admission_id, include_body=include_body)
 
+    def count_metadata(self, **kwargs):
+        if self._space_id == parent.space_id:
+            metadata_reads.append(kwargs)
+        return read_metadata(self, **kwargs)
+
     with monkeypatch.context() as scoped:
         scoped.setattr(vnext_sources, "_verify_native_record", count_source_body)
+        scoped.setattr(
+            vnext_sources._PostgresNativeTextSourceView,
+            "get_native_metadata_snapshot",
+            count_metadata,
+        )
         copied = adapter.copy_record_native_world(db, operation_id="guest:source-groups", **params)
     assert sorted(source_reads) == sorted(receipt.source_revision_id for receipt in receipts)
+    assert not metadata_reads
+
+    copy_context = open_native_text_source_access_context(
+        repository=repo, space_id=copied.space_id, revision_id=copied.revision_id,
+        domain_contract=pins["domain_contract"],
+    )
+    copied_catalog = list_admitted_native_text_sources(copy_context)
+    copied_origins = [source.origin for source in copied_catalog.sources]
+    assert len(copied_origins) == 2
+    assert receipts[0].origin in copied_origins
+    assert NativeTextSourceOriginV1(
+        namespace="dungeonmind.native-copy", object_id=receipts[1].source_artifact_id,
+        revision_id=receipts[1].source_revision_id,
+    ) in copied_origins
 
     def opened_spans(space_id, revision_id):
         context = open_native_text_source_access_context(
