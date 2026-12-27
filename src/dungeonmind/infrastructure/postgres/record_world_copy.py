@@ -34,9 +34,11 @@ from .record_append import (
     RecordAppend,
     _header,
     _publication_header,
+    _read_record_receipt,
     _verify_transition,
     commit_record_append,
 )
+from .record_head import _registered_header
 from .record_initialization import PostgresRecordGenesisRepository
 from .record_source import RecordSourceCommand
 from .relational_history import _KEYS
@@ -58,6 +60,21 @@ def _audit_copy_transition(
     opened: RecordVersions,
     closed: RecordVersions,
 ) -> bool:
+    if not _verify_copy_stage_identity(conn, child, publication_id):
+        return False
+    if (
+        closed
+        or not {kind for kind, _ in opened} <= {"entities", "assertions", "aliases"}
+        or any(position is not None for position, _ in opened.values())
+        or len(opened) > child.opened
+    ):
+        raise PersistenceIntegrityError("invalid copy stage records")
+    return True
+
+
+def _verify_copy_stage_identity(
+    conn: Connection[Any], child: RecordRevision, publication_id: str,
+) -> bool:
     if publication_id not in {_BINDING, _COMPLETE}:
         return False
     prefix = _BINDING if publication_id == _BINDING else "native-copy-graph"
@@ -70,10 +87,6 @@ def _audit_copy_transition(
         or child.command_sha256
         != _stage_command_digest(operation, child.parent_revision_id, child.created_at)
         or child.closed
-        or closed
-        or not {kind for kind, _ in opened} <= {"entities", "assertions", "aliases"}
-        or any(position is not None for position, _ in opened.values())
-        or len(opened) > child.opened
     ):
         raise PersistenceIntegrityError("invalid copy stage records")
 
@@ -163,7 +176,10 @@ def _read_copy_completion(
     *,
     expected_revision_id: str | None = None,
     binding: str | None = None,
+    previously_verified: bool = False,
 ) -> str | None:
+    if previously_verified and (expected_revision_id is None or binding is None):
+        raise ValueError("saved copy verification requires an exact revision and binding")
     row = conn.execute(
         """SELECT p.schema_version,p.published_revision_id,
                   r.retired_payload_sha256 IS NOT NULL AS retired
@@ -177,6 +193,10 @@ def _read_copy_completion(
         return None
     revision_id = row["published_revision_id"]
     if expected_revision_id is not None and expected_revision_id != revision_id:
+        return None
+    if previously_verified and (
+        row["schema_version"] == "dm_knowledge_publication_receipt_v1" or row["retired"]
+    ):
         return None
     if row["schema_version"] == "dm_knowledge_publication_receipt_v1":
         receipt = _read_receipt(conn, space_id, _COMPLETE)
@@ -198,11 +218,60 @@ def _read_copy_completion(
 
         _audit_retired_add(conn, revision, step)
         return revision_id
-    transition = _verify_transition(conn, RecordPublicationIntent.from_plan(_COMPLETE, revision))
+    intent = RecordPublicationIntent.from_plan(_COMPLETE, revision)
+    if previously_verified:
+        _registered_header(conn, space_id, None)
+        v2_receipt = _read_record_receipt(conn, space_id, _COMPLETE)
+        if v2_receipt is None:
+            raise PersistenceIntegrityError("copy completion proof is missing")
+        intent.verify_header(receipt=v2_receipt, revision=revision)
+        _verify_copy_stage_identity(conn, revision, _COMPLETE)
+        return revision_id
+    transition = _verify_transition(conn, intent)
     if transition is None or transition.revision != revision:
         raise PersistenceIntegrityError("copy completion proof is missing")
     _audit_copy_transition(conn, revision, _COMPLETE, transition.opened, transition.closed)
     return revision_id
+
+
+def reopen_record_native_world(
+    database: PostgresDatabase,
+    *,
+    operation_id: str,
+    source_space_id: str,
+    source_revision_id: str,
+    copy_space_id: str,
+    copy_revision_id: str,
+    created_at: datetime,
+    domain_contract: DomainContractDescriptor,
+    semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
+    audience_labels: Sequence[str] = (),
+) -> NativeWorldCopyResult | None:
+    """Read a copy whose completed, verified pin the authorized host saved.
+
+    Recheck the live registration, allocation, source binding, revision and
+    receipt in one snapshot. Use the full copy recovery path when the saved
+    pin cannot select a retained record completion.
+    """
+    binding = _copy_binding(
+        operation_id, source_space_id, source_revision_id, created_at,
+        domain_contract, semantic_profile, audience_labels,
+    )
+    with database._revision_snapshot() as conn:
+        allocation = _read_space_provisioning_receipt(conn, f"native-world-copy:{operation_id}")
+        if allocation is None or allocation.space_id != copy_space_id:
+            raise PersistenceIntegrityError("saved copy differs from its allocation")
+        if copy_space_id == source_space_id:
+            raise PersistenceIntegrityError("copy destination equals source")
+        complete = _read_copy_completion(
+            conn, copy_space_id, expected_revision_id=copy_revision_id,
+            binding=binding, previously_verified=True,
+        )
+    if complete is None:
+        return None
+    return NativeWorldCopyResult(
+        copy_space_id, complete, source_space_id, source_revision_id, binding,
+    )
 
 
 def _verify_legacy_completion(

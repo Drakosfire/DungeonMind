@@ -153,9 +153,9 @@ def _append_receipt(
     )
 
 
-def _verify_transition(
-    conn: Connection[Any], intent: RecordPublicationIntent, *, require_open: bool = False
-) -> RecordTransition | None:
+def _read_record_receipt(
+    conn: Connection[Any], space_id: str, publication_id: str,
+) -> KnowledgePublicationReceiptV2 | None:
     row = conn.execute(
         """
         SELECT schema_version,space_id,publication_id,command_sha256,expected_parent_revision_id,
@@ -164,7 +164,7 @@ def _verify_transition(
         FROM dungeonmind.knowledge_publication_receipts
         WHERE space_id=%s AND publication_id=%s
         """,
-        (intent.space_id, intent.publication_id),
+        (space_id, publication_id),
     ).fetchone()
     if row is None:
         return None
@@ -172,16 +172,24 @@ def _verify_transition(
         del row["header_sha256"], row["change_sha256"]
         _verify_publication_receipt_row(row)
         raise KnowledgePublicationIdempotencyConflictError(
-            space_id=intent.space_id, publication_id=intent.publication_id
+            space_id=space_id, publication_id=publication_id,
         )
     fingerprint = row.pop("record_fingerprint")
     graph_digest = row.pop("graph_payload_sha256")
     if graph_digest is not None or fingerprint != canonical_sha256(row):
         raise PersistenceIntegrityError("record publication receipt drift")
     try:
-        receipt = KnowledgePublicationReceiptV2.model_validate(row)
+        return KnowledgePublicationReceiptV2.model_validate(row)
     except ValueError as exc:
         raise PersistenceIntegrityError("invalid record publication receipt") from exc
+
+
+def _verify_transition(
+    conn: Connection[Any], intent: RecordPublicationIntent, *, require_open: bool = False
+) -> RecordTransition | None:
+    receipt = _read_record_receipt(conn, intent.space_id, intent.publication_id)
+    if receipt is None:
+        return None
     revision, step = _header(conn, intent.space_id, receipt.published_revision_id)
     if not isinstance(revision, RecordRevision):
         raise PersistenceIntegrityError("record publication requires a record child")

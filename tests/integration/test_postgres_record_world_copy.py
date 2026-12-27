@@ -52,7 +52,7 @@ def record_admitted(admitted):
 
 
 @pytest.mark.parametrize("admitted", ["native_only"], indirect=True)
-def test_record_copy_preserves_entities_and_remaps_evidence(record_admitted):
+def test_record_copy_preserves_entities_and_remaps_evidence(record_admitted, monkeypatch):
     db, receipt, make = record_admitted
     repo = PostgresNativeSourceEvidenceRepository(db)
     parent = receipt.publication_receipt.published_revision_id
@@ -92,6 +92,46 @@ def test_record_copy_preserves_entities_and_remaps_evidence(record_admitted):
     assert not adapter.read_native_copy_completion(
         db, space_id=first.space_id, expected_revision_id=pin,
     )
+    saved = dict(copy_space_id=first.space_id, copy_revision_id=first.revision_id, **params)
+
+    def forbid_rows(*_args, **_kwargs):
+        pytest.fail("saved copy reopening read the original copy rows")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(adapter, "_verify_transition", forbid_rows)
+        assert adapter.reopen_record_native_world(db, **saved) == first
+        assert adapter.reopen_record_native_world(
+            db, **{**saved, "copy_revision_id": pin},
+        ) is None
+        with pytest.raises(PersistenceIntegrityError, match="allocation"):
+            adapter.reopen_record_native_world(
+                db, **{**saved, "copy_space_id": params["source_space_id"]},
+            )
+        with pytest.raises(PersistenceIntegrityError, match="completion binding"):
+            adapter.reopen_record_native_world(
+                db, **{**saved, "created_at": NOW + timedelta(seconds=1)},
+            )
+        with db.transaction() as conn:
+            stored = conn.execute(
+                """SELECT record_fingerprint FROM dungeonmind.knowledge_publication_receipts
+                   WHERE space_id=%s AND publication_id='native-copy-complete'""",
+                (first.space_id,),
+            ).fetchone()
+            conn.execute(
+                """UPDATE dungeonmind.knowledge_publication_receipts
+                   SET record_fingerprint=repeat('0',64)
+                   WHERE space_id=%s AND publication_id='native-copy-complete'""",
+                (first.space_id,),
+            )
+        with pytest.raises(PersistenceIntegrityError, match="receipt drift"):
+            adapter.reopen_record_native_world(db, **saved)
+        with db.transaction() as conn:
+            conn.execute(
+                """UPDATE dungeonmind.knowledge_publication_receipts
+                   SET record_fingerprint=%s
+                   WHERE space_id=%s AND publication_id='native-copy-complete'""",
+                (stored["record_fingerprint"], first.space_id),
+            )
     assert repo.get_head(params["source_space_id"]).head_revision_id == pin
     with db.transaction() as conn:
         assert conn.execute(
@@ -110,6 +150,9 @@ def test_record_copy_preserves_entities_and_remaps_evidence(record_admitted):
     assert adapter.read_native_copy_completion(
         db, space_id=first.space_id, expected_revision_id=first.revision_id,
     )
+    # The completion remains recoverable through its full historical audit
+    # after deletion retires rows that the initial copy opened.
+    assert adapter.reopen_record_native_world(db, **saved) is None
     whole = host.fence(host.api.preview(request=host.request()))
     assert host.api.confirm(**whole, confirmed=True) == host.api.receipt(**whole)
     assert repo.get_head(first.space_id) is None
@@ -277,6 +320,9 @@ def test_reopening_legacy_copy_uses_its_saved_receipt_without_publishing(seed, m
     assert adapter.read_native_copy_completion(
         db, space_id=result.space_id, expected_revision_id=result.revision_id,
     )
+    assert adapter.reopen_record_native_world(
+        db, copy_space_id=result.space_id, copy_revision_id=result.revision_id, **params,
+    ) is None
 
     def unexpected_write(*_args, **_kwargs):
         pytest.fail("reopening a saved guest must not publish")
