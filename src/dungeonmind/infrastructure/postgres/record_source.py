@@ -26,12 +26,13 @@ from dungeonmind.contracts.vnext.domain import (
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision
 from dungeonmind.contracts.vnext.native_source import (
     NativeSourceAdmissionReceiptV2,
+    NativeTextEvidenceSpanRequestV1,
     NativeTextSourceAdmissionV1,
     NativeTextSourceOriginV1,
     NativeUtf8SpanProofV1,
 )
 from dungeonmind.contracts.vnext.publication import KnowledgePublicationReceiptV2
-from dungeonmind.contracts.vnext.source import SourceArtifactV3, SourceRevisionV2
+from dungeonmind.contracts.vnext.source import EvidenceRefV3, SourceArtifactV3, SourceRevisionV2
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
@@ -102,6 +103,80 @@ def _store_source(
     _store_admission_spans(conn, request, parts)
 
 
+def _load_source_companion(
+    conn: Connection[Any], space_id: str, publication_id: str
+) -> dict[str, Any] | None:
+    return conn.execute(
+        """
+        SELECT a.schema_version,a.command_sha256,a.source_authority_epoch,a.source_artifact_id,
+               a.source_revision_id,a.published_revision_id,a.source_artifact,a.source_revision,
+               a.origin,
+               CASE WHEN a.schema_version='dm_native_source_admission_receipt_v2'
+                    THEN a.body_bytes END AS body_bytes,
+               a.span_proofs,a.receipt_payload,a.record_fingerprint,s.epoch
+        FROM dungeonmind.knowledge_native_source_admissions a
+        CROSS JOIN dungeonmind.knowledge_native_source_authority s
+        WHERE a.space_id=%s AND a.admission_id=%s AND s.singleton_id=1
+        """,
+        (space_id, publication_id),
+    ).fetchone()
+
+
+def _reconstruct_source_request(
+    conn: Connection[Any],
+    transition: RecordTransition,
+    publication_id: str,
+    *,
+    artifact: SourceArtifactV3,
+    companion: NativeSourceAdmissionReceiptV2,
+    proofs: tuple[NativeUtf8SpanProofV1, ...],
+    body: bytes,
+    body_sha256: str,
+) -> NativeTextSourceAdmissionV1:
+    revision, step = transition.revision, transition.event_id
+    if revision.operation_ids != (publication_id,):
+        raise PersistenceIntegrityError("missing or inconsistent record source introduction")
+    try:
+        evidence = {
+            item["record_id"]: EvidenceRefV3.model_validate(item["body"])
+            for item in conn.execute(
+                """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+                   WHERE space_id=%s AND start_at=%s AND kind='evidence'""",
+                (revision.space_id, step),
+            )
+        }
+        spans = []
+        for binding, proof in zip(companion.bindings, proofs, strict=True):
+            ref = evidence[binding.evidence_ref_id]
+            spans.append(
+                NativeTextEvidenceSpanRequestV1(
+                    client_ref=binding.client_ref,
+                    evidence_role=ref.evidence_role,
+                    start_byte=proof.start_byte,
+                    end_byte=proof.end_byte,
+                    expected_slice_sha256=proof.slice_sha256,
+                    domain_metadata=ref.domain_metadata,
+                )
+            )
+        return NativeTextSourceAdmissionV1(
+            space_id=revision.space_id,
+            admission_id=publication_id,
+            expected_parent_revision_id=revision.parent_revision_id,
+            created_at=revision.created_at,
+            body_text=body.decode("utf-8"),
+            expected_body_sha256=body_sha256,
+            source_classification=artifact.source_classification,
+            authority=artifact.authority,
+            visibility=artifact.visibility,
+            foreign_refs=artifact.foreign_refs,
+            domain_metadata=artifact.domain_metadata,
+            origin=companion.origin,
+            spans=spans,
+        )
+    except (KeyError, ValueError, TypeError) as exc:
+        raise PersistenceIntegrityError("invalid stored record source request") from exc
+
+
 def _read_source(
     conn: Connection[Any],
     intent: RecordPublicationIntent,
@@ -110,24 +185,33 @@ def _read_source(
     *,
     expected_receipt: NativeSourceAdmissionReceiptV2 | None = None,
 ) -> NativeSourceAdmissionReceiptV2 | None:
-    row = conn.execute(
-        """
-        SELECT a.schema_version,a.command_sha256,a.source_authority_epoch,a.source_artifact_id,
-               a.source_revision_id,a.published_revision_id,a.source_artifact,a.source_revision,
-               a.origin,a.body_bytes,a.span_proofs,a.receipt_payload,a.record_fingerprint,s.epoch
-        FROM dungeonmind.knowledge_native_source_admissions a
-        CROSS JOIN dungeonmind.knowledge_native_source_authority s
-        WHERE a.space_id=%s AND a.admission_id=%s AND s.singleton_id=1
-        """,
-        (intent.space_id, intent.publication_id),
-    ).fetchone()
+    row = _load_source_companion(conn, intent.space_id, intent.publication_id)
+    verified, _ = _verify_source_companion(
+        conn, intent, transition, row, request=request, expected_receipt=expected_receipt
+    )
+    return verified
+
+
+def _verify_source_companion(
+    conn: Connection[Any],
+    intent: RecordPublicationIntent,
+    transition: RecordTransition,
+    row: dict[str, Any] | None,
+    *,
+    request: NativeTextSourceAdmissionV1 | None = None,
+    expected_receipt: NativeSourceAdmissionReceiptV2 | None = None,
+) -> tuple[NativeSourceAdmissionReceiptV2 | None, str]:
     if row is None:
         raise PersistenceIntegrityError("missing native source companion")
+    if row["schema_version"] != "dm_native_source_admission_receipt_v2":
+        raise PersistenceIntegrityError("invalid record admission")
+    body = bytes(row["body_bytes"])
+    body_sha256 = hashlib.sha256(body).hexdigest()
     fingerprint = canonical_sha256(
         {
             "artifact": row["source_artifact"],
             "revision": row["source_revision"],
-            "body_sha256": hashlib.sha256(row["body_bytes"]).hexdigest(),
+            "body_sha256": body_sha256,
             "proofs": row["span_proofs"],
             "origin": row["origin"],
             "receipt": row["receipt_payload"],
@@ -153,7 +237,6 @@ def _read_source(
         or row["source_artifact_id"] != artifact.source_artifact_id
         or row["source_revision_id"] != revision.source_revision_id
         or row["published_revision_id"] != transition.receipt.published_revision_id
-        or len(proofs) != len(request.spans)
         or fingerprint
         != _record_fingerprint(
             artifact=artifact,
@@ -164,6 +247,13 @@ def _read_source(
             receipt=companion,
         )
     ):
+        raise PersistenceIntegrityError("record admission identity drift")
+    if request is None:
+        request = _reconstruct_source_request(
+            conn, transition, intent.publication_id, artifact=artifact, companion=companion,
+            proofs=proofs, body=body, body_sha256=body_sha256,
+        )
+    if len(proofs) != len(request.spans):
         raise PersistenceIntegrityError("record admission identity drift")
     spans = conn.execute(
         """
@@ -187,7 +277,7 @@ def _read_source(
     withdrawn = _withdrawn_sources(
         conn, intent.space_id, [artifact.source_artifact_id], row["epoch"]
     )
-    return verify_record_source(
+    verified = verify_record_source(
         intent=intent,
         request=request,
         publication=transition.receipt,
@@ -197,12 +287,13 @@ def _read_source(
         artifact=artifact,
         source_revision=revision,
         origin=origin,
-        body=row["body_bytes"],
+        body=body,
         proofs=proofs,
         admission_epoch=row["source_authority_epoch"],
         current_epoch=row["epoch"],
         withdrawn=withdrawn,
     )
+    return verified, body_sha256
 
 
 @dataclass(frozen=True)
