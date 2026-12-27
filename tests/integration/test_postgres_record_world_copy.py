@@ -2,6 +2,7 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -13,15 +14,26 @@ from dungeonmind.application.vnext.native_source_access import (
     open_native_text_source_access_context,
 )
 from dungeonmind.application.vnext.world_copy import copy_native_world
+from dungeonmind.contracts.vnext.prospective import DurableEntityRef, ProspectiveEntityRefValue
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import (
+    PostgresNativeSourceEvidenceRepository,
+    record_export,
+    record_import,
+)
 from dungeonmind.infrastructure.postgres import record_world_copy as adapter
+from dungeonmind.infrastructure.postgres.record_copy_link import (
+    CopiedRecordLink,
+    CopiedRecordLinkSelection,
+    read_copied_record_link,
+)
+from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.conftest import record_schema
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated, seed
 from tests.integration.test_postgres_record_source import _operation
 from tests.integration.test_postgres_vnext_deletion import Host
-from tests.unit.test_vnext_native_source_admission import NOW
+from tests.unit.test_vnext_native_source_admission import NOW, _request
 
 __all__ = ["admitted", "isolated", "seed"]
 pytestmark = pytest.mark.integration
@@ -104,6 +116,82 @@ def test_record_copy_preserves_entities_and_remaps_evidence(record_admitted):
     assert repo.get_head(params["source_space_id"]).head_revision_id == pin
 
 
+@pytest.mark.parametrize("admitted", ["native_only"], indirect=True)
+def test_read_copied_directed_link_at_retained_revision(record_admitted, monkeypatch):
+    db, receipt, make = record_admitted
+    parent = receipt.publication_receipt.published_revision_id
+
+    def create_endpoint(key, revision_id):
+        person = make(key, revision_id)
+        prepared = person.prepare(db)
+        person.dispatch(db, prepared)
+        saved = person.read(db, prepared)
+        entity_id = next(
+            item.durable_id for item in saved.results if item.client_op_id == "entity-op"
+        )
+        return entity_id, saved.published_revision_id
+
+    source, parent = create_endpoint("copy-person", parent)
+    target, parent = create_endpoint("copy-target", parent)
+    link = make("copy-link", parent, source)
+    edge = link.contribution.items[0].model_copy(update={
+        "value": ProspectiveEntityRefValue(entity=DurableEntityRef(entity_id=target)),
+    })
+    link = replace(link, contribution=link.contribution.model_copy(update={"items": [edge]}))
+    prepared_link = link.prepare(db)
+    link.dispatch(db, prepared_link)
+    copy = adapter.copy_record_native_world(
+        db,
+        operation_id="guest:scoped-link",
+        source_space_id=prepared_link.space_id,
+        source_revision_id=prepared_link.expected_published_revision_id,
+        created_at=NOW,
+        domain_contract=link.domain_contract,
+        semantic_profile=link.semantic_profile,
+    )
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    graph = json.loads(repo._read_record_graph(copy.space_id, copy.revision_id)._payload_json)
+    names = {
+        row["subject_entity_id"]: row["value"]["value"] for row in graph["assertions"]
+        if row["predicate"] == "lab:title"
+    }
+    assert names.keys() == {source, target}
+    pin = CopiedRecordLinkSelection(
+        "guest:scoped-link", copy.space_id, copy.revision_id, source, target, "lab:title",
+    )
+    expected = CopiedRecordLink(True, names[source], names[target], frozenset({"lab:reports_to"}))
+
+    def forbid_export(*_args, **_kwargs):
+        pytest.fail("copied link read materialized a full Graph")
+
+    monkeypatch.setattr(record_export, "_full_record_read", forbid_export)
+    monkeypatch.setattr(record_import, "_export_import", forbid_export)
+
+    def read(selection):
+        return read_copied_record_link(db, selection=selection, authorize=lambda *_: True)
+
+    assert read(pin) == expected
+    assert read(replace(pin, source_id=pin.target_id, target_id=pin.source_id)) == CopiedRecordLink(
+        True, names[target], names[source], frozenset(),
+    )
+    assert read(replace(pin, target_id="ent:missing")) == CopiedRecordLink(
+        True, names[source], None, frozenset(),
+    )
+    with pytest.raises(PermissionError, match="access denied"):
+        read_copied_record_link(db, selection=pin, authorize=lambda *_: False)
+    with pytest.raises(PermissionError, match="allocation differs"):
+        read(replace(pin, space_id=prepared_link.space_id))
+
+    request = _request(space_id=copy.space_id, parent_revision_id=copy.revision_id)
+    another = RecordSourceCommand(
+        request, link.domain_contract, link.semantic_profile, lambda *_: True,
+    )
+    intent = another.prepare(db)
+    another.dispatch(db, intent)
+    assert read(pin) == replace(expected, current=False)
+    assert read(replace(pin, revision_id=intent.expected_published_revision_id)) == expected
+
+
 def test_record_copy_recovers_a_partial_source_and_rejects_another_pin(record_seed, monkeypatch):
     db, parent, pins = record_seed
     source = _operation(parent, pins)
@@ -181,6 +269,11 @@ def test_reopening_legacy_copy_uses_its_saved_receipt_without_publishing(seed, m
     )
     result = copy_native_world(repository=repo, **params)
     events = repo.head_events(result.space_id)
+    selection = CopiedRecordLinkSelection(
+        params["operation_id"], result.space_id, result.revision_id,
+        "ent:alice", "ent:other", "lab:title",
+    )
+    assert read_copied_record_link(db, selection=selection, authorize=lambda *_: True) is None
     assert adapter.read_native_copy_completion(
         db, space_id=result.space_id, expected_revision_id=result.revision_id,
     )
