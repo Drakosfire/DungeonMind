@@ -32,6 +32,19 @@ class RecordHead:
     source_epoch: int
 
 
+@dataclass(frozen=True, slots=True)
+class RecordGraphCounts:
+    """Counts for one authorized current revision."""
+
+    space_id: str
+    revision_id: str
+    entities: int
+    assertions: int
+    aliases: int
+    evidence: int
+    relationships: int
+
+
 def _registered_header(
     conn: Connection[Any], space_id: str, expected_parent_revision_id: str | None
 ) -> tuple[KnowledgeRevision | RecordRevision, int]:
@@ -98,34 +111,40 @@ def read_record_head_if_active(
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         if authorize(conn, space_id, expected_revision_id) is not True:
             raise PermissionError("record head access denied")
-        row = conn.execute(
-            """SELECT h.head_revision_id, h.updated_at, r.schema_version,
-                      r.graph_payload IS NOT NULL AS has_snapshot
-               FROM dungeonmind.knowledge_heads h
-               JOIN dungeonmind.knowledge_revisions r
-                 ON r.space_id=h.space_id AND r.revision_id=h.head_revision_id
-               WHERE h.space_id=%s AND h.schema_version='dm_knowledge_head_v1'
-                 AND r.retired_payload_sha256 IS NULL""",
-            (space_id,),
-        ).fetchone()
-        if row is None:
-            raise PersistenceIntegrityError("missing graph head or current revision")
-        current = row["head_revision_id"]
-        if expected_revision_id is not None and current != expected_revision_id:
-            raise KnowledgeStaleParentRevisionError(
-                space_id=space_id,
-                expected_parent_revision_id=expected_revision_id,
-                actual_head_revision_id=current,
-            )
-        if row["has_snapshot"]:
-            if row["schema_version"] != "dm_knowledge_revision_v1":
-                raise PersistenceIntegrityError("unexpected snapshot revision")
-            return None
-        head = KnowledgeHead(
-            space_id=space_id, head_revision_id=current, updated_at=row["updated_at"]
+        parent = _record_header_if_active(conn, space_id, expected_revision_id)
+        return None if parent is None else _record_metadata(conn, parent)
+
+
+def _record_header_if_active(
+    conn: Connection[Any], space_id: str, expected_revision_id: str | None
+) -> KnowledgeRevision | RecordRevision | None:
+    """The caller authorizes the selection before checking storage and recency."""
+    row = conn.execute(
+        """SELECT h.head_revision_id, h.updated_at, r.schema_version,
+                  r.graph_payload IS NOT NULL AS has_snapshot
+           FROM dungeonmind.knowledge_heads h
+           JOIN dungeonmind.knowledge_revisions r
+             ON r.space_id=h.space_id AND r.revision_id=h.head_revision_id
+           WHERE h.space_id=%s AND h.schema_version='dm_knowledge_head_v1'
+             AND r.retired_payload_sha256 IS NULL""",
+        (space_id,),
+    ).fetchone()
+    if row is None:
+        raise PersistenceIntegrityError("missing graph head or current revision")
+    current = row["head_revision_id"]
+    if expected_revision_id is not None and current != expected_revision_id:
+        raise KnowledgeStaleParentRevisionError(
+            space_id=space_id,
+            expected_parent_revision_id=expected_revision_id,
+            actual_head_revision_id=current,
         )
-        parent, _ = _verify_registered_header(conn, head)
-        return _record_metadata(conn, parent)
+    if row["has_snapshot"]:
+        if row["schema_version"] != "dm_knowledge_revision_v1":
+            raise PersistenceIntegrityError("unexpected snapshot revision")
+        return None
+    head = KnowledgeHead(space_id=space_id, head_revision_id=current, updated_at=row["updated_at"])
+    parent, _ = _verify_registered_header(conn, head)
+    return parent
 
 
 def read_record_head(
@@ -141,6 +160,36 @@ def read_record_head(
         if authorize(conn, space_id, expected_revision_id) is not True:
             raise PermissionError("record head access denied")
         return _read_record_head(conn, space_id, expected_revision_id)
+
+
+def read_current_record_graph_counts_if_active(
+    database: PostgresDatabase,
+    *,
+    space_id: str,
+    expected_revision_id: str | None,
+    authorize: Callable[[Connection[Any], str, str | None], bool],
+) -> RecordGraphCounts | None:
+    """Read capacity facts from the same snapshot as the checked record head."""
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if authorize(conn, space_id, expected_revision_id) is not True:
+            raise PermissionError("record graph counts access denied")
+        revision = _record_header_if_active(conn, space_id, expected_revision_id)
+        if revision is None:
+            return None
+        row = conn.execute(
+            """SELECT count(*) FILTER (WHERE kind='entities') AS entities,
+                      count(*) FILTER (WHERE kind='assertions') AS assertions,
+                      count(*) FILTER (WHERE kind='aliases') AS aliases,
+                      count(*) FILTER (WHERE kind='evidence') AS evidence,
+                      count(*) FILTER (WHERE kind='assertions'
+                        AND body#>>'{value,kind}'='entity_ref') AS relationships
+               FROM dungeonmind.knowledge_record_versions
+               WHERE space_id=%s AND end_at IS NULL""",
+            (space_id,),
+        ).fetchone()
+        assert row is not None
+        return RecordGraphCounts(space_id=space_id, revision_id=revision.revision_id, **row)
 
 
 def _read_record_head(
