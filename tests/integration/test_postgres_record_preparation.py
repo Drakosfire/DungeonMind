@@ -101,6 +101,70 @@ def test_preparation_refuses_wider_scope_wrong_source_and_withdrawal(admitted):
         _read(db, command)
 
 
+def test_native_source_and_dependencies_share_one_verified_read(admitted, monkeypatch):
+    db, receipt, make = admitted
+    rid = receipt.publication_receipt.published_revision_id
+    evidence = receipt.bindings[0].evidence_ref_id
+    command = make("person", rid)
+    endpoints = frozenset({"ent:alice", "ent:missing"})
+    previous = _read(db, command, entity_ids=endpoints, evidence_ref_ids={evidence})
+    assert previous.dependencies.entity_ids == {"ent:alice"}
+    connections = []
+    read_source = adapter._read_source
+
+    def observe_source(conn, *args, **kwargs):
+        connections.append(conn)
+        return read_source(conn, *args, **kwargs)
+
+    def authorize(conn, lookup):
+        assert lookup == previous.dependencies.lookup
+        assert (
+            conn.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"]
+            == "repeatable read"
+        )
+        assert (
+            conn.execute("SHOW transaction_read_only").fetchone()["transaction_read_only"] == "on"
+        )
+        return connections == [conn]
+
+    monkeypatch.setattr(adapter, "_read_source", observe_source)
+    selected, verified = adapter.read_native_source_preparation(
+        db,
+        entity_ids=endpoints,
+        source=command.source,
+        source_intent=command.source_intent,
+        authorize=authorize,
+    )
+    assert selected == previous and verified == receipt
+    assert len(connections) == 1
+
+
+def test_native_source_preparation_refuses_denial_stale_head_and_withdrawal(admitted):
+    db, receipt, make = admitted
+    command = make("person", receipt.publication_receipt.published_revision_id)
+    options = dict(
+        entity_ids=frozenset(),
+        source=command.source,
+        source_intent=command.source_intent,
+        authorize=lambda *_: True,
+    )
+    with pytest.raises(PermissionError, match="preparation denied"):
+        adapter.read_native_source_preparation(db, **(options | {"authorize": lambda *_: False}))
+    with pytest.raises(PermissionError, match="admission denied"):
+        denied = replace(command.source, authorize=lambda *_: False)
+        adapter.read_native_source_preparation(db, **(options | {"source": denied}))
+    command.dispatch(db, command.prepare(db))
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        adapter.read_native_source_preparation(db, **options)
+    PostgresNativeSourceEvidenceRepository(db).withdraw_native_source(
+        space_id=SPACE,
+        source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    with pytest.raises(adapter.NativeSourceReceiptUnavailable, match="source evidence unavailable"):
+        adapter.read_native_source_preparation(db, **options)
+
+
 def test_rewound_head_cannot_expose_newer_open_intervals(admitted):
     db, receipt, make = admitted
     rid = receipt.publication_receipt.published_revision_id

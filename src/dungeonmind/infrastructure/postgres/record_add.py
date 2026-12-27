@@ -70,6 +70,10 @@ _Verified = RecordTransition | ConvertedPassage | DocumentPassageIntent | PdfPas
 _Contribution = ProspectiveKnowledgeContribution | ProspectiveKnowledgeContributionV2
 
 
+class NativeSourceReceiptUnavailable(PermissionError):
+    """The exact source has no active receipt."""
+
+
 def _matches(
     conn: Connection[Any], lookup: AddLookup, step: int | None, kind: str, keys: frozenset[str]
 ) -> dict[str, Any]:
@@ -155,15 +159,18 @@ def _verified_source(
     intent: RecordPublicationIntent,
     *,
     require_open: bool = False,
-) -> RecordTransition:
+) -> tuple[RecordTransition, NativeSourceAdmissionReceiptV2]:
     if intent.space_id != space:
         raise PersistenceIntegrityError("foreign source admission")
     request = source._pinned_request(intent)
     source._check(conn, request)
     transition = _verify_transition(conn, intent, require_open=require_open)
-    if transition is None or _read_source(conn, intent, request, transition) is None:
-        raise PermissionError("source evidence unavailable")
-    return transition
+    if transition is None:
+        raise NativeSourceReceiptUnavailable("source evidence unavailable")
+    receipt = _read_source(conn, intent, request, transition)
+    if receipt is None:
+        raise NativeSourceReceiptUnavailable("source evidence unavailable")
+    return transition, receipt
 
 
 def _edit_source(
@@ -203,7 +210,8 @@ def _edit_source(
         return _use_converted_passage(conn, space, revision, source, intent)
     if isinstance(source, (RecordAdmissionUse, RecordExtensionUse)):
         return source._transition(conn, space, revision, intent)
-    return _verified_source(conn, space, source, intent)
+    transition, _ = _verified_source(conn, space, source, intent)
+    return transition
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +263,34 @@ def read_record_preparation(
         return RecordPreparation(
             parent, source_intent, _dependencies(conn, lookup, transition, None, source)
         )
+
+
+def read_native_source_preparation(
+    database: PostgresDatabase,
+    *,
+    entity_ids: frozenset[str],
+    source: RecordSourceCommand,
+    source_intent: RecordPublicationIntent,
+    authorize: Callable[[Connection[Any], AddLookup], bool],
+) -> tuple[RecordPreparation, NativeSourceAdmissionReceiptV2]:
+    """Read an exact native receipt and the current edit dependencies together."""
+    space = source_intent.space_id
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        transition, receipt = _verified_source(conn, space, source, source_intent)
+        revision = transition.revision.revision_id
+        lookup = AddLookup(
+            space,
+            revision,
+            frozenset(entity_ids),
+            frozenset(),
+            frozenset(binding.evidence_ref_id for binding in receipt.bindings),
+        )
+        if authorize(conn, lookup) is not True:
+            raise PermissionError("record preparation denied")
+        parent = _current_record_parent(conn, space, revision)
+        dependencies = _dependencies(conn, lookup, transition, None, source)
+        return RecordPreparation(parent, source_intent, dependencies), receipt
 
 
 def _result(plan: RecordAdd, publication_id: str) -> KnowledgeProspectivePublicationResult:
