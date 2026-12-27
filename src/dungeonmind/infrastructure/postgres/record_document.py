@@ -18,19 +18,15 @@ from ...contracts.vnext.native_source import (
 from ...contracts.vnext.source import EvidenceRefV3
 from ...domain.canonical import canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
-from .database import PostgresDatabase, jsonb
+from .database import PostgresDatabase
 from .record_admission import RecordAdmissionSelection, _VerifiedAdmission, _verify_selection
-from .record_append import RecordTransition, _header
+from .record_append import _header
 from .record_converted_passage import (
     ConvertedExtensionSelection,
     ConvertedPassage,
     _verified_passage,
 )
-from .record_extension_passage import (
-    RecordExtensionLookup,
-    _extension_evidence_hash,
-    _verified_extension_passage,
-)
+from .record_extension_passage import RecordExtensionLookup, _verified_extension_passage
 from .record_head import _registered_header, _retained_metadata
 from .vnext_sources import (
     _read_native_record,
@@ -116,12 +112,9 @@ class RecordDocumentUse:
                     conn, replace(pin, evidence_ref_id=key), withdrawn_receipt=old
                 )
                 hashes[key] = original.intent.evidence_sha256
-        # Selected extensions share this exact parent and authorization transaction.
-        extensions: dict[str, tuple[RecordTransition, int]] = {}
-        for key in keys - root_ids:
-            hashes[key] = _extension_hash(
-                conn, pin, key, root, withdrawn, verified_root=verified, extensions=extensions
-            )
+        hashes.update(
+            _extension_hashes(conn, pin, keys - root_ids, root, withdrawn, verified_root=verified)
+        )
         parent, _ = _header(conn, pin.space_id, pin.revision_id)
         return DocumentPassageIntent(
             pin.space_id,
@@ -134,70 +127,93 @@ class RecordDocumentUse:
         )
 
 
-def _extension_hash(
+def _extension_hashes(
     conn: Connection[Any],
     pin: RecordAdmissionSelection,
-    key: str,
+    keys: frozenset[str],
     root: _Receipt,
     withdrawn: _Receipt | None,
     *,
     verified_root: _VerifiedAdmission | None,
-    extensions: dict[str, tuple[RecordTransition, int]],
-) -> str:
-    # An indexed proof locates the extension. The verifier checks the exact
-    # original publication, membership at the requested parent and withdrawal.
+) -> dict[str, str]:
+    if not keys:
+        return {}
+    # The indexed lookups locate candidates. Each selected key must have one
+    # unambiguous introduction, including across the historical proof formats.
     rows = conn.execute(
-        """SELECT e.extension_id, p.schema_version, false AS governed
-           FROM dungeonmind.knowledge_native_source_extensions e
-           JOIN dungeonmind.knowledge_publication_receipts p
-             ON p.space_id=e.space_id AND p.publication_id=e.extension_id
-           WHERE e.space_id=%s AND e.original_admission_id=%s AND e.source_revision_id=%s
-             AND e.receipt_payload->'proofs' @> %s
-           UNION ALL
-           SELECT publication_id, NULL, true FROM dungeonmind.knowledge_native_source_publications
-           WHERE space_id=%s AND original_admission_id=%s AND source_revision_id=%s
-             AND mode='new_intervals' AND receipt_payload->'proofs' @> %s""",
-        (pin.space_id, pin.admission_id, pin.source_revision_id, jsonb([{"evidence_ref_id": key}]))
-        * 2,
+        """SELECT selected.key, candidate.*
+           FROM unnest(%s::text[]) AS selected(key)
+           CROSS JOIN LATERAL (
+               SELECT e.extension_id, p.schema_version, false AS governed
+               FROM dungeonmind.knowledge_native_source_extensions e
+               JOIN dungeonmind.knowledge_publication_receipts p
+                 ON p.space_id=e.space_id AND p.publication_id=e.extension_id
+               WHERE e.space_id=%s AND e.original_admission_id=%s AND e.source_revision_id=%s
+                 AND e.receipt_payload->'proofs' @>
+                     jsonb_build_array(jsonb_build_object('evidence_ref_id', selected.key))
+               UNION ALL
+               SELECT publication_id, NULL, true
+               FROM dungeonmind.knowledge_native_source_publications
+               WHERE space_id=%s AND original_admission_id=%s AND source_revision_id=%s
+                 AND mode='new_intervals' AND receipt_payload->'proofs' @>
+                     jsonb_build_array(jsonb_build_object('evidence_ref_id', selected.key))
+           ) candidate""",
+        (sorted(keys), *((pin.space_id, pin.admission_id, pin.source_revision_id) * 2)),
     ).fetchall()
-    if len(rows) != 1:
+    if len(rows) != len(keys) or {row["key"] for row in rows} != keys:
         raise PersistenceIntegrityError("missing or ambiguous document extension")
-    extension = rows[0]["extension_id"]
-    if rows[0]["governed"]:
-        return _governed_hash(conn, pin, key, extension, root)
-    if rows[0]["schema_version"] == "dm_knowledge_publication_receipt_v1":
-        if not isinstance(root, NativeSourceAdmissionReceiptV1):
-            raise PersistenceIntegrityError("converted extension requires original admission")
-        selected = ConvertedExtensionSelection(
-            **asdict(replace(pin, evidence_ref_id=key)), extension_id=extension
+
+    grouped: dict[tuple[str, str | None, bool], set[str]] = {}
+    for row in rows:
+        identity = (row["extension_id"], row["schema_version"], row["governed"])
+        grouped.setdefault(identity, set()).add(row["key"])
+
+    hashes = {}
+    for (extension, schema_version, governed), refs in grouped.items():
+        if governed:
+            for key in refs:
+                hashes[key] = _governed_hash(conn, pin, key, extension, root)
+            continue
+        if schema_version == "dm_knowledge_publication_receipt_v1":
+            if not isinstance(root, NativeSourceAdmissionReceiptV1):
+                raise PersistenceIntegrityError("converted extension requires original admission")
+            for key in refs:
+                selected = ConvertedExtensionSelection(
+                    **asdict(replace(pin, evidence_ref_id=key)), extension_id=extension
+                )
+                result = _verified_passage(
+                    conn, selected, withdrawn_receipt=root if withdrawn else None
+                )
+                hashes[key] = result.intent.evidence_sha256
+            continue
+
+        key = min(refs)
+        lookup = RecordExtensionLookup(
+            pin.space_id,
+            pin.revision_id,
+            pin.source_epoch,
+            extension,
+            key,
+            pin.source_artifact_id,
+            pin.source_revision_id,
+            pin.body_sha256,
         )
-        result = _verified_passage(conn, selected, withdrawn_receipt=root if withdrawn else None)
-        return result.intent.evidence_sha256
-    cached = extensions.get(extension)
-    if cached is not None:
-        transition, event = cached
-        return _extension_evidence_hash(conn, transition, key, event)
-    lookup = RecordExtensionLookup(
-        pin.space_id,
-        pin.revision_id,
-        pin.source_epoch,
-        extension,
-        key,
-        pin.source_artifact_id,
-        pin.source_revision_id,
-        pin.body_sha256,
-    )
-    saved = _verified_extension_passage(
-        conn, lookup, withdrawn_receipt=withdrawn, verified_root=verified_root
-    )
-    if (
-        isinstance(saved, ConvertedPassage)
-        or saved.receipt != root
-        or (saved.extension is None) != (withdrawn is not None)
-    ):
-        raise PersistenceIntegrityError("extension differs from document")
-    extensions[extension] = saved.transition, saved.selected_event_id
-    return saved.transition.opened["evidence", key][1]
+        saved = _verified_extension_passage(
+            conn,
+            lookup,
+            withdrawn_receipt=withdrawn,
+            verified_root=verified_root,
+            additional_evidence_ref_ids=frozenset(refs - {key}),
+        )
+        if (
+            isinstance(saved, ConvertedPassage)
+            or saved.receipt != root
+            or (saved.extension is None) != (withdrawn is not None)
+        ):
+            raise PersistenceIntegrityError("extension differs from document")
+        for ref in refs:
+            hashes[ref] = saved.transition.opened["evidence", ref][1]
+    return hashes
 
 
 def _governed_hash(

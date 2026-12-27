@@ -91,7 +91,6 @@ class _VerifiedExtension:
     transition: RecordTransition
     receipt: NativeSourceAdmissionReceiptV1 | NativeSourceAdmissionReceiptV2
     extension: RecordExtensionReceipt | None
-    selected_event_id: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,8 +139,9 @@ def _verified_extension_passage(
     | NativeSourceAdmissionReceiptV2
     | None = None,
     verified_root: _VerifiedAdmission | None = None,
+    additional_evidence_ref_ids: frozenset[str] = frozenset(),
 ) -> _VerifiedExtension | ConvertedPassage:
-    """Resolve the extension after authorization. Any root proof is from this transaction."""
+    """Resolve one extension for evidence already authorized in this transaction."""
     space = pin.space_id
     selected = _retained_metadata(conn, space, pin.revision_id)
     if selected is None:
@@ -173,6 +173,10 @@ def _verified_extension_passage(
         raise PersistenceIntegrityError("extension outside selected history")
     admission_id = row["original_admission_id"]
     if not isinstance(child, RecordRevision):
+        if additional_evidence_ref_ids:
+            raise PersistenceIntegrityError(
+                "converted extensions require individual passage proofs"
+            )
         if withdrawn_receipt is not None:
             raise PersistenceIntegrityError("converted extension requires its original proof")
         legacy = ConvertedExtensionSelection(
@@ -221,27 +225,17 @@ def _verified_extension_passage(
     extension = _audit_extension(conn, intent, transition, introduced, row, verified_root=verified)
     # The audit binds the stored epoch and all opened evidence even when
     # withdrawal suppresses the companion. Only the transition is usable then.
-    if row["source_authority_epoch"] > pin.source_epoch:
-        raise PersistenceIntegrityError("extension evidence absent at selected revision")
-    _extension_evidence_hash(conn, transition, pin.evidence_ref_id, at)
-    return _VerifiedExtension(intent, transition, receipt, extension, at)
-
-
-def _extension_evidence_hash(
-    conn: Connection[Any],
-    transition: RecordTransition,
-    evidence_ref_id: str,
-    selected_event_id: int,
-) -> str:
-    opened = transition.opened.get(("evidence", evidence_ref_id))
-    if (
-        opened is None
-        or not conn.execute(
-            """SELECT 1 FROM dungeonmind.knowledge_record_versions
-           WHERE space_id=%s AND kind='evidence' AND record_id=%s AND start_at=%s
-             AND (end_at IS NULL OR end_at>%s)""",
-            (transition.revision.space_id, evidence_ref_id, transition.event_id, selected_event_id),
-        ).fetchone()
+    keys = additional_evidence_ref_ids | {pin.evidence_ref_id}
+    if row["source_authority_epoch"] > pin.source_epoch or any(
+        ("evidence", key) not in transition.opened for key in keys
     ):
         raise PersistenceIntegrityError("extension evidence absent at selected revision")
-    return opened[1]
+    visible = conn.execute(
+        """SELECT record_id FROM dungeonmind.knowledge_record_versions
+           WHERE space_id=%s AND kind='evidence' AND record_id=ANY(%s) AND start_at=%s
+             AND (end_at IS NULL OR end_at>%s)""",
+        (space, sorted(keys), introduced, at),
+    )
+    if {item["record_id"] for item in visible} != keys:
+        raise PersistenceIntegrityError("extension evidence absent at selected revision")
+    return _VerifiedExtension(intent, transition, receipt, extension)
