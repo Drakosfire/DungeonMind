@@ -282,6 +282,9 @@ def test_current_copy_appends_prove_both_intents_without_export(record_seed, mon
     source = command("guest:edit-source", copy.revision_id)
     source_intent = source.prepare(db)
     source.dispatch(db, source_intent)
+    # Another World can legitimately use the next global event ID.
+    elsewhere = _operation(parent, pins)
+    elsewhere.dispatch(db, elsewhere.prepare(db))
     edit = command("guest:edit-change", source_intent.expected_published_revision_id)
     edit_intent = edit.prepare(db)
     pin = CopiedRecordAppendSelection(

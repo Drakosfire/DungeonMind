@@ -81,21 +81,30 @@ def read_current_copied_record_appends(
         _require_allocation(conn, pin.allocation_id, pin.space_id)
         if not _native_copy_pin(conn, pin.space_id, pin.base_revision_id):
             return None
-        head, _ = _registered_header(conn, pin.space_id, None)
+        head, head_step = _registered_header(conn, pin.space_id, None)
         if (not isinstance(head, RecordRevision)
                 or head.revision_id != pin.change.expected_published_revision_id
                 or head.parent_revision_id != pin.source.expected_published_revision_id
                 or head.closed):
             return None
-        source_header, _ = _header(conn, pin.space_id, head.parent_revision_id)
+        source_header, source_step = _header(conn, pin.space_id, head.parent_revision_id)
         if (not isinstance(source_header, RecordRevision)
                 or source_header.parent_revision_id != pin.base_revision_id
                 or source_header.closed):
             return None
-        base, step = _header(conn, pin.space_id, pin.base_revision_id)
+        base, base_step = _header(conn, pin.space_id, pin.base_revision_id)
         if not isinstance(base, RecordRevision):
             return None
-        _require_copy_completion(conn, pin.space_id, step)
+        _require_copy_completion(conn, pin.space_id, base_step)
+        events = conn.execute(
+            """SELECT event_id FROM dungeonmind.knowledge_head_events
+               WHERE space_id=%s AND event_id>%s AND event_id<=%s
+               ORDER BY event_id LIMIT 3""",
+            (pin.space_id, base_step, head_step),
+        ).fetchall()
+        # IDs are global, but row intervals move with the events in this copy.
+        if [event["event_id"] for event in events] != [source_step, head_step]:
+            return None
 
         source = _verify_transition(conn, pin.source, require_open=True)
         change = _verify_transition(conn, pin.change, require_open=True)
