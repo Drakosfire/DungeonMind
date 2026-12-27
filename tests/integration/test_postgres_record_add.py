@@ -38,8 +38,11 @@ def admitted(isolated, request):
     with db.transaction() as conn:
         conn.execute(TRUNCATE_SQL)
     repo = PostgresNativeSourceEvidenceRepository(db)
+    variant = getattr(request, "param", None)
     graph = genesis_command().graph_payload
-    if getattr(request, "param", None) == "unsorted":
+    if variant == "native_only":
+        graph = {key: [] for key in graph}
+    if variant == "unsorted":
         graph["entities"].append({"schema_version": "dm_entity_v1", "entity_id": "ent:00"})
     parent = repo.publish_revision(genesis_command(payload=graph))
     convert_fixture(db, parent.revision)

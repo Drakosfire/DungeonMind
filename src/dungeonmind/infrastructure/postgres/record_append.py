@@ -222,6 +222,7 @@ def commit_record_append(
     check_access: Callable[[Connection[Any]], None],
     expected_parent_revision_id: str,
     plan_locked: Callable[[Connection[Any], KnowledgeRevision | RecordRevision], RecordAppend],
+    allow_empty: bool = False,
 ) -> None:
     """Dispatch only. Reconcile on a fresh connection before reporting success.
 
@@ -257,7 +258,7 @@ def commit_record_append(
             or RecordPublicationIntent.from_plan(intent.publication_id, child) != intent
             or child.closed != 0
             or child.opened != len(append.rows)
-            or not append.rows
+            or (not append.rows and not allow_empty)
         ):
             raise PersistenceIntegrityError("locked append differs from prepared intent")
         rid = child.revision_id
