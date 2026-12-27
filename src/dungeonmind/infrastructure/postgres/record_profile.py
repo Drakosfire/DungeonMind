@@ -51,7 +51,7 @@ class PostgresRecordProfileRepository(PostgresKnowledgeRevisionRepository):
         ):
             raise PersistenceIntegrityError("invalid profile transition descriptors")
         if isinstance(parent, RecordRevision):
-            _verify_suffix(conn, space, parent)
+            _verify_suffix(conn, space, parent, step)
             digest = canonical_sha256(_record_graph(conn, parent, step))
         else:
             imported = _read_imported_revision(conn, space, rid)

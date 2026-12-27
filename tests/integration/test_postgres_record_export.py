@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from psycopg import Connection
 
 from dungeonmind.application.vnext.materialization import decode_native_graph_payload
 from dungeonmind.application.vnext.native_source_admission import (
@@ -11,7 +12,10 @@ from dungeonmind.application.vnext.native_source_admission import (
 )
 from dungeonmind.domain.canonical import canonical_json
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import (
+    PostgresNativeSourceEvidenceRepository,
+    record_append,
+)
 from dungeonmind.infrastructure.postgres.record_export import export_record_graph
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.conftest import TRUNCATE_SQL
@@ -62,7 +66,7 @@ def _publish(db, command):
     return command.read(db, pin)
 
 
-def test_pin_source_person_and_link_independently(admitted):
+def test_pin_source_person_and_link_independently(admitted, monkeypatch):
     db, receipt, make = admitted
     source = receipt.publication_receipt.published_revision_id
     before = _export(db, source)
@@ -76,7 +80,30 @@ def test_pin_source_person_and_link_independently(admitted):
     assert ids["entity-op"] in {e["entity_id"] for e in json.loads(after)["entities"]}
     previous = {a["assertion_id"] for a in json.loads(after)["assertions"]}
     assert {ids["Scout"], ids["Guide"]} <= previous
-    current = json.loads(_export(db, link.published_revision_id))
+    checked_headers = []
+    receipt_reads = []
+    read_header = record_append._verify_record_header
+    execute = Connection.execute
+
+    def observe_header(row, space, revision_id):
+        checked_headers.append(revision_id)
+        return read_header(row, space, revision_id)
+
+    def observe_query(conn, query, *args, **kwargs):
+        statement = str(query)
+        if (
+            "FROM dungeonmind.knowledge_publication_receipts" in statement
+            and "record_fingerprint" in statement
+        ):
+            receipt_reads.append(statement)
+        return execute(conn, query, *args, **kwargs)
+
+    with monkeypatch.context() as observed:
+        observed.setattr(record_append, "_verify_record_header", observe_header)
+        observed.setattr(Connection, "execute", observe_query)
+        current = json.loads(_export(db, link.published_revision_id))
+    assert checked_headers == [link.published_revision_id, person.published_revision_id, source]
+    assert len(receipt_reads) == 1
     assert {a["assertion_id"] for a in current["assertions"]} == previous | {
         link.results[0].durable_id
     }
