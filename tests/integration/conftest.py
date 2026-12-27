@@ -22,6 +22,8 @@ if importlib.util.find_spec("psycopg") is None:
     collect_ignore_glob = ["*"]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+# Legacy publication and mixed-history tests build snapshots for isolated recovery.
+RECOVERY_SCHEMA = "0053_direct_record_retirement"
 
 TRUNCATE_SQL = """
 TRUNCATE TABLE
@@ -84,7 +86,7 @@ def database_url() -> str:
 def migrated_database(database_url: str) -> str:
     env = {**os.environ, "DUNGEONMIND_DATABASE_URL": database_url}
     result = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        [sys.executable, "-m", "alembic", "upgrade", RECOVERY_SCHEMA],
         cwd=REPO_ROOT,
         env=env,
         check=False,
@@ -93,7 +95,8 @@ def migrated_database(database_url: str) -> str:
     )
     if result.returncode != 0:
         pytest.fail(
-            f"alembic upgrade head failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            f"alembic upgrade {RECOVERY_SCHEMA} failed:"
+            f"\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         )
     return database_url
 

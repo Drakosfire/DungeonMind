@@ -128,7 +128,9 @@ uv run python scripts/eldyrwild_world_authority_recovery.py restore \
   --dump-path /home/drakosfire/Projects/DungeonOverMind/.env-backup/eldyrwild-v4-repair-20260823T215423Z/dungeonmind_cutover_live.dump
 ```
 
-`restore` runs `pg_restore`, then `alembic upgrade head`, then `check`.
+`restore` runs `pg_restore`, upgrades pre-cutover archives through
+`0053_direct_record_retirement`, then runs `check`. Archives that already
+enforce record-only storage keep their restored migration revision.
 `READY` is required before Buddy dogfood.
 
 Check only:

@@ -11,6 +11,8 @@ from urllib.parse import urlparse, urlunparse
 
 import pytest
 
+from tests.integration.conftest import RECOVERY_SCHEMA
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 EXPECTED_TABLES = {
@@ -93,7 +95,7 @@ def test_vector_extension_and_schema_tables(db) -> None:
 
         version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
         assert version is not None
-        assert version["version_num"] == "0053_direct_record_retirement"
+        assert version["version_num"] == RECOVERY_SCHEMA
 
         constraints = conn.execute(
             """
@@ -185,7 +187,7 @@ def test_restore_under_an_unexpected_definer_refuses_writes(db) -> None:
 
 
 @pytest.mark.integration
-def test_migrate_empty_database_roundtrip(database_url: str) -> None:
+def test_migrate_recovery_schema_roundtrip(database_url: str) -> None:
     """empty → upgrade → assert → downgrade base → upgrade → smoke publish."""
     psycopg = pytest.importorskip("psycopg")
     from tests.conftest import make_publish
@@ -238,7 +240,7 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
             with psycopg.connect(target) as conn:
                 conn.execute(grant)
             refused = subprocess.run(
-                [sys.executable, "-m", "alembic", "upgrade", "head"],
+                [sys.executable, "-m", "alembic", "upgrade", RECOVERY_SCHEMA],
                 cwd=REPO_ROOT,
                 env=env,
                 capture_output=True,
@@ -254,13 +256,13 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
                 """).fetchone() == ("0025_native_span_terms", None, 1)
                 conn.execute(revoke)
         for args in (
-            ["upgrade", "head"],
+            ["upgrade", RECOVERY_SCHEMA],
             ["downgrade", "0026_confirmed_deletion"],
-            ["upgrade", "head"],
+            ["upgrade", RECOVERY_SCHEMA],
             ["downgrade", "0013_adopted_withdrawal_v1"],
-            ["upgrade", "head"],
+            ["upgrade", RECOVERY_SCHEMA],
             ["downgrade", "base"],
-            ["upgrade", "head"],
+            ["upgrade", RECOVERY_SCHEMA],
         ):
             result = subprocess.run(
                 [sys.executable, "-m", "alembic", *args],
@@ -283,7 +285,7 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
         database = PostgresDatabase(target)
         with database.connect() as conn:
             version = conn.execute("SELECT version_num FROM dungeonmind.alembic_version").fetchone()
-            assert version["version_num"] == "0053_direct_record_retirement"
+            assert version["version_num"] == RECOVERY_SCHEMA
             tables = conn.execute(
                 """
                 SELECT COUNT(*) AS n
@@ -315,7 +317,7 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
             _insert(conn, "retired", True)
             _insert(conn, "conflict", False)
             _insert(conn, "conflict", True)
-        result = migrate("upgrade", "head")
+        result = migrate("upgrade", RECOVERY_SCHEMA)
         assert result.returncode != 0 and "world_identity_claim_pkey" in result.stderr
         with database.connect() as conn:
             assert conn.execute("""
@@ -324,12 +326,12 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
             """).fetchone() == dict(version_num="0027_deletion_guard_owner", claims=None)
             conn.execute("DELETE FROM dungeonmind.knowledge_spaces WHERE space_id='conflict'")
             conn.execute("INSERT INTO dungeonmind.worlds VALUES ('conflict', now())")
-        result = migrate("upgrade", "head")
+        result = migrate("upgrade", RECOVERY_SCHEMA)
         assert result.returncode != 0 and "world_identity_claim_pkey" in result.stderr
         with database.connect() as conn:
             conn.execute("DELETE FROM dungeonmind.worlds WHERE world_id='conflict'")
             _insert(conn, "damaged", True, receipt={"purge_id": "wrong"})
-        result = migrate("upgrade", "head")
+        result = migrate("upgrade", RECOVERY_SCHEMA)
         assert result.returncode != 0 and "receipt_purge_identity" in result.stderr
         with database.connect() as conn:
             assert conn.execute("""
@@ -344,7 +346,7 @@ def test_migrate_empty_database_roundtrip(database_url: str) -> None:
                 ALTER TABLE dungeonmind.knowledge_deletion_receipts
                     ENABLE TRIGGER protect_deletion_receipt;
             """)
-        result = migrate("upgrade", "head")
+        result = migrate("upgrade", RECOVERY_SCHEMA)
         assert result.returncode == 0, result.stderr
         with database.connect() as conn:
             assert conn.execute("""
@@ -405,7 +407,7 @@ def _roundtrip_native_positions(database, migrate):
             "WHERE event_id=%s",
             (positions[1][0],),
         )
-    result = migrate("upgrade", "head")
+    result = migrate("upgrade", RECOVERY_SCHEMA)
     assert result.returncode != 0 and "native publication history" in result.stderr
     with database.connect() as conn:
         assert conn.execute("""
@@ -418,9 +420,9 @@ def _roundtrip_native_positions(database, migrate):
             (rid, positions[1][0]),
         )
     for args in (
-        ("upgrade", "head"),
+        ("upgrade", RECOVERY_SCHEMA),
         ("downgrade", "0029_deletion_decision"),
-        ("upgrade", "head"),
+        ("upgrade", RECOVERY_SCHEMA),
     ):
         result = migrate(*args)
         assert result.returncode == 0, result.stderr

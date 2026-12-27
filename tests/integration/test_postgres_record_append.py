@@ -27,7 +27,7 @@ from dungeonmind.infrastructure.postgres.record_append import (
     commit_record_append,
     read_record_append,
 )
-from tests.integration.conftest import TRUNCATE_SQL
+from tests.integration.conftest import RECOVERY_SCHEMA, TRUNCATE_SQL
 from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_migrations import _admin_url, _replace_db
 from tests.integration.test_postgres_vnext_native_source_admission import _init
@@ -45,7 +45,7 @@ def isolated(database_url):
         admin.execute(f'CREATE DATABASE "{name}"')
         try:
             subprocess.run(
-                [sys.executable, "-m", "alembic", "upgrade", "head"],
+                [sys.executable, "-m", "alembic", "upgrade", RECOVERY_SCHEMA],
                 cwd=Path(__file__).parents[2],
                 env={**os.environ, "DUNGEONMIND_DATABASE_URL": url},
                 check=True,

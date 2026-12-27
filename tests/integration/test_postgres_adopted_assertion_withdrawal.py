@@ -28,6 +28,7 @@ from dungeonmind.domain.errors import (
 from dungeonmind.infrastructure.postgres.existing_world_adoption import (
     PostgresExistingWorldAdoptionRepository,
 )
+from tests.integration.conftest import RECOVERY_SCHEMA
 from tests.integration.test_migrations import REPO_ROOT
 from tests.unit.test_adopted_assertion_withdrawal import _add_three_pc_commands, _drift_parent
 from tests.unit.test_existing_world_adoption import (
@@ -434,7 +435,7 @@ def test_migration_couples_locator_version_and_preserves_append_only_receipts(
                 ).fetchone()
                 assert locator["is_nullable"] == "NO"
     finally:
-        result = _alembic(database_url, "upgrade", "head")
+        result = _alembic(database_url, "upgrade", RECOVERY_SCHEMA)
         assert result.returncode == 0, result.stderr
     assert _counts(pg, command.world_id) == before
     assert pg.existing_world_adoptions.withdraw_adopted_assertion(command) == receipt

@@ -231,9 +231,11 @@ Use [record_history.py](../../scripts/record_history.py) from the Core
 checkout with the locked PostgreSQL extra. This is a maintenance tool for
 an isolated, owner-preserving restore with writers stopped. Keep the
 backup, pins and reports private. The command never changes constraints,
-roles, source permissions or application bindings. Rehearse on migration
-0051 or later. If the schema still refuses conversion, inspect the installed
-revision and restore target. Never drop the constraints by hand.
+roles, source permissions or application bindings. Use Core 0051 through
+0053 for mixed-storage rehearsal. For a pre-cutover archive, stop at
+`alembic upgrade 0053_direct_record_retirement` until the isolated restore
+has passed reconstruction and conversion. If the schema refuses conversion,
+inspect the installed revision and restore target.
 
 Set `DUNGEONMIND_OFFLINE_DATABASE_URL` privately to the direct PostgreSQL
 connection string for the copy, including the database name. Use a
