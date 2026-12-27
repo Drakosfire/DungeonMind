@@ -208,6 +208,80 @@ def _command(
     return command
 
 
+def _copy_binding(
+    operation_id: str,
+    source_space_id: str,
+    source_revision_id: str,
+    created_at: datetime,
+    domain_contract: DomainContractDescriptor,
+    semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
+    audience_labels: Sequence[str],
+) -> str:
+    if any(
+        not isinstance(v, str) or not v.strip() or v != v.strip()
+        for v in (operation_id, source_space_id, source_revision_id)
+    ):
+        raise NativeWorldCopyError("exact operation and source identities are required")
+    if created_at.utcoffset() is None:
+        raise NativeWorldCopyError("copy time must be timezone-aware")
+    if any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in audience_labels):
+        raise NativeWorldCopyError("invalid audience labels")
+    labels = tuple(sorted(set(audience_labels)))
+    return canonical_sha256(
+        {
+            "source_space_id": source_space_id,
+            "source_revision_id": source_revision_id,
+            "created_at": created_at.isoformat(),
+            "domain": domain_contract.model_dump(mode="json"),
+            "profile": semantic_profile.model_dump(mode="json"),
+            "audience_labels": labels,
+        }
+    )
+
+
+def _copied_admission(
+    target: str,
+    parent_id: str,
+    created_at: datetime,
+    binding: str,
+    key: tuple[str, str],
+    group: dict[str, Any],
+) -> NativeTextSourceAdmissionV1:
+    native = group["native"]
+    artifact = native.source_artifact
+    source_binding = canonical_sha256(
+        {"binding": binding, "artifact": key[0], "revision": key[1]}
+    )
+    admission_id = f"native-copy-source:{source_binding}"
+    return NativeTextSourceAdmissionV1(
+        space_id=target,
+        admission_id=admission_id,
+        expected_parent_revision_id=parent_id,
+        created_at=created_at,
+        body_text=native.body_bytes.decode("utf-8"),
+        expected_body_sha256=hashlib.sha256(native.body_bytes).hexdigest(),
+        source_classification=artifact.source_classification,
+        authority=artifact.authority,
+        visibility=artifact.visibility,
+        foreign_refs=artifact.foreign_refs,
+        domain_metadata=artifact.domain_metadata,
+        origin=group["origin"],
+        spans=group["spans"],
+    )
+
+
+def _rebind_copy_evidence(graph: dict[str, Any], evidence_map: dict[str, str]) -> None:
+    expected = {item["evidence_ref_id"] for item in graph["evidence"]}
+    if set(evidence_map) != expected:
+        raise PersistenceIntegrityError("copied evidence is incomplete")
+    for assertion in graph["assertions"]:
+        assertion["metadata"]["evidence_ref_ids"] = [
+            evidence_map[x] for x in assertion["metadata"]["evidence_ref_ids"]
+        ]
+    for alias in graph["aliases"]:
+        alias["evidence_ref_ids"] = [evidence_map[x] for x in alias["evidence_ref_ids"]]
+
+
 def copy_native_world(
     *,
     repository: NativeSourceEvidenceRepository,
@@ -225,26 +299,11 @@ def copy_native_world(
     must keep the destination private until this method succeeds. Unsupported or
     inaccessible source evidence fails closed; it is never omitted.
     """
-    if any(
-        not isinstance(v, str) or not v.strip() or v != v.strip()
-        for v in (operation_id, source_space_id, source_revision_id)
-    ):
-        raise NativeWorldCopyError("exact operation and source identities are required")
-    if created_at.utcoffset() is None:
-        raise NativeWorldCopyError("copy time must be timezone-aware")
-    if any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in audience_labels):
-        raise NativeWorldCopyError("invalid audience labels")
-    labels = tuple(sorted(set(audience_labels)))
-    binding = canonical_sha256(
-        {
-            "source_space_id": source_space_id,
-            "source_revision_id": source_revision_id,
-            "created_at": created_at.isoformat(),
-            "domain": domain_contract.model_dump(mode="json"),
-            "profile": semantic_profile.model_dump(mode="json"),
-            "audience_labels": labels,
-        }
+    binding = _copy_binding(
+        operation_id, source_space_id, source_revision_id, created_at, domain_contract,
+        semantic_profile, audience_labels,
     )
+    labels = tuple(sorted(set(audience_labels)))
     allocation = f"native-world-copy:{operation_id}"
     get_allocation = getattr(repository, "get_space_provisioning_receipt", None)
     if not callable(get_allocation):
@@ -306,27 +365,7 @@ def copy_native_world(
     parent_id = bound.published_revision_id
     for key in sorted(groups):
         group = groups[key]
-        native = group["native"]
-        artifact = native.source_artifact
-        source_binding = canonical_sha256(
-            {"binding": binding, "artifact": key[0], "revision": key[1]}
-        )
-        admission_id = f"native-copy-source:{source_binding}"
-        request = NativeTextSourceAdmissionV1(
-            space_id=target,
-            admission_id=admission_id,
-            expected_parent_revision_id=parent_id,
-            created_at=created_at,
-            body_text=native.body_bytes.decode("utf-8"),
-            expected_body_sha256=hashlib.sha256(native.body_bytes).hexdigest(),
-            source_classification=artifact.source_classification,
-            authority=artifact.authority,
-            visibility=artifact.visibility,
-            foreign_refs=artifact.foreign_refs,
-            domain_metadata=artifact.domain_metadata,
-            origin=group["origin"],
-            spans=group["spans"],
-        )
+        request = _copied_admission(target, parent_id, created_at, binding, key, group)
         receipt = publish_native_text_source_evidence(
             repository=repository,
             request=request,
@@ -338,15 +377,7 @@ def copy_native_world(
                 raise PersistenceIntegrityError("duplicate copied evidence binding")
             evidence_map[item.client_ref] = item.evidence_ref_id
         parent_id = receipt.published_revision_id
-    expected = {item["evidence_ref_id"] for item in graph["evidence"]}
-    if set(evidence_map) != expected:
-        raise PersistenceIntegrityError("copied evidence is incomplete")
-    for assertion in graph["assertions"]:
-        assertion["metadata"]["evidence_ref_ids"] = [
-            evidence_map[x] for x in assertion["metadata"]["evidence_ref_ids"]
-        ]
-    for alias in graph["aliases"]:
-        alias["evidence_ref_ids"] = [evidence_map[x] for x in alias["evidence_ref_ids"]]
+    _rebind_copy_evidence(graph, evidence_map)
     parent = repository.get_revision(target, parent_id)
     if parent is None:
         raise PersistenceIntegrityError("copied source parent unavailable")
