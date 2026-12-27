@@ -97,6 +97,7 @@ class RecordAdmissionUse:
 
 @dataclass(frozen=True, slots=True)
 class _VerifiedAdmission:
+    selection: RecordAdmissionSelection
     transition: RecordTransition
     receipt: NativeSourceAdmissionReceiptV2
     source: _VerifiedSourceCompanion
@@ -169,4 +170,4 @@ def _verify_selection(
     )
     if {item["record_id"] for item in visible} != ids:
         raise PersistenceIntegrityError("source evidence no longer present at selection")
-    return _VerifiedAdmission(transition, receipt, source)
+    return _VerifiedAdmission(pin, transition, receipt, source)

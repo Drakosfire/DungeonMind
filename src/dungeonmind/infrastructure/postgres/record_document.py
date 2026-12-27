@@ -19,7 +19,7 @@ from ...contracts.vnext.source import EvidenceRefV3
 from ...domain.canonical import canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase, jsonb
-from .record_admission import RecordAdmissionSelection, _verify_selection
+from .record_admission import RecordAdmissionSelection, _VerifiedAdmission, _verify_selection
 from .record_append import _header
 from .record_converted_passage import (
     ConvertedExtensionSelection,
@@ -113,7 +113,7 @@ class RecordDocumentUse:
                 )
                 hashes[key] = original.intent.evidence_sha256
         for key in keys - root_ids:
-            hashes[key] = _extension_hash(conn, pin, key, root, withdrawn)
+            hashes[key] = _extension_hash(conn, pin, key, root, withdrawn, verified_root=verified)
         parent, _ = _header(conn, pin.space_id, pin.revision_id)
         return DocumentPassageIntent(
             pin.space_id,
@@ -132,6 +132,8 @@ def _extension_hash(
     key: str,
     root: _Receipt,
     withdrawn: _Receipt | None,
+    *,
+    verified_root: _VerifiedAdmission | None,
 ) -> str:
     # An indexed proof locates the extension. The verifier checks the exact
     # original publication, membership at the requested parent and withdrawal.
@@ -172,7 +174,9 @@ def _extension_hash(
         pin.source_revision_id,
         pin.body_sha256,
     )
-    saved = _verified_extension_passage(conn, lookup, withdrawn_receipt=withdrawn)
+    saved = _verified_extension_passage(
+        conn, lookup, withdrawn_receipt=withdrawn, verified_root=verified_root
+    )
     if (
         isinstance(saved, ConvertedPassage)
         or saved.receipt != root

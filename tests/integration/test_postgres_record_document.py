@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from dungeonmind.infrastructure.postgres import vnext_knowledge
+from dungeonmind.infrastructure.postgres import record_admission, vnext_knowledge
 from dungeonmind.infrastructure.postgres.record_document import RecordDocumentUse
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_extension_dependent import selected
@@ -30,6 +30,22 @@ def _group(db, root, edit):
         source_intent=source.prepare(db),
         expected_parent_header_sha256=None,
     )
+
+
+@pytest.mark.parametrize("selected", ["record"], indirect=True)
+def test_document_preparation_reads_the_original_companion_once(selected, monkeypatch):
+    db, _, root, edit = selected
+    read = record_admission._load_source_companion
+    calls = []
+
+    def count(conn, space_id, admission_id):
+        calls.append((space_id, admission_id))
+        return read(conn, space_id, admission_id)
+
+    monkeypatch.setattr(record_admission, "_load_source_companion", count)
+    command = _group(db, root, edit)
+    assert command.source_intent.admission_id == root.publication_receipt.publication_id
+    assert calls == [(root.publication_receipt.space_id, root.publication_receipt.publication_id)]
 
 
 @pytest.mark.parametrize("sent", [False, True])
