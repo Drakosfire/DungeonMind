@@ -13,8 +13,7 @@ from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import RecordTransition, _header, _verify_transition
 from .record_head import _retained_metadata
-from .record_source import _read_source
-from .record_source_audit import _stored_request
+from .record_source import _load_source_companion, _verify_source_companion
 from .vnext_sources import _reject_cross_format_admission
 
 
@@ -110,12 +109,7 @@ def _verify_selection(
         or (withdrawn_receipt is None and pin.source_epoch != metadata.source_epoch)
     ):
         raise PermissionError("record source authority changed")
-    row = conn.execute(
-        """SELECT schema_version,published_revision_id
-           FROM dungeonmind.knowledge_native_source_admissions
-           WHERE space_id=%s AND admission_id=%s""",
-        (space, pin.admission_id),
-    ).fetchone()
+    row = _load_source_companion(conn, space, pin.admission_id)
     if row is None:
         raise PersistenceIntegrityError("missing source admission")
     if row["schema_version"] == "dm_native_source_admission_receipt_v1":
@@ -127,8 +121,9 @@ def _verify_selection(
     transition = _verify_transition(conn, intent, verified_header=(child, step))
     if transition is None or transition.revision != child:
         raise PersistenceIntegrityError("missing record source transition")
-    request = _stored_request(conn, child, step, pin.admission_id)
-    receipt = _read_source(conn, intent, request, transition, expected_receipt=withdrawn_receipt)
+    receipt, body_sha256 = _verify_source_companion(
+        conn, intent, transition, row, expected_receipt=withdrawn_receipt
+    )
     if withdrawn_receipt is not None:
         if receipt is not None:
             raise PermissionError("source is still active")
@@ -142,7 +137,7 @@ def _verify_selection(
         receipt.source_authority_epoch > pin.source_epoch
         or receipt.source_artifact_id != pin.source_artifact_id
         or receipt.source_revision_id != pin.source_revision_id
-        or request.expected_body_sha256 != pin.body_sha256
+        or body_sha256 != pin.body_sha256
         or pin.evidence_ref_id not in ids
     ):
         raise PersistenceIntegrityError("admitted source identity differs")

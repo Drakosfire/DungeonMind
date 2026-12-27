@@ -76,6 +76,10 @@ def test_exact_admission_current_and_historical_without_snapshot(mixed, monkeypa
         patch.setattr(record_append, "_header", track_header(record_append._header))
         assert _read(db, selection, allow) == first
         assert headers == [child]
+        companions = [
+            q for q in queries if "FROM dungeonmind.knowledge_native_source_admissions" in q
+        ]
+        assert len(companions) == 1 and "body_bytes" in companions[0]
         assert not any(
             re.search(r"\bgraph_payload\b(?! IS NOT NULL)|jsonb_agg", q, re.I) for q in queries
         )
