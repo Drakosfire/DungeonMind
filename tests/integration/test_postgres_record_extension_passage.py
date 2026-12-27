@@ -52,6 +52,7 @@ def test_exact_selection_and_legacy_routing(extended, monkeypatch):
     root_id = root.publication_receipt.publication_id
     root_reads = []
     extension_receipt_reads = []
+    retained_selection_reads = []
 
     def check(conn, query, *args, **kwargs):
         sql = " ".join(str(query).lower().split())
@@ -60,6 +61,11 @@ def test_exact_selection_and_legacy_routing(extended, monkeypatch):
         )
         assert "jsonb_agg" not in sql
         params = args[0] if args else kwargs.get("params", ())
+        if "graph_payload is not null as has_snapshot" in sql and params == (
+            pin.space_id,
+            pin.revision_id,
+        ):
+            retained_selection_reads.append(params)
         if (
             "from dungeonmind.knowledge_native_source_admissions a" in sql
             and root_id in (params or ())
@@ -83,6 +89,7 @@ def test_exact_selection_and_legacy_routing(extended, monkeypatch):
     assert extension_receipt_reads == [extension.extension_id]
     if isinstance(root, NativeSourceAdmissionReceiptV2):
         assert root_reads == [(pin.space_id, root_id)]
+        assert retained_selection_reads == [(pin.space_id, pin.revision_id)]
     if legacy:
         selection = replace(
             _lookup(legacy), revision_id=pin.revision_id, source_epoch=pin.source_epoch

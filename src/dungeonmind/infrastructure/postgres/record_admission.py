@@ -12,7 +12,7 @@ from ...contracts.vnext.native_source import NativeSourceAdmissionReceiptV2
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import RecordTransition, _header, _verify_transition
-from .record_head import _retained_metadata
+from .record_head import RecordHead, _retained_metadata
 from .record_source import (
     _load_source_companion,
     _VerifiedSourceCompanion,
@@ -107,13 +107,19 @@ def _verify_selection(
     pin: RecordAdmissionSelection,
     *,
     withdrawn_receipt: NativeSourceAdmissionReceiptV2 | None = None,
+    retained_context: tuple[int, RecordHead] | None = None,
 ) -> _VerifiedAdmission | None:
-    """Use the caller's transaction after authorization, including under the writer locks."""
+    """Verify after authorization, reusing context only within the same transaction."""
     space = pin.space_id
-    selected = _retained_metadata(conn, space, pin.revision_id)
-    if selected is None:
-        return None
-    _, at, metadata = selected
+    if retained_context is None:
+        selected = _retained_metadata(conn, space, pin.revision_id)
+        if selected is None:
+            return None
+        _, at, metadata = selected
+    else:
+        at, metadata = retained_context
+        if (metadata.space_id, metadata.revision_id) != (space, pin.revision_id):
+            raise PersistenceIntegrityError("retained context differs from admission selection")
     if (
         type(pin.source_epoch) is not int
         or pin.source_epoch > metadata.source_epoch
