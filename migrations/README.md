@@ -514,13 +514,13 @@ Roll back host selection first. Downgrading to 0051 removes the opt-in
 trigger and leaves record Worlds readable. A record creation request on an
 older schema fails closed. Ordinary snapshot creation remains available.
 
-## Enforce record-only Graph storage after host cutover
+## Record-only Graph storage (0054)
 
-After Core 0053 and the host's record creation and expiry writers are live,
-use the owner connection to inventory the active registrations and stored
-snapshot payloads. Reconcile incomplete copies before converting remaining
-snapshot Worlds. Verify conversion against the original revisions and receipts.
-The final inventory must return zero in both columns.
+Fresh installs use record storage by default with `alembic upgrade head`.
+For an existing host, deploy the record creation and expiry writers and
+inventory active registrations and payloads through the owner connection.
+Reconcile incomplete copies, then convert any remaining snapshot Worlds.
+Verify the original revisions and receipts. Both counts must be zero.
 
 ```sql
 SELECT
@@ -530,17 +530,17 @@ SELECT
      WHERE graph_payload IS NOT NULL) AS snapshot_payloads;
 ```
 
-On the verified target database, apply
-[enforce_record_only_storage.sql](../scripts/enforce_record_only_storage.sql)
-with `psql -X -v ON_ERROR_STOP=1 -f scripts/enforce_record_only_storage.sql`
-in a maintenance window. PostgreSQL validates the registration constraint and
-swaps the default and selector in one transaction. The existing revision
-foreign key prevents snapshot writes against record registrations. The command
-leaves publications, receipts, World contents and Alembic history intact.
+On the verified target database, run `alembic upgrade 0054_record_only_storage`
+under the normal deployment lock. Hosts that already had the constraint from
+the operator cutover can run the same migration. PostgreSQL validates the
+registration constraint, sets the record default and removes the selector in
+one transaction. The revision foreign key rejects snapshot writes against
+record registrations. Publications, receipts and World contents keep their
+original identities.
 
-If the commit response is lost, inspect the constraint and validate its state
-before taking further action. After a successful cutover, this reports a
-validated constraint and the inventory above remains zero.
+If the commit response is lost, inspect `dungeonmind.alembic_version` and the
+constraint before taking further action. At 0054 the constraint is validated
+and the inventory above remains zero.
 
 ```sql
 SELECT convalidated, pg_get_constraintdef(oid)
@@ -549,6 +549,8 @@ WHERE conrelid = 'dungeonmind.knowledge_graph_storage'::regclass
   AND conname = 'graph_storage_record_only';
 ```
 
-Rehearse legacy backup recovery on a separate, owner-preserving restore using
-the pinned [history procedure](../Docs/Runbooks/RUNBOOK-relational-history-rehearsal.md).
-Keep the pre-cutover backup and original pins for that purpose.
+Use the pre-cutover backup and original pins to rehearse recovery on a separate,
+owner-preserving restore at `0053_direct_record_retirement`. Follow the
+[history procedure](../Docs/Runbooks/RUNBOOK-relational-history-rehearsal.md)
+before upgrading that copy to 0054. Downgrading to 0053 restores its old
+registration default and selector without converting existing Graph contents.

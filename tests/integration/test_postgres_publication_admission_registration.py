@@ -20,6 +20,7 @@ from dungeonmind.infrastructure.postgres import (
     PostgresPublicationAdmissionRepository,
     PostgresRepositoryBundle,
 )
+from tests.integration.conftest import RECOVERY_SCHEMA
 from tests.integration.test_postgres_publication_admission import setup_pg
 from tests.unit.test_contribution_review_v2 import PROFILE, REVIEWED_AT
 from tests.unit.test_publication_admission import admission_policy
@@ -249,7 +250,7 @@ def test_installed_migration_backfills_history_rejects_ambiguous_and_refuses_pro
                     jsonb(command.graph_payload),
                 ),
             )
-        alembic(url, "upgrade", "head")
+        alembic(url, "upgrade", RECOVERY_SCHEMA)
         with pytest.raises(PersistenceIntegrityError):
             bundle.publication_admission.register(admission_policy(ref))
         # Unprotected history alone can downgrade; no protected authority is lost.
@@ -292,7 +293,7 @@ def test_installed_migration_backfills_history_rejects_ambiguous_and_refuses_pro
                     jsonb(other.graph_payload),
                 ),
             )
-        rejected = alembic(url, "upgrade", "head", check=False)
+        rejected = alembic(url, "upgrade", RECOVERY_SCHEMA, check=False)
         assert (
             rejected.returncode != 0
             and "ambiguous historical profile descriptor" in rejected.stderr
@@ -301,7 +302,7 @@ def test_installed_migration_backfills_history_rejects_ambiguous_and_refuses_pro
             conn.execute(
                 "DELETE FROM dungeonmind.graph_revisions WHERE world_id=%s", (other.world_id,)
             )
-        alembic(url, "upgrade", "head")
+        alembic(url, "upgrade", RECOVERY_SCHEMA)
         # Valid direct finalized-review history survives a downgrade/re-upgrade
         # as irreversible unprotected use too, even without a graph using its profile.
         migration_lane = setup_pg(bundle, protected=False)
@@ -324,7 +325,7 @@ def test_installed_migration_backfills_history_rejects_ambiguous_and_refuses_pro
             _build_review_state(submission(upgrade_intent(intent)))
         )
         alembic(url, "downgrade", "0016_operator_source_attestation")
-        alembic(url, "upgrade", "head")
+        alembic(url, "upgrade", RECOVERY_SCHEMA)
         with pytest.raises(PersistenceIntegrityError):
             bundle.publication_admission.register(admission_policy(review_only_ref))
         bundle.publication_admission.register(admission_policy(unused_ref()))

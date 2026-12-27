@@ -117,8 +117,8 @@ jobs:
               conn.execute("CREATE ROLE dungeonmind_deletion_guard NOLOGIN NOINHERIT")
           PY
 
-      - name: Migrate
-        run: uv run alembic upgrade head
+      - name: Migrate the historical integration fixture
+        run: uv run alembic upgrade 0053_direct_record_retirement
 
       - name: Integration tests
         run: uv run pytest -m integration

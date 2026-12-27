@@ -291,19 +291,34 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         print(restore.stderr, file=sys.stderr)
         print("error: pg_restore failed", file=sys.stderr)
         return 2
-    migrate = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
-        cwd=_ROOT,
-        env={**os.environ, "DUNGEONMIND_DATABASE_URL": args.database_url},
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if migrate.returncode != 0:
-        print(migrate.stdout)
-        print(migrate.stderr, file=sys.stderr)
-        print("error: alembic upgrade head failed", file=sys.stderr)
+    import psycopg
+
+    try:
+        with psycopg.connect(args.database_url) as conn:
+            record_only = conn.execute("""
+                SELECT EXISTS (
+                    SELECT FROM pg_constraint
+                    WHERE conrelid=to_regclass('dungeonmind.knowledge_graph_storage')
+                      AND conname='graph_storage_record_only' AND convalidated
+                )
+            """).fetchone()
+    except psycopg.Error as exc:
+        print(f"error: could not inspect the restored schema: {exc}", file=sys.stderr)
         return 2
+    if record_only == (False,):
+        migrate = subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", "0053_direct_record_retirement"],
+            cwd=_ROOT,
+            env={**os.environ, "DUNGEONMIND_DATABASE_URL": args.database_url},
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if migrate.returncode != 0:
+            print(migrate.stdout)
+            print(migrate.stderr, file=sys.stderr)
+            print("error: could not migrate the archive to the recovery schema", file=sys.stderr)
+            return 2
     print(f"restored dump_sha256={actual}")
     return _cmd_check(args)
 

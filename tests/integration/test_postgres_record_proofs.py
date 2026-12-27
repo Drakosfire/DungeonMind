@@ -14,6 +14,7 @@ from dungeonmind.application.vnext.native_source_admission import (
     publish_native_text_source_evidence,
 )
 from dungeonmind.domain.canonical import canonical_sha256
+from tests.integration.conftest import RECOVERY_SCHEMA
 from tests.integration.test_postgres_vnext_native_source_admission import _init, _repository
 from tests.unit.test_vnext_native_source_admission import _request
 
@@ -221,7 +222,7 @@ def test_snapshot_proofs_survive_downgrade_and_upgrade(pg):
                 (child.parent_revision_id,),
             )
         assert crossed.value.diag.constraint_name == "native_admission_publication_format"
-    for operation in (("downgrade", "0031_native_record_versions"), ("upgrade", "head")):
+    for operation in (("downgrade", "0031_native_record_versions"), ("upgrade", RECOVERY_SCHEMA)):
         result = subprocess.run(
             [sys.executable, "-m", "alembic", *operation],
             cwd=Path(__file__).parents[2],

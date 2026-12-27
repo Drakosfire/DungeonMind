@@ -160,9 +160,14 @@ uv sync --locked --extra postgres --extra api
 docker compose -f compose.postgres.yml up -d
 docker compose -f compose.postgres.yml exec -T postgres psql -U dungeonmind -d dungeonmind -v ON_ERROR_STOP=1 -c 'CREATE ROLE dungeonmind_deletion_guard NOLOGIN NOINHERIT'
 export DUNGEONMIND_DATABASE_URL=postgresql://dungeonmind:dungeonmind-dev@localhost:54329/dungeonmind
-uv run alembic upgrade head
+uv run alembic upgrade 0053_direct_record_retirement
 uv run pytest -m integration
 ```
+
+The shared integration database uses the recovery schema for fixtures that
+create historical snapshots. The record-only integration cases exercise
+`alembic upgrade head` on separate databases. Use `alembic upgrade head`
+for a fresh runtime installation.
 
 The R.2a benchmark baseline and the R.3a successor are documented under `Docs/Benchmarks/`.
 
