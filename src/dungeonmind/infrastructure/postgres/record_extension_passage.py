@@ -191,18 +191,21 @@ def _verified_extension_passage(
     original = pin._root(admission_id, row["original_evidence"])
     # The original admission verifier checks the journal, source bytes and
     # withdrawal independently of the extension. Recovery grants no bindings.
+    verified = None
     if isinstance(withdrawn_receipt, NativeSourceAdmissionReceiptV1):
         receipt = _verified_passage(conn, original, withdrawn_receipt=withdrawn_receipt).receipt
     else:
         verified = _verify_selection(conn, original, withdrawn_receipt=withdrawn_receipt)
         if verified is None and withdrawn_receipt is not None:
             raise PersistenceIntegrityError("wrong extension admission journal")
-        receipt = _verified_passage(conn, original).receipt if verified is None else verified[1]
+        receipt = (
+            _verified_passage(conn, original).receipt if verified is None else verified.receipt
+        )
     intent = RecordPublicationIntent.from_plan(pin.extension_id, child)
     transition = _verify_transition(conn, intent, verified_header=(child, introduced))
     if transition is None or transition.revision != child:
         raise PersistenceIntegrityError("inconsistent extension publication")
-    extension = _audit_extension(conn, intent, transition, introduced, row)
+    extension = _audit_extension(conn, intent, transition, introduced, row, verified_root=verified)
     # The audit binds the stored epoch and all opened evidence even when
     # withdrawal suppresses the companion. Only the transition is usable then.
     if (

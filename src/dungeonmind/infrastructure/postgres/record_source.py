@@ -48,7 +48,6 @@ from .vnext_sources import (
     _record_fingerprint,
     _reject_cross_format_admission,
     _store_admission_spans,
-    _withdrawn_sources,
 )
 
 
@@ -103,6 +102,17 @@ def _store_source(
     _store_admission_spans(conn, request, parts)
 
 
+@dataclass(frozen=True, slots=True)
+class _VerifiedSourceCompanion:
+    """A source companion authenticated in the caller's transaction."""
+
+    receipt: NativeSourceAdmissionReceiptV2 | None
+    revision: SourceRevisionV2
+    body: bytes
+    epoch: int
+    withdrawn_at: int | None
+
+
 def _load_source_companion(
     conn: Connection[Any], space_id: str, publication_id: str
 ) -> dict[str, Any] | None:
@@ -113,9 +123,13 @@ def _load_source_companion(
                a.origin,
                CASE WHEN a.schema_version='dm_native_source_admission_receipt_v2'
                     THEN a.body_bytes END AS body_bytes,
-               a.span_proofs,a.receipt_payload,a.record_fingerprint,s.epoch
+               a.span_proofs,a.receipt_payload,a.record_fingerprint,s.epoch,
+               w.source_authority_epoch AS withdrawn_at
         FROM dungeonmind.knowledge_native_source_admissions a
         CROSS JOIN dungeonmind.knowledge_native_source_authority s
+        LEFT JOIN dungeonmind.knowledge_native_source_withdrawals w
+          ON w.space_id=a.space_id AND w.source_artifact_id=a.source_artifact_id
+          AND w.source_revision_id=a.source_revision_id
         WHERE a.space_id=%s AND a.admission_id=%s AND s.singleton_id=1
         """,
         (space_id, publication_id),
@@ -186,10 +200,10 @@ def _read_source(
     expected_receipt: NativeSourceAdmissionReceiptV2 | None = None,
 ) -> NativeSourceAdmissionReceiptV2 | None:
     row = _load_source_companion(conn, intent.space_id, intent.publication_id)
-    verified, _ = _verify_source_companion(
+    verified = _verify_source_companion(
         conn, intent, transition, row, request=request, expected_receipt=expected_receipt
     )
-    return verified
+    return verified.receipt
 
 
 def _verify_source_companion(
@@ -200,7 +214,7 @@ def _verify_source_companion(
     *,
     request: NativeTextSourceAdmissionV1 | None = None,
     expected_receipt: NativeSourceAdmissionReceiptV2 | None = None,
-) -> tuple[NativeSourceAdmissionReceiptV2 | None, str]:
+) -> _VerifiedSourceCompanion:
     if row is None:
         raise PersistenceIntegrityError("missing native source companion")
     if row["schema_version"] != "dm_native_source_admission_receipt_v2":
@@ -274,8 +288,11 @@ def _verify_source_companion(
         expected_receipt.model_dump(mode="json")
     ) != canonical_json(companion.model_dump(mode="json")):
         raise PersistenceIntegrityError("source receipt differs from journal")
-    withdrawn = _withdrawn_sources(
-        conn, intent.space_id, [artifact.source_artifact_id], row["epoch"]
+    epoch, withdrawn_at = row["epoch"], row["withdrawn_at"]
+    withdrawn = (
+        {(artifact.source_artifact_id, revision.source_revision_id)}
+        if withdrawn_at is not None and withdrawn_at <= epoch
+        else set()
     )
     verified = verify_record_source(
         intent=intent,
@@ -290,10 +307,10 @@ def _verify_source_companion(
         body=body,
         proofs=proofs,
         admission_epoch=row["source_authority_epoch"],
-        current_epoch=row["epoch"],
+        current_epoch=epoch,
         withdrawn=withdrawn,
     )
-    return verified, body_sha256
+    return _VerifiedSourceCompanion(verified, revision, body, epoch, withdrawn_at)
 
 
 @dataclass(frozen=True)

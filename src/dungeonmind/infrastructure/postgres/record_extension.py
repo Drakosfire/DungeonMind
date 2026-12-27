@@ -196,7 +196,7 @@ class RecordExtensionCommand:
             request.expected_body_sha256,
         )
         verified = _verify_selection(conn, pin)
-        root = _verified_passage(conn, pin).receipt if verified is None else verified[1]
+        root = _verified_passage(conn, pin).receipt if verified is None else verified.receipt
         parent, step = _header(conn, space, pin.revision_id)
         body = opened.body_text.encode("utf-8")
         # Reconstruct the historical command first. Its own committed intervals
