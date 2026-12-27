@@ -6,7 +6,7 @@ from datetime import timedelta
 import pytest
 from psycopg import errors, sql
 
-from dungeonmind.application.vnext import initialize_empty_knowledge_space
+from dungeonmind.application.vnext import create_empty_space, initialize_empty_knowledge_space
 from dungeonmind.application.vnext.errors import (
     KnowledgePublicationIdempotencyConflictError,
     KnowledgePublicationOutcomeUnknownError,
@@ -138,3 +138,41 @@ def test_missing_registration_trigger_cannot_silently_select_snapshots(pg, monke
         with db.transaction() as conn:
             _migration(conn, monkeypatch, "0052_record_genesis")["upgrade"]()
     assert _create(repo).space_id == SPACE
+
+
+@pytest.mark.parametrize("restricted_role", ["repeatable_read"], indirect=True)
+@pytest.mark.parametrize("schema", [NATIVE_VNEXT_GRAPH_SCHEMA, NATIVE_AUDIENCE_GRAPH_SCHEMA])
+def test_minted_record_genesis_under_restricted_role(restricted_role, writer, schema):
+    conn, role, _ = restricted_role
+    conn.execute("RESET ROLE")
+    conn.execute(
+        sql.SQL("""
+            GRANT SELECT ON dungeonmind.knowledge_graph_storage,
+                dungeonmind.knowledge_record_versions TO {}
+        """).format(role)
+    )
+    conn.execute(sql.SQL("SET LOCAL ROLE {}").format(role))
+    repo = PostgresRecordGenesisRepository(writer.database)
+    request = dict(
+        repository=repo,
+        allocation_id="fixture:record-allocation",
+        domain_contract=_domain(),
+        semantic_profile=_profile(),
+        graph_schema=schema,
+    )
+
+    first = create_empty_space(**request, created_at=NOW)
+    assert create_empty_space(**request, created_at=NOW + timedelta(seconds=1)) == first
+    assert repo.get_space_provisioning_receipt(request["allocation_id"]) == first
+    assert repo.get_head(first.space_id).head_revision_id == (
+        first.publication_receipt.published_revision_id
+    )
+    assert conn.execute(
+        "SELECT record_backed, graph_payload FROM dungeonmind.knowledge_revisions"
+    ).fetchall() == [dict(record_backed=True, graph_payload=None)]
+    assert not conn.execute("SELECT FROM dungeonmind.knowledge_native_read_artifacts").fetchone()
+
+    conn.execute("INSERT INTO dungeonmind.knowledge_spaces VALUES ('other',now())")
+    assert conn.execute(
+        "SELECT record_backed FROM dungeonmind.knowledge_graph_storage WHERE space_id='other'"
+    ).fetchone() == dict(record_backed=False)
