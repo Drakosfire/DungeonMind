@@ -153,10 +153,14 @@ def _source_material(
                 if native.source_artifact.uri or native.source_revision.locator:
                     raise NativeWorldCopyError("source contains unsupported external locators")
                 if key not in groups:
-                    snapshot = view.get_native_metadata_snapshot(
-                        artifact_ids=[key[0]], revision_ids=[key[1]],
-                    )
-                    origin = snapshot.get_origin(*key) or NativeTextSourceOriginV1(
+                    if load is None:
+                        snapshot = view.get_native_metadata_snapshot(
+                            artifact_ids=[key[0]], revision_ids=[key[1]],
+                        )
+                        origin = snapshot.get_origin(*key)
+                    else:
+                        origin = native.origin
+                    origin = origin or NativeTextSourceOriginV1(
                         namespace="dungeonmind.native-copy", object_id=key[0], revision_id=key[1],
                     )
                     groups[key] = {

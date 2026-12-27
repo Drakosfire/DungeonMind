@@ -2230,6 +2230,7 @@ class _PostgresNativeTextSourceView:
             by_span = {
                 span_id: StoredNativeTextSource(
                     artifact, record["revision"], record["body"], proof, epoch,
+                    origin=record["origin"],
                 )
                 for span_id, (proof, epoch) in proofs.items()
             }
