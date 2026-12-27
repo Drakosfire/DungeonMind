@@ -36,10 +36,10 @@ from .authority import revision_from_command
 from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
 from .native_source_access import (
+    _open_admitted_native_text_record,
     _open_native_text_source_access_from_graph,
     _read_context_graph,
     _verified_source_domain,
-    open_admitted_native_text,
 )
 from .native_source_admission import publish_native_text_source_evidence
 from .ports import NativeSourceEvidenceRepository
@@ -113,45 +113,36 @@ def _source_material(
                 or not evidence.get("source_span_ref_id")
             ):
                 raise NativeWorldCopyError("source evidence is not an openable native text span")
-            opened = open_admitted_native_text(scoped, evidence_id)
+            opened, native = _open_admitted_native_text_record(scoped, evidence_id)
             if opened.status != "available":
                 raise NativeWorldCopyError(
                     "source evidence is unavailable to the authorized audience"
                 )
             if (
-                opened.body_text is None
+                native is None
+                or opened.body_text is None
                 or opened.span_start_byte is None
                 or opened.span_end_byte is None
                 or opened.span_sha256 is None
             ):
                 raise PersistenceIntegrityError("available source evidence is incomplete")
-            native = view.get_native_text_source(
-                source_artifact_id=evidence["source_artifact_id"],
-                source_revision_id=evidence["source_revision_id"],
-                span_id=evidence["source_span_ref_id"],
-            )
-            if native is None or native.source_artifact.status != "active":
-                raise NativeWorldCopyError("source text is unavailable")
             if native.source_artifact.uri or native.source_revision.locator:
                 raise NativeWorldCopyError("source contains unsupported external locators")
-            if native.body_bytes != opened.body_text.encode("utf-8"):
-                raise NativeWorldCopyError("source body differs from verified evidence")
             key = (evidence["source_artifact_id"], evidence["source_revision_id"])
-            snapshot = view.get_native_metadata_snapshot(
-                artifact_ids=[key[0]], revision_ids=[key[1]]
-            )
-            origin = snapshot.get_origin(*key)
-            if origin is None:
-                origin = NativeTextSourceOriginV1(
-                    namespace="dungeonmind.native-copy", object_id=key[0], revision_id=key[1]
+            if key not in groups:
+                snapshot = view.get_native_metadata_snapshot(
+                    artifact_ids=[key[0]], revision_ids=[key[1]],
                 )
-            group = groups.setdefault(key, {"native": native, "origin": origin, "spans": []})
+                origin = snapshot.get_origin(*key) or NativeTextSourceOriginV1(
+                    namespace="dungeonmind.native-copy", object_id=key[0], revision_id=key[1],
+                )
+                groups[key] = {"native": native, "origin": origin, "spans": []}
+            group = groups[key]
             previous = group["native"]
             if (
                 previous.body_bytes != native.body_bytes
                 or previous.source_artifact != native.source_artifact
                 or previous.source_revision != native.source_revision
-                or group["origin"] != origin
             ):
                 raise NativeWorldCopyError("source revision is inconsistent")
             group["spans"].append(
