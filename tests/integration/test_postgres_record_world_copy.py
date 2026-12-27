@@ -445,8 +445,11 @@ def test_record_copy_reads_each_source_body_once_for_all_spans(record_seed, monk
     )
     source_reads = []
     metadata_reads = []
+    source_decodes = 0
+    source_payload = repo._read_record_graph(parent.space_id, previous)._payload_json
     verify = vnext_sources._verify_native_record
     read_metadata = vnext_sources._PostgresNativeTextSourceView.get_native_metadata_snapshot
+    load_json = json.loads
 
     def count_source_body(row, span_rows, space_id, admission_id, *, include_body):
         if include_body and space_id == parent.space_id:
@@ -458,6 +461,12 @@ def test_record_copy_reads_each_source_body_once_for_all_spans(record_seed, monk
             metadata_reads.append(kwargs)
         return read_metadata(self, **kwargs)
 
+    def count_source_decode(payload, *args, **kwargs):
+        nonlocal source_decodes
+        if isinstance(payload, str) and payload == source_payload:
+            source_decodes += 1
+        return load_json(payload, *args, **kwargs)
+
     with monkeypatch.context() as scoped:
         scoped.setattr(vnext_sources, "_verify_native_record", count_source_body)
         scoped.setattr(
@@ -465,9 +474,11 @@ def test_record_copy_reads_each_source_body_once_for_all_spans(record_seed, monk
             "get_native_metadata_snapshot",
             count_metadata,
         )
+        scoped.setattr(json, "loads", count_source_decode)
         copied = adapter.copy_record_native_world(db, operation_id="guest:source-groups", **params)
     assert sorted(source_reads) == sorted(receipt.source_revision_id for receipt in receipts)
     assert not metadata_reads
+    assert source_decodes == 1
 
     copy_context = open_native_text_source_access_context(
         repository=repo, space_id=copied.space_id, revision_id=copied.revision_id,

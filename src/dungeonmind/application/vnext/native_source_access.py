@@ -364,7 +364,7 @@ def _open_native_text_source_access_from_graph(
 ) -> NativeTextSourceAccessContext[ParsedKnowledgeRevision]:
     def load_parsed() -> ParsedKnowledgeRevision:
         if isinstance(stored, RecordGraphRead):
-            identity, entities, assertions, aliases, evidence = _record_parts(stored)
+            identity, entities, assertions, aliases, evidence = _record_parts(stored, load_rows)
             return _build_parsed_knowledge_revision_from_records(
                 identity, entities=entities, assertions=assertions,
                 aliases=aliases, evidence=evidence,
@@ -429,13 +429,16 @@ def open_native_graph_overview_context(
     )
 
 
-def _record_parts(stored: RecordGraphRead) -> tuple[
+def _record_parts(
+    stored: RecordGraphRead, load_rows: Callable[[], dict[str, Any]] | None = None,
+) -> tuple[
     ParsedKnowledgeRevisionIdentity, dict[str, ParsedEntity], dict[str, ParsedAssertion],
     dict[str, ParsedIdentityAlias], dict[str, ParsedEvidenceRef],
 ]:
     header = stored.revision
+    payload = json.loads(stored._payload_json) if load_rows is None else load_rows()
     decoded = decode_native_graph_payload(
-        json.loads(stored._payload_json), graph_schema=header.graph_schema,
+        payload, graph_schema=header.graph_schema,
     )
     if decoded.graph_payload_sha256 != stored.graph_payload_sha256:
         raise PersistenceIntegrityError("record graph export digest mismatch")
