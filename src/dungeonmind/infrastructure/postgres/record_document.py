@@ -26,6 +26,7 @@ from .record_converted_passage import (
     ConvertedExtensionSelection,
     ConvertedPassage,
     _verified_passage,
+    _verified_passages,
 )
 from .record_extension_passage import RecordExtensionLookup, _verified_extension_passage
 from .record_head import RecordHead, _record_metadata, _retained_header
@@ -106,28 +107,33 @@ class RecordDocumentUse:
                 conn, pin, withdrawn_receipt=new, retained_context=retained_context
             )
         )
-        root = (
-            _verified_passage(conn, pin, withdrawn_receipt=old).receipt
-            if verified is None
-            else verified.receipt
-        )
+        if verified is None:
+            original = _verified_passages(
+                conn,
+                pin,
+                withdrawn_receipt=old,
+                selected_original_ids=keys,
+                retained_context=(parent, event, metadata),
+            )
+            root = original[pin.evidence_ref_id].receipt
+            hashes = {
+                key: passage.intent.evidence_sha256
+                for key, passage in original.items()
+                if key in keys
+            }
+        else:
+            root = verified.receipt
+            root_ids = {binding.evidence_ref_id for binding in root.bindings}
+            hashes = {
+                key: verified.transition.opened["evidence", key][1] for key in keys & root_ids
+            }
         if withdrawn is not None and root != withdrawn:
             raise PersistenceIntegrityError("document journal differs from admission")
-        root_ids = {b.evidence_ref_id for b in root.bindings}
-        hashes: dict[str, str] = {}
-        for key in keys & root_ids:
-            if verified is not None:
-                hashes[key] = verified.transition.opened["evidence", key][1]
-            else:
-                original = _verified_passage(
-                    conn, replace(pin, evidence_ref_id=key), withdrawn_receipt=old
-                )
-                hashes[key] = original.intent.evidence_sha256
         hashes.update(
             _extension_hashes(
                 conn,
                 pin,
-                keys - root_ids,
+                keys.difference(hashes),
                 root,
                 withdrawn,
                 verified_root=verified,
