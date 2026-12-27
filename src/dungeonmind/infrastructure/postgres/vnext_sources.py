@@ -1455,6 +1455,36 @@ def _check_record_receipts(
         raise PersistenceIntegrityError("missing record source publication")
 
 
+def _verify_record_extension_row(
+    space_id: str,
+    record: dict[str, Any],
+    row: dict[str, Any],
+    payload: dict[str, Any],
+) -> RecordExtensionReceipt:
+    root = record["receipt"]
+    try:
+        receipt = parse_extension_receipt(payload)
+    except ValueError as exc:
+        raise PersistenceIntegrityError("invalid record extension") from exc
+    if (
+        canonical_sha256(receipt.model_dump(mode="json")) != row["record_fingerprint"]
+        or any(getattr(receipt, name) != row[name] for name in (
+            "space_id", "extension_id", "original_admission_id", "source_artifact_id",
+            "source_revision_id", "source_authority_epoch",
+        ))
+        or receipt.space_id != space_id
+        or receipt.original_admission_id != root.publication_receipt.publication_id
+        or receipt.original_admission_sha256 != canonical_sha256(root.model_dump(mode="json"))
+        or receipt.source_artifact_id != root.source_artifact_id
+        or receipt.source_revision_id != root.source_revision_id
+        or receipt.source_authority_epoch <= root.source_authority_epoch
+        or receipt.origin != root.origin
+        or receipt.body_sha256 != record["revision"].content_sha256
+    ):
+        raise PersistenceIntegrityError("record extension source drift")
+    return receipt
+
+
 def _view_extensions(
     conn: Connection[Any],
     space_id: str,
@@ -1476,26 +1506,7 @@ def _view_extensions(
                 raise PersistenceIntegrityError("snapshot extension requires an original admission")
             legacy.append(row)
             continue
-        try:
-            receipt = parse_extension_receipt(payload)
-        except ValueError as exc:
-            raise PersistenceIntegrityError("invalid record extension") from exc
-        if (
-            canonical_sha256(receipt.model_dump(mode="json")) != row["record_fingerprint"]
-            or any(getattr(receipt, name) != row[name] for name in (
-                "space_id", "extension_id", "original_admission_id", "source_artifact_id",
-                "source_revision_id", "source_authority_epoch",
-            ))
-            or receipt.space_id != space_id
-            or receipt.original_admission_id != root.publication_receipt.publication_id
-            or receipt.original_admission_sha256 != canonical_sha256(root.model_dump(mode="json"))
-            or receipt.source_artifact_id != root.source_artifact_id
-            or receipt.source_revision_id != root.source_revision_id
-            or receipt.source_authority_epoch <= root.source_authority_epoch
-            or receipt.origin != root.origin
-            or receipt.body_sha256 != record["revision"].content_sha256
-        ):
-            raise PersistenceIntegrityError("record extension source drift")
+        receipt = _verify_record_extension_row(space_id, record, row, payload)
         current.append(receipt)
     _check_record_receipts(conn, space_id, {
         item.extension_id: item.publication_receipt.model_dump(mode="json") for item in current

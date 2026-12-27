@@ -12,6 +12,7 @@ from ...application.vnext.record_extension_receipt import (
 )
 from ...application.vnext.record_publication import RecordPublicationIntent
 from ...application.vnext.record_revision import RecordRevision
+from ...contracts.vnext.native_source import NativeSourceAdmissionReceiptV1
 from ...contracts.vnext.source import EvidenceRefV3
 from ...domain.errors import PersistenceIntegrityError
 from .record_admission import _VerifiedAdmission
@@ -21,7 +22,7 @@ from .vnext_sources import (
     _check_view_publications,
     _read_native_span_rows,
     _verify_native_record,
-    _view_extensions,
+    _verify_record_extension_row,
 )
 
 
@@ -75,10 +76,17 @@ def _audit_extension(
         introduced = verified_root.transition.event_id
         epoch, withdrawn_at = source.epoch, source.withdrawn_at
     root = record["receipt"]
-    (companion,) = _view_extensions(conn, space, record, [row])
+    payload = row["receipt_payload"]
+    if not isinstance(payload, dict):
+        raise PersistenceIntegrityError("invalid extension payload")
+    if payload.get("schema_version") != "dm_native_source_evidence_extension_receipt_v2":
+        if not isinstance(root, NativeSourceAdmissionReceiptV1):
+            raise PersistenceIntegrityError("snapshot extension requires an original admission")
+        raise PersistenceIntegrityError("record extension outside source lifetime")
+    # The transition already authenticated the publication row on this connection.
+    companion = _verify_record_extension_row(space, record, row, payload)
     if (
-        not isinstance(companion, RecordExtensionReceipt)
-        or introduced >= step
+        introduced >= step
         or (
             withdrawn_at is not None
             and not (companion.source_authority_epoch < withdrawn_at <= epoch)
