@@ -284,10 +284,14 @@ def test_current_copy_appends_prove_both_intents_without_export(record_seed, mon
     source.dispatch(db, source_intent)
     edit = command("guest:edit-change", source_intent.expected_published_revision_id)
     edit_intent = edit.prepare(db)
-    pin = CopiedRecordAppendSelection("guest:scoped-appends", copy.space_id, copy.revision_id, source_intent, edit_intent)
+    pin = CopiedRecordAppendSelection(
+        "guest:scoped-appends", copy.space_id, copy.revision_id, source_intent, edit_intent,
+    )
 
     def read(selection):
-        return read_current_copied_record_appends(db, selection=selection, authorize=lambda *_: True)
+        return read_current_copied_record_appends(
+            db, selection=selection, authorize=lambda *_: True,
+        )
 
     assert read(pin) is None
     edit.dispatch(db, edit_intent)

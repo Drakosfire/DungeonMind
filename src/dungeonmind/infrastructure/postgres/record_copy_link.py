@@ -84,10 +84,12 @@ def read_current_copied_record_appends(
         head, _ = _registered_header(conn, pin.space_id, None)
         if (not isinstance(head, RecordRevision)
                 or head.revision_id != pin.change.expected_published_revision_id
-                or head.parent_revision_id != pin.source.expected_published_revision_id or head.closed):
+                or head.parent_revision_id != pin.source.expected_published_revision_id
+                or head.closed):
             return None
         source_header, _ = _header(conn, pin.space_id, head.parent_revision_id)
-        if (not isinstance(source_header, RecordRevision) or source_header.parent_revision_id != pin.base_revision_id
+        if (not isinstance(source_header, RecordRevision)
+                or source_header.parent_revision_id != pin.base_revision_id
                 or source_header.closed):
             return None
         base, step = _header(conn, pin.space_id, pin.base_revision_id)
@@ -99,13 +101,12 @@ def read_current_copied_record_appends(
         change = _verify_transition(conn, pin.change, require_open=True)
         if source is None or change is None:
             return None
-        if not (
-            base.graph_schema == source.revision.graph_schema == change.revision.graph_schema
-            and base.domain_contract_ref == source.revision.domain_contract_ref == change.revision.domain_contract_ref
-            and base.semantic_profile_ref == source.revision.semantic_profile_ref == change.revision.semantic_profile_ref
-            and base.migration_origin_ref == source.revision.migration_origin_ref == change.revision.migration_origin_ref
-        ):
-            return None
+        for revision in (source.revision, change.revision):
+            if (revision.graph_schema != base.graph_schema
+                    or revision.domain_contract_ref != base.domain_contract_ref
+                    or revision.semantic_profile_ref != base.semantic_profile_ref
+                    or revision.migration_origin_ref != base.migration_origin_ref):
+                return None
         return source, change
 
 
