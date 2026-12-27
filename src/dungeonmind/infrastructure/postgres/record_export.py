@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 from psycopg import Connection
@@ -11,35 +12,34 @@ from ...application.vnext.record_revision import RecordGraphRead, RecordRevision
 from ...domain.canonical import canonical_json, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
-from .record_append import _header, _verify_transition
+from .record_append import _RECORD_RECEIPT_SELECT, _endpoints, _header, _verify_record_receipt_v2
 from .record_import import _read_imported_revision, _record_graph
 from .relational_history import _lineage
 
 
-def _verify_suffix(conn: Connection[Any], space: str, target: RecordRevision) -> None:
+def _verify_suffix(conn: Connection[Any], space: str, target: RecordRevision, step: int) -> None:
     # A consistent but unrelated event inserted between two pinned parents would
     # change range membership. Check that the event order is the actual chain.
     _lineage(conn, space)
-    publications: dict[str, list[str]] = {}
+    publications: dict[str, list[dict[str, Any]]] = {}
     for row in conn.execute(
-        """
-        SELECT publication_id,published_revision_id FROM dungeonmind.knowledge_publication_receipts
-        WHERE space_id=%s AND schema_version='dm_knowledge_publication_receipt_v2'
-        """,
+        _RECORD_RECEIPT_SELECT
+        + "WHERE space_id=%s AND schema_version='dm_knowledge_publication_receipt_v2'",
         (space,),
     ):
-        publications.setdefault(row["published_revision_id"], []).append(row["publication_id"])
+        publications.setdefault(row["published_revision_id"], []).append(row)
 
     child = target
     while True:
-        keys = publications.get(child.revision_id, [])
-        if len(keys) != 1:
+        receipts = publications.get(child.revision_id, [])
+        if len(receipts) != 1:
             raise PersistenceIntegrityError("expected one publication for record revision")
-        intent = RecordPublicationIntent.from_plan(keys[0], child)
-        transition = _verify_transition(conn, intent)
-        if transition is None or transition.revision != child:
-            raise PersistenceIntegrityError("missing or inconsistent record transition")
-        parent, _ = _header(conn, space, child.parent_revision_id)
+        receipt = _verify_record_receipt_v2(receipts[0])
+        intent = RecordPublicationIntent.from_plan(receipt.publication_id, child)
+        intent.verify(
+            receipt=receipt, revision=child, read_change=partial(_endpoints, conn, space, step),
+        )
+        parent, parent_step = _header(conn, space, child.parent_revision_id)
         if (
             child.graph_schema != parent.graph_schema
             or child.domain_contract_ref != parent.domain_contract_ref
@@ -52,7 +52,7 @@ def _verify_suffix(conn: Connection[Any], space: str, target: RecordRevision) ->
             if _read_imported_revision(conn, space, parent.revision_id) is None:
                 raise PersistenceIntegrityError("missing imported record ancestor")
             return
-        child = parent
+        child, step = parent, parent_step
 
 
 def _full_record_read(
@@ -71,7 +71,7 @@ def _full_record_read(
     target, step = _header(conn, space, rid)
     if not isinstance(target, RecordRevision):
         raise PersistenceIntegrityError("expected record revision for full read")
-    _verify_suffix(conn, space, target)
+    _verify_suffix(conn, space, target, step)
     payload = canonical_json(_record_graph(conn, target, step))
     return RecordGraphRead(target, sha256_text(payload), payload)
 
@@ -96,5 +96,5 @@ def export_record_graph(
             if original is None:
                 raise PersistenceIntegrityError("missing pinned imported revision")
             return canonical_json(original[0].graph_payload).encode("utf-8")
-        _verify_suffix(conn, space_id, target)
+        _verify_suffix(conn, space_id, target, step)
         return canonical_json(_record_graph(conn, target, step)).encode("utf-8")

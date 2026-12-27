@@ -205,7 +205,7 @@ def _v1_graph(
             from .record_export import _verify_suffix
 
             if isinstance(parent, RecordRevision):
-                _verify_suffix(conn, space, parent)
+                _verify_suffix(conn, space, parent, previous)
             elif (
                 parent.graph_payload_sha256 != child.graph_payload_sha256
                 or _read_imported_revision(conn, space, parent.revision_id) is None

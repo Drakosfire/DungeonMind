@@ -24,6 +24,12 @@ from .vnext_knowledge import _read_head, _verify_publication_receipt_row, _verif
 from .vnext_sources import _lock_native_epoch
 
 _Result = TypeVar("_Result")
+_RECORD_RECEIPT_SELECT = """
+    SELECT schema_version,space_id,publication_id,command_sha256,expected_parent_revision_id,
+           published_revision_id,graph_payload_sha256,header_sha256,change_sha256,status,
+           record_fingerprint
+    FROM dungeonmind.knowledge_publication_receipts
+"""
 
 
 @dataclass(frozen=True)
@@ -157,13 +163,7 @@ def _read_record_receipt(
     conn: Connection[Any], space_id: str, publication_id: str,
 ) -> KnowledgePublicationReceiptV2 | None:
     row = conn.execute(
-        """
-        SELECT schema_version,space_id,publication_id,command_sha256,expected_parent_revision_id,
-               published_revision_id,graph_payload_sha256,header_sha256,change_sha256,status,
-               record_fingerprint
-        FROM dungeonmind.knowledge_publication_receipts
-        WHERE space_id=%s AND publication_id=%s
-        """,
+        _RECORD_RECEIPT_SELECT + "WHERE space_id=%s AND publication_id=%s",
         (space_id, publication_id),
     ).fetchone()
     if row is None:
@@ -174,6 +174,10 @@ def _read_record_receipt(
         raise KnowledgePublicationIdempotencyConflictError(
             space_id=space_id, publication_id=publication_id,
         )
+    return _verify_record_receipt_v2(row)
+
+
+def _verify_record_receipt_v2(row: dict[str, Any]) -> KnowledgePublicationReceiptV2:
     fingerprint = row.pop("record_fingerprint")
     graph_digest = row.pop("graph_payload_sha256")
     if graph_digest is not None or fingerprint != canonical_sha256(row):
