@@ -195,7 +195,9 @@ def _verified_extension_passage(
     if isinstance(withdrawn_receipt, NativeSourceAdmissionReceiptV1):
         receipt = _verified_passage(conn, original, withdrawn_receipt=withdrawn_receipt).receipt
     else:
-        verified = _verify_selection(conn, original, withdrawn_receipt=withdrawn_receipt)
+        verified = _verify_selection(
+            conn, original, withdrawn_receipt=withdrawn_receipt, retained_context=(at, metadata)
+        )
         if verified is None and withdrawn_receipt is not None:
             raise PersistenceIntegrityError("wrong extension admission journal")
         receipt = (
