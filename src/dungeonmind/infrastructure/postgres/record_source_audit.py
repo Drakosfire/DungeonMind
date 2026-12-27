@@ -133,7 +133,8 @@ def audit_record_publication(
         return False
     # Recompute the original command, bindings and proofs using the same
     # verifier as readback. Withdrawal removes access, never protection.
-    _verify_source_companion(
-        conn, intent, transition, _load_source_companion(conn, space, publication_id)
-    )
+    row = _load_source_companion(conn, space, publication_id)
+    if row is None:
+        raise PersistenceIntegrityError("missing or inconsistent record source introduction")
+    _verify_source_companion(conn, intent, transition, row)
     return True
