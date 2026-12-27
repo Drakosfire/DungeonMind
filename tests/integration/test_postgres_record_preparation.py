@@ -116,8 +116,9 @@ def test_native_source_and_dependencies_share_one_verified_read(admitted, monkey
         connections.append(conn)
         return read_source(conn, *args, **kwargs)
 
-    def authorize(conn, lookup):
+    def authorize(conn, lookup, verified):
         assert lookup == previous.dependencies.lookup
+        assert verified == receipt
         assert (
             conn.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"]
             == "repeatable read"

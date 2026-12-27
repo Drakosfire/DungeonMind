@@ -271,9 +271,13 @@ def read_native_source_preparation(
     entity_ids: frozenset[str],
     source: RecordSourceCommand,
     source_intent: RecordPublicationIntent,
-    authorize: Callable[[Connection[Any], AddLookup], bool],
+    authorize: Callable[[Connection[Any], AddLookup, NativeSourceAdmissionReceiptV2], bool],
 ) -> tuple[RecordPreparation, NativeSourceAdmissionReceiptV2]:
-    """Read an exact native receipt and the current edit dependencies together."""
+    """Read an exact native receipt and the current edit dependencies together.
+
+    The source command authorizes the admission. The caller checks the exact
+    dependency lookup against the verified receipt before Core reads its rows.
+    """
     space = source_intent.space_id
     with database.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -286,7 +290,7 @@ def read_native_source_preparation(
             frozenset(),
             frozenset(binding.evidence_ref_id for binding in receipt.bindings),
         )
-        if authorize(conn, lookup) is not True:
+        if authorize(conn, lookup, receipt.model_copy(deep=True)) is not True:
             raise PermissionError("record preparation denied")
         parent = _current_record_parent(conn, space, revision)
         dependencies = _dependencies(conn, lookup, transition, None, source)
