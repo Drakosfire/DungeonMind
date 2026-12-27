@@ -69,7 +69,11 @@ def _checked_allocation(
     if step > event:
         raise PersistenceIntegrityError("search publication after selected revision")
     if isinstance(child, RecordRevision):
-        stored = _verify_transition(conn, RecordPublicationIntent.from_plan(publication, child))
+        stored = _verify_transition(
+            conn,
+            RecordPublicationIntent.from_plan(publication, child),
+            verified_header=(child, step),
+        )
         expected = {
             ("entities" if item.result_kind == "entity" else "assertions", item.durable_id)
             for item in result.results

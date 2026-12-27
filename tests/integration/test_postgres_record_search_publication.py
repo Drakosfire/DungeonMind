@@ -52,8 +52,11 @@ def _verify(db, result, monkeypatch):
     rid = result.published_revision_id
     read = _open(db, rid, "Scout", ())
     execute = Connection.execute
+    revision_reads = []
 
     def observe(conn, sql, *args, **kwargs):
+        if "e.target_revision_id=r.revision_id" in str(sql):
+            revision_reads.append(args[0][1])
         if "knowledge_record_versions" in str(sql):
             assert (
                 "record_id=" in sql
@@ -67,7 +70,9 @@ def _verify(db, result, monkeypatch):
     with read() as selected:
         claim = selected.matches.hits[0].admitted_match_assertions[0]
         verify = selected.publication_revision
+        revision_reads.clear()
         assert verify(result.publication_id, claim.assertion_id) == rid
+        assert revision_reads == [rid]
         assert verify("missing", claim.assertion_id) is None
         with pytest.raises(PermissionError):
             verify(result.publication_id, "other")

@@ -197,18 +197,18 @@ def _verify_transition(
     intent: RecordPublicationIntent,
     *,
     require_open: bool = False,
-    verified_current: tuple[RecordRevision, int] | None = None,
+    verified_header: tuple[RecordRevision, int] | None = None,
 ) -> RecordTransition | None:
     """Verify the stored transition, reusing a header verified on this connection."""
     receipt = _read_record_receipt(conn, intent.space_id, intent.publication_id)
     if receipt is None:
         return None
     if (
-        verified_current is not None
-        and verified_current[0].space_id == intent.space_id
-        and verified_current[0].revision_id == receipt.published_revision_id
+        verified_header is not None
+        and verified_header[0].space_id == intent.space_id
+        and verified_header[0].revision_id == receipt.published_revision_id
     ):
-        revision, step = verified_current
+        revision, step = verified_header
     else:
         revision, step = _header(conn, intent.space_id, receipt.published_revision_id)
     if not isinstance(revision, RecordRevision):
