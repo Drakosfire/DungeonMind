@@ -7,7 +7,6 @@ from typing import Any
 from psycopg import Connection
 
 from dungeonmind.application.vnext.admission import DomainAdmissionPolicy
-from dungeonmind.application.vnext.native_source_admission import build_native_source_write_parts
 from dungeonmind.application.vnext.record_publication import RecordPublicationIntent
 from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
@@ -65,7 +64,7 @@ def withdraw_record_link(
         # establishes exclusivity at the original child. Check current use below.
         if verified.child.parent_revision_id != source_intent.expected_published_revision_id:
             raise RecordLinkChanged("relationship requires its own source revision")
-        parts = build_native_source_write_parts(request=source._pinned_request(source_intent))
+        parts = verified.source_parts
         if len(parts.evidence) != 1:
             raise RecordLinkChanged("expected exclusive relationship evidence")
         (evidence,) = parts.evidence

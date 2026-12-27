@@ -10,6 +10,7 @@ from psycopg import Connection
 
 from dungeonmind.application.vnext.converted_passage import ConvertedPassageIntent
 from dungeonmind.application.vnext.materialization import GovernedPublicationIdentity
+from dungeonmind.application.vnext.native_source_admission import NativeSourceWriteParts
 from dungeonmind.application.vnext.record_add import (
     AddDependencies,
     AddLookup,
@@ -159,10 +160,10 @@ def _verified_source(
     intent: RecordPublicationIntent,
     *,
     require_open: bool = False,
-) -> tuple[RecordTransition, NativeSourceAdmissionReceiptV2]:
+) -> tuple[RecordTransition, NativeSourceAdmissionReceiptV2, NativeSourceWriteParts]:
     if intent.space_id != space:
         raise PersistenceIntegrityError("foreign source admission")
-    request = source._pinned_request(intent)
+    request, parts = source._pinned_source(intent)
     source._check(conn, request)
     transition = _verify_transition(conn, intent, require_open=require_open)
     if transition is None:
@@ -170,7 +171,7 @@ def _verified_source(
     receipt = _read_source(conn, intent, request, transition)
     if receipt is None:
         raise NativeSourceReceiptUnavailable("source evidence unavailable")
-    return transition, receipt
+    return transition, receipt, parts
 
 
 def _edit_source(
@@ -210,7 +211,7 @@ def _edit_source(
         return _use_converted_passage(conn, space, revision, source, intent)
     if isinstance(source, (RecordAdmissionUse, RecordExtensionUse)):
         return source._transition(conn, space, revision, intent)
-    transition, _ = _verified_source(conn, space, source, intent)
+    transition, _, _ = _verified_source(conn, space, source, intent)
     return transition
 
 
@@ -281,7 +282,7 @@ def read_native_source_preparation(
     space = source_intent.space_id
     with database.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        transition, receipt = _verified_source(conn, space, source, source_intent)
+        transition, receipt, _ = _verified_source(conn, space, source, source_intent)
         revision = transition.revision.revision_id
         lookup = AddLookup(
             space,
