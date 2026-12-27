@@ -52,7 +52,8 @@ def read_copied_record_link(
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         if authorize(conn, pin) is not True:
             raise PermissionError("copied record link access denied")
-        allocation = _read_space_provisioning_receipt(conn, f"native-world-copy:{pin.allocation_id}")
+        allocation_key = f"native-world-copy:{pin.allocation_id}"
+        allocation = _read_space_provisioning_receipt(conn, allocation_key)
         if allocation is None or allocation.space_id != space:
             raise PermissionError("copied record link allocation differs")
         row = conn.execute(
@@ -84,7 +85,9 @@ def read_copied_record_link(
         endpoints = frozenset((pin.source_id, pin.target_id))
         names = _names(conn, space, step, endpoints, pin.name_predicate)
         predicates = _predicates(conn, pin, step) if endpoints <= names.keys() else frozenset()
-        return CopiedRecordLink(current, names.get(pin.source_id), names.get(pin.target_id), predicates)
+        return CopiedRecordLink(
+            current, names.get(pin.source_id), names.get(pin.target_id), predicates,
+        )
 
 
 def _names(

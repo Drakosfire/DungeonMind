@@ -16,9 +16,12 @@ from dungeonmind.application.vnext.native_source_access import (
 from dungeonmind.application.vnext.world_copy import copy_native_world
 from dungeonmind.contracts.vnext.prospective import DurableEntityRef, ProspectiveEntityRefValue
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import (
+    PostgresNativeSourceEvidenceRepository,
+    record_export,
+    record_import,
+)
 from dungeonmind.infrastructure.postgres import record_world_copy as adapter
-from dungeonmind.infrastructure.postgres import record_export, record_import
 from dungeonmind.infrastructure.postgres.record_copy_link import (
     CopiedRecordLink,
     CopiedRecordLinkSelection,
@@ -123,7 +126,10 @@ def test_read_copied_directed_link_at_retained_revision(record_admitted, monkeyp
         prepared = person.prepare(db)
         person.dispatch(db, prepared)
         saved = person.read(db, prepared)
-        return next(item.durable_id for item in saved.results if item.client_op_id == "entity-op"), saved.published_revision_id
+        entity_id = next(
+            item.durable_id for item in saved.results if item.client_op_id == "entity-op"
+        )
+        return entity_id, saved.published_revision_id
 
     source, parent = create_endpoint("copy-person", parent)
     target, parent = create_endpoint("copy-target", parent)
@@ -177,7 +183,9 @@ def test_read_copied_directed_link_at_retained_revision(record_admitted, monkeyp
         read(replace(pin, space_id=prepared_link.space_id))
 
     request = _request(space_id=copy.space_id, parent_revision_id=copy.revision_id)
-    another = RecordSourceCommand(request, link.domain_contract, link.semantic_profile, lambda *_: True)
+    another = RecordSourceCommand(
+        request, link.domain_contract, link.semantic_profile, lambda *_: True,
+    )
     intent = another.prepare(db)
     another.dispatch(db, intent)
     assert read(pin) == replace(expected, current=False)
@@ -261,6 +269,11 @@ def test_reopening_legacy_copy_uses_its_saved_receipt_without_publishing(seed, m
     )
     result = copy_native_world(repository=repo, **params)
     events = repo.head_events(result.space_id)
+    selection = CopiedRecordLinkSelection(
+        params["operation_id"], result.space_id, result.revision_id,
+        "ent:alice", "ent:other", "lab:title",
+    )
+    assert read_copied_record_link(db, selection=selection, authorize=lambda *_: True) is None
     assert adapter.read_native_copy_completion(
         db, space_id=result.space_id, expected_revision_id=result.revision_id,
     )
