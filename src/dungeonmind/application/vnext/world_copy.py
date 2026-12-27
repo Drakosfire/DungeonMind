@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -34,10 +35,16 @@ from .admission import visibility_visible
 from .authority import revision_from_command
 from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
-from .native_source_access import open_admitted_native_text, open_native_text_source_access_context
+from .native_source_access import (
+    _open_native_text_source_access_from_graph,
+    _read_context_graph,
+    _verified_source_domain,
+    open_admitted_native_text,
+)
 from .native_source_admission import publish_native_text_source_evidence
 from .ports import NativeSourceEvidenceRepository
 from .publication import _publish_validated_command, get_publication_receipt
+from .record_revision import RecordGraphRead
 from .records import StoredKnowledgeRevision
 from .space_provisioning import create_empty_space
 
@@ -61,21 +68,26 @@ def _source_material(
     source_revision_id: str,
     domain_contract: DomainContractDescriptor,
     audience_labels: Sequence[str],
-) -> tuple[StoredKnowledgeRevision, dict[str, Any], dict[tuple[str, str], Any]]:
-    context = open_native_text_source_access_context(
-        repository=repository,
-        space_id=source_space_id,
-        revision_id=source_revision_id,
-        domain_contract=domain_contract,
-        audience_labels=audience_labels,
+) -> tuple[
+    StoredKnowledgeRevision | RecordGraphRead, dict[str, Any], dict[tuple[str, str], Any]
+]:
+    stored, load_rows = _read_context_graph(
+        repository, source_space_id, source_revision_id, prefer_rows=True,
     )
-    stored = repository.get_revision(source_space_id, source_revision_id)
-    if stored is None or stored.revision.graph_schema not in (
+    if stored.revision.graph_schema not in (
         NATIVE_VNEXT_GRAPH_SCHEMA,
         NATIVE_AUDIENCE_GRAPH_SCHEMA,
     ):
         raise NativeWorldCopyError("source revision unavailable")
-    graph = copy.deepcopy(stored.graph_payload)
+    domain_snapshot = _verified_source_domain(stored.revision, domain_contract)
+    context = _open_native_text_source_access_from_graph(
+        repository, source_space_id, source_revision_id, stored, load_rows,
+        domain_snapshot, audience_labels,
+    )
+    if isinstance(stored, RecordGraphRead):
+        graph = json.loads(stored._payload_json)
+    else:
+        graph = copy.deepcopy(stored.graph_payload)
     if any(
         not visibility_visible(
             assertion.metadata.visibility,
@@ -158,7 +170,7 @@ def _source_material(
 
 
 def _check_profile(
-    source: StoredKnowledgeRevision,
+    source: StoredKnowledgeRevision | RecordGraphRead,
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
 ) -> None:
     ref = source.revision.semantic_profile_ref

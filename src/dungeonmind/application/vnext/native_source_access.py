@@ -345,7 +345,23 @@ def open_native_text_source_access_context(
         repository, space_id, revision_id, prefer_verified_source_rows,
     )
     domain_snapshot = _verified_source_domain(stored.revision, domain_contract)
+    return _open_native_text_source_access_from_graph(
+        repository, space_id, revision_id, stored, load_rows,
+        domain_snapshot, audience_labels, parsed_cache=parsed_cache,
+    )
 
+
+def _open_native_text_source_access_from_graph(
+    repository: NativeSourceEvidenceRepository,
+    space_id: str,
+    revision_id: str,
+    stored: _GraphRead,
+    load_rows: Callable[[], dict[str, Any]] | None,
+    domain_snapshot: DomainContractDescriptor,
+    audience_labels: Sequence[str],
+    *,
+    parsed_cache: NativeParsedRevisionCache | None = None,
+) -> NativeTextSourceAccessContext[ParsedKnowledgeRevision]:
     def load_parsed() -> ParsedKnowledgeRevision:
         if isinstance(stored, RecordGraphRead):
             identity, entities, assertions, aliases, evidence = _record_parts(stored)
@@ -386,7 +402,7 @@ def open_native_graph_overview_context(
 ) -> NativeTextSourceAccessContext[ParsedGraphOverview]:
     """Open verified overview facts and a fresh source-authority epoch."""
     stored, load_rows = _read_context_graph(repository, space_id, revision_id, True)
-    revision_id = stored.revision.revision_id
+    pinned_revision_id = stored.revision.revision_id
     domain_snapshot = _verified_source_domain(stored.revision, domain_contract)
 
     def load() -> ParsedGraphOverview:
@@ -409,7 +425,7 @@ def open_native_graph_overview_context(
 
     parsed = load() if parsed_cache is None else parsed_cache._parse_using(stored, load)
     return _open_source_context(
-        repository, space_id, revision_id, parsed, domain_snapshot, audience_labels,
+        repository, space_id, pinned_revision_id, parsed, domain_snapshot, audience_labels,
     )
 
 
