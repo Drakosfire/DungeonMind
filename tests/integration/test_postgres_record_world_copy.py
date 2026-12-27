@@ -13,7 +13,7 @@ from dungeonmind.application.vnext.native_source_access import (
     open_admitted_native_text,
     open_native_text_source_access_context,
 )
-from dungeonmind.application.vnext.world_copy import copy_native_world
+from dungeonmind.application.vnext.world_copy import NativeWorldCopyError, copy_native_world
 from dungeonmind.contracts.vnext.prospective import DurableEntityRef, ProspectiveEntityRefValue
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import (
@@ -21,6 +21,7 @@ from dungeonmind.infrastructure.postgres import (
     record_append,
     record_export,
     record_import,
+    vnext_sources,
 )
 from dungeonmind.infrastructure.postgres import record_world_copy as adapter
 from dungeonmind.infrastructure.postgres.record_copy_link import (
@@ -419,6 +420,60 @@ def test_fresh_record_copy_checks_source_before_allocating(record_seed):
 
     result = adapter.copy_record_native_world(db, **params)
     assert adapter.copy_record_native_world(db, check_source=reject_source, **params) == result
+
+
+def test_record_copy_reads_each_source_body_once_for_all_spans(record_seed, monkeypatch):
+    db, parent, pins = record_seed
+    previous = parent.revision_id
+    receipts = []
+    for key, body in [("source:coast", "Map — coast"), ("source:woods", "Map — woods")]:
+        source = _operation(parent, pins, key=key, body=body)
+        source.request.expected_parent_revision_id = previous
+        intent = source.prepare(db)
+        source.dispatch(db, intent)
+        receipt = source.read(db, intent)
+        receipts.append(receipt)
+        previous = receipt.publication_receipt.published_revision_id
+
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    params = dict(
+        source_space_id=parent.space_id, source_revision_id=previous, created_at=NOW, **pins,
+    )
+    source_reads = []
+    verify = vnext_sources._verify_native_record
+
+    def count_source_body(row, span_rows, space_id, admission_id, *, include_body):
+        if include_body and space_id == parent.space_id:
+            source_reads.append(row["source_revision_id"])
+        return verify(row, span_rows, space_id, admission_id, include_body=include_body)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(vnext_sources, "_verify_native_record", count_source_body)
+        copied = adapter.copy_record_native_world(db, operation_id="guest:source-groups", **params)
+    assert sorted(source_reads) == sorted(receipt.source_revision_id for receipt in receipts)
+
+    def opened_spans(space_id, revision_id):
+        context = open_native_text_source_access_context(
+            repository=repo, space_id=space_id, revision_id=revision_id,
+            domain_contract=pins["domain_contract"],
+        )
+        spans = []
+        for ref in context.parsed.evidence_by_id:
+            opened = open_admitted_native_text(context, ref)
+            assert opened.status == "available"
+            spans.append((opened.body_text, opened.span_start_byte, opened.span_end_byte))
+        return sorted(spans)
+
+    expected_spans = opened_spans(parent.space_id, previous)
+    assert opened_spans(copied.space_id, copied.revision_id) == expected_spans
+    repo.withdraw_native_source(
+        space_id=parent.space_id, source_artifact_id=receipts[0].source_artifact_id,
+        source_revision_id=receipts[0].source_revision_id,
+    )
+    with pytest.raises(NativeWorldCopyError, match="source evidence is unavailable"):
+        adapter.copy_record_native_world(db, operation_id="guest:withdrawn-source-group", **params)
+    replay = adapter.copy_record_native_world(db, operation_id="guest:source-groups", **params)
+    assert replay == copied
 
 
 def test_empty_copy_has_a_completion_and_can_recover_after_lost_reply(record_seed, monkeypatch):

@@ -2171,6 +2171,22 @@ class _PostgresNativeTextSourceView:
     def get_native_text_source(
         self, *, source_artifact_id: str, source_revision_id: str, span_id: str
     ) -> StoredNativeTextSource | None:
+        source, = self._get_native_text_source_group(
+            ((source_artifact_id, source_revision_id, span_id),),
+        )
+        return source
+
+    def _get_native_text_source_group(
+        self, keys: Sequence[tuple[str, str, str]],
+    ) -> tuple[StoredNativeTextSource | None, ...]:
+        """Verify a stored admission and all requested spans for one exact source revision."""
+        if not keys:
+            return ()
+        source_artifact_id, source_revision_id, _ = keys[0]
+        pair = (source_artifact_id, source_revision_id)
+        if any(key[:2] != pair for key in keys):
+            raise PersistenceIntegrityError("native source span group crosses source revisions")
+        span_ids = {span_id for _, _, span_id in keys}
         with self._database.transaction() as conn:
             row = conn.execute(
                 sql.SQL(
@@ -2188,7 +2204,7 @@ class _PostgresNativeTextSourceView:
                 (self._space_id, source_artifact_id, source_revision_id, self._epoch),
             ).fetchone()
             if row is None:
-                return None
+                return (None,) * len(keys)
             admission_id = row["admission_id"]
             record = _verify_native_record(
                 row,
@@ -2198,25 +2214,23 @@ class _PostgresNativeTextSourceView:
                 include_body=True,
             )
             _check_view_publications(conn, self._space_id, (record,))
-            span = next((proof for proof in record["proofs"] if proof.span_id == span_id), None)
-            proof_epoch = record["epoch"]
-            if span is None:
-                extra = self._read_additional_spans(
-                    conn, (source_artifact_id, source_revision_id), record, {span_id}
-                ).get(span_id)
-                if extra is None:
-                    return None
-                span, proof_epoch = extra
+            proofs = {
+                proof.span_id: (proof, record["epoch"]) for proof in record["proofs"]
+                if proof.span_id in span_ids
+            }
+            missing = span_ids - proofs.keys()
+            if missing:
+                proofs.update(self._read_additional_spans(conn, pair, record, missing))
+            if not proofs:
+                return (None,) * len(keys)
             withdrawn = _withdrawn_sources(
                 conn, self._space_id, (source_artifact_id,), self._epoch,
             )
-            artifact = self._project_artifacts((record,), withdrawn)[
-                (source_artifact_id, source_revision_id)
-            ]
-            return StoredNativeTextSource(
-                source_artifact=artifact,
-                source_revision=record["revision"],
-                body_bytes=record["body"],
-                span_proof=span,
-                authority_epoch=proof_epoch,
-            )
+            artifact = self._project_artifacts((record,), withdrawn)[pair]
+            by_span = {
+                span_id: StoredNativeTextSource(
+                    artifact, record["revision"], record["body"], proof, epoch,
+                )
+                for span_id, (proof, epoch) in proofs.items()
+            }
+            return tuple(by_span.get(span_id) for _, _, span_id in keys)

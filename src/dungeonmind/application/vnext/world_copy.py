@@ -8,7 +8,6 @@ choose a unique durable operation identity for each destination.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -37,7 +36,7 @@ from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revisi
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
 from .model import ParsedKnowledgeRevision
 from .native_source_access import (
-    _open_admitted_native_text_record,
+    _open_admitted_native_text_records,
     _open_native_text_source_access_from_graph,
     _read_context_graph,
     _verified_source_domain,
@@ -74,6 +73,7 @@ def _source_material(
     audience_labels: Sequence[str],
     *,
     check_source: NativeWorldCopySourceCheck | None = None,
+    group_source_reads: bool = False,
 ) -> tuple[
     StoredKnowledgeRevision | RecordGraphRead, dict[str, Any], dict[tuple[str, str], Any]
 ]:
@@ -111,64 +111,76 @@ def _source_material(
         graph = json.loads(stored._payload_json)
     else:
         graph = copy.deepcopy(stored.graph_payload)
+    evidence_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for evidence in graph["evidence"]:
+        # Native text admission cannot reproduce opaque external locators.
+        if any(evidence.get(key) for key in ("locator", "uri", "source_locator", "line_ref")):
+            raise NativeWorldCopyError("source evidence contains unsupported locators")
+        if (
+            not evidence.get("can_open_source")
+            or not evidence.get("can_highlight_span")
+            or not evidence.get("source_span_ref_id")
+        ):
+            raise NativeWorldCopyError("source evidence is not an openable native text span")
+        key = (evidence["source_artifact_id"], evidence["source_revision_id"])
+        evidence_groups.setdefault(key, []).append(evidence)
+    if any(len(evidence) > MAX_NATIVE_TEXT_SPANS for evidence in evidence_groups.values()):
+        raise NativeWorldCopyError("source has too many spans for one native admission")
+
     groups = {}
     with context.source_view.read_scope() as view:
         scoped = replace(context, source_view=view)
-        for evidence in graph["evidence"]:
-            evidence_id = evidence["evidence_ref_id"]
-            # Native text admission cannot reproduce opaque external locators.
-            if any(evidence.get(key) for key in ("locator", "uri", "source_locator", "line_ref")):
-                raise NativeWorldCopyError("source evidence contains unsupported locators")
-            if (
-                not evidence.get("can_open_source")
-                or not evidence.get("can_highlight_span")
-                or not evidence.get("source_span_ref_id")
-            ):
-                raise NativeWorldCopyError("source evidence is not an openable native text span")
-            opened, native = _open_admitted_native_text_record(scoped, evidence_id)
-            if opened.status != "available":
-                raise NativeWorldCopyError(
-                    "source evidence is unavailable to the authorized audience"
-                )
-            if (
-                native is None
-                or opened.body_text is None
-                or opened.span_start_byte is None
-                or opened.span_end_byte is None
-                or opened.span_sha256 is None
-            ):
-                raise PersistenceIntegrityError("available source evidence is incomplete")
-            if native.source_artifact.uri or native.source_revision.locator:
-                raise NativeWorldCopyError("source contains unsupported external locators")
-            key = (evidence["source_artifact_id"], evidence["source_revision_id"])
-            if key not in groups:
-                snapshot = view.get_native_metadata_snapshot(
-                    artifact_ids=[key[0]], revision_ids=[key[1]],
-                )
-                origin = snapshot.get_origin(*key) or NativeTextSourceOriginV1(
-                    namespace="dungeonmind.native-copy", object_id=key[0], revision_id=key[1],
-                )
-                groups[key] = {"native": native, "origin": origin, "spans": []}
-            group = groups[key]
-            previous = group["native"]
-            if (
-                previous.body_bytes != native.body_bytes
-                or previous.source_artifact != native.source_artifact
-                or previous.source_revision != native.source_revision
-            ):
-                raise NativeWorldCopyError("source revision is inconsistent")
-            group["spans"].append(
-                NativeTextEvidenceSpanRequestV1(
-                    client_ref=evidence_id,
-                    evidence_role=evidence["evidence_role"],
-                    start_byte=opened.span_start_byte,
-                    end_byte=opened.span_end_byte,
-                    expected_slice_sha256=opened.span_sha256,
-                    domain_metadata=evidence.get("domain_metadata", []),
-                )
+        # Generic repositories keep their individual reads, including any host policy wrappers.
+        load = getattr(view, "_get_native_text_source_group", None) if group_source_reads else None
+        for key, evidence_rows in evidence_groups.items():
+            opened_rows = _open_admitted_native_text_records(
+                scoped, [evidence["evidence_ref_id"] for evidence in evidence_rows], load=load,
             )
-    if any(len(group["spans"]) > MAX_NATIVE_TEXT_SPANS for group in groups.values()):
-        raise NativeWorldCopyError("source has too many spans for one native admission")
+            for evidence, (opened, native) in zip(evidence_rows, opened_rows, strict=True):
+                if opened.status != "available":
+                    raise NativeWorldCopyError(
+                        "source evidence is unavailable to the authorized audience"
+                    )
+                if (
+                    native is None
+                    or opened.body_text is None
+                    or opened.body_sha256 is None
+                    or opened.span_start_byte is None
+                    or opened.span_end_byte is None
+                    or opened.span_sha256 is None
+                ):
+                    raise PersistenceIntegrityError("available source evidence is incomplete")
+                if native.source_artifact.uri or native.source_revision.locator:
+                    raise NativeWorldCopyError("source contains unsupported external locators")
+                if key not in groups:
+                    snapshot = view.get_native_metadata_snapshot(
+                        artifact_ids=[key[0]], revision_ids=[key[1]],
+                    )
+                    origin = snapshot.get_origin(*key) or NativeTextSourceOriginV1(
+                        namespace="dungeonmind.native-copy", object_id=key[0], revision_id=key[1],
+                    )
+                    groups[key] = {
+                        "artifact": native.source_artifact, "revision": native.source_revision,
+                        "body_text": opened.body_text, "body_sha256": opened.body_sha256,
+                        "origin": origin, "spans": [],
+                    }
+                group = groups[key]
+                if (
+                    group["body_text"] != opened.body_text
+                    or group["artifact"] != native.source_artifact
+                    or group["revision"] != native.source_revision
+                ):
+                    raise NativeWorldCopyError("source revision is inconsistent")
+                group["spans"].append(
+                    NativeTextEvidenceSpanRequestV1(
+                        client_ref=evidence["evidence_ref_id"],
+                        evidence_role=evidence["evidence_role"],
+                        start_byte=opened.span_start_byte,
+                        end_byte=opened.span_end_byte,
+                        expected_slice_sha256=opened.span_sha256,
+                        domain_metadata=evidence.get("domain_metadata", []),
+                    )
+                )
     return stored, graph, groups
 
 
@@ -250,8 +262,7 @@ def _copied_admission(
     key: tuple[str, str],
     group: dict[str, Any],
 ) -> NativeTextSourceAdmissionV1:
-    native = group["native"]
-    artifact = native.source_artifact
+    artifact = group["artifact"]
     source_binding = canonical_sha256(
         {"binding": binding, "artifact": key[0], "revision": key[1]}
     )
@@ -261,8 +272,8 @@ def _copied_admission(
         admission_id=admission_id,
         expected_parent_revision_id=parent_id,
         created_at=created_at,
-        body_text=native.body_bytes.decode("utf-8"),
-        expected_body_sha256=hashlib.sha256(native.body_bytes).hexdigest(),
+        body_text=group["body_text"],
+        expected_body_sha256=group["body_sha256"],
         source_classification=artifact.source_classification,
         authority=artifact.authority,
         visibility=artifact.visibility,
