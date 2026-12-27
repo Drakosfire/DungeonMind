@@ -496,23 +496,23 @@ deleted fact to satisfy the downgrade.
 
 ## Direct creation of empty record Worlds (0052)
 
-Install after 0051 before selecting record initialization in a host. The
-registration trigger checks a transaction-local request for the exact
-space key during insertion by the existing registrar. It changes no grants
-and cannot update any existing registration. The request selects a format.
-The host must still authorize the World reservation.
+Migration 0052 was the transition mechanism for selecting records before
+0054 made them the PostgreSQL default. The registration trigger accepted a
+transaction-local request for the space key from a compatible Core release.
+Keep the original release pinned when rehearsing a 0052 or 0053 archive.
 
 Use `PostgresRecordGenesisRepository` from
 `dungeonmind.infrastructure.postgres.record_initialization` with the
-existing `initialize_empty_knowledge_space` call. The initialization ID,
+existing `initialize_empty_knowledge_space` call after installing 0054.
+The host still authorizes the World reservation. The initialization ID,
 revision, empty graph digest and receipt use the existing native contract.
 The revision stores a header with zero graph records. Normal record edits can
 begin immediately. A retry must use the same initialization ID and command.
 Existing snapshot Worlds still require the separate maintenance procedure.
 
-Roll back host selection first. Downgrading to 0051 removes the opt-in
-trigger and leaves record Worlds readable. A record creation request on an
-older schema fails closed. Ordinary snapshot creation remains available.
+Downgrading from 0052 to 0051 removes the historical opt-in trigger and
+leaves migrated Graphs readable. Current record creation requires a
+record-default schema.
 
 ## Record-only Graph storage (0054)
 

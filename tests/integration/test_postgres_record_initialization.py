@@ -16,20 +16,25 @@ from dungeonmind.application.vnext.materialization import (
     NATIVE_AUDIENCE_GRAPH_SCHEMA,
     NATIVE_VNEXT_GRAPH_SCHEMA,
 )
-from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import vnext_knowledge
 from dungeonmind.infrastructure.postgres.record_genesis import GenesisSelection, read_record_genesis
 from dungeonmind.infrastructure.postgres.record_initialization import (
     PostgresRecordGenesisRepository,
 )
+from tests.integration.conftest import record_schema
 from tests.integration.test_postgres_deletion_writer_privileges import restricted_role, writer
-from tests.integration.test_postgres_graph_storage import _migration
 from tests.integration.test_postgres_record_source import _operation
 from tests.unit.test_vnext_native_source_admission import NOW, _domain, _profile
 
 __all__ = ["restricted_role", "writer"]
 pytestmark = pytest.mark.integration
 SPACE = "space:new-world"
+
+
+@pytest.fixture
+def pg(pg):
+    with record_schema(pg.database):
+        yield pg
 
 
 def _create(repo, schema=NATIVE_VNEXT_GRAPH_SCHEMA, *, key="genesis", created_at=NOW):
@@ -81,7 +86,7 @@ def test_empty_creation_and_exact_retry_after_record_edit(pg, monkeypatch, schem
     assert len(repo.head_events(SPACE)) == 2
 
 
-def test_failed_creation_leaves_no_registration_and_existing_snapshot_stays_put(pg):
+def test_failed_creation_leaves_no_registration(pg):
     db = pg.database
 
     def interrupt():
@@ -93,11 +98,6 @@ def test_failed_creation_leaves_no_registration_and_existing_snapshot_stays_put(
     with db.transaction() as conn:
         assert not conn.execute("SELECT FROM dungeonmind.knowledge_graph_storage").fetchone()
     assert repo.get_head(SPACE) is None
-    receipt = _create(vnext_knowledge.PostgresKnowledgeRevisionRepository(db))
-    with pytest.raises(PersistenceIntegrityError, match="new record storage"):
-        _create(repo)
-    assert repo.get_head(SPACE).head_revision_id == receipt.published_revision_id
-    assert len(repo.head_events(SPACE)) == 1
 
 
 @pytest.mark.parametrize("restricted_role", ["repeatable_read"], indirect=True)
@@ -120,24 +120,9 @@ def test_create_needs_no_permission_to_change_existing_registrations(restricted_
     assert conn.execute(
         "SELECT space_id, record_backed FROM dungeonmind.knowledge_graph_storage ORDER BY space_id"
     ).fetchall() == [
-        dict(space_id="other", record_backed=False),
+        dict(space_id="other", record_backed=True),
         dict(space_id=SPACE, record_backed=True),
     ]
-
-
-def test_missing_registration_trigger_cannot_silently_select_snapshots(pg, monkeypatch):
-    db = pg.database
-    repo = PostgresRecordGenesisRepository(db)
-    with db.transaction() as conn:
-        _migration(conn, monkeypatch, "0052_record_genesis")["downgrade"]()
-    try:
-        with pytest.raises(PersistenceIntegrityError, match="new record storage"):
-            _create(repo)
-        assert repo.get_head(SPACE) is None
-    finally:
-        with db.transaction() as conn:
-            _migration(conn, monkeypatch, "0052_record_genesis")["upgrade"]()
-    assert _create(repo).space_id == SPACE
 
 
 @pytest.mark.parametrize("restricted_role", ["repeatable_read"], indirect=True)
@@ -175,4 +160,4 @@ def test_minted_record_genesis_under_restricted_role(restricted_role, writer, sc
     conn.execute("INSERT INTO dungeonmind.knowledge_spaces VALUES ('other',now())")
     assert conn.execute(
         "SELECT record_backed FROM dungeonmind.knowledge_graph_storage WHERE space_id='other'"
-    ).fetchone() == dict(record_backed=False)
+    ).fetchone() == dict(record_backed=True)

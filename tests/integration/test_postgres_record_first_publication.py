@@ -16,6 +16,7 @@ from dungeonmind.infrastructure.postgres.record_first_publication import (
     InitialPublication,
     PostgresFirstPublicationRepository,
 )
+from tests.integration.conftest import record_schema
 from tests.unit.test_vnext_cas_publication import NOW, SPACE, _parsed_parent
 from tests.unit.test_vnext_governed_materialization import _lab_descriptors
 from tests.unit.test_vnext_native_source_admission import _request
@@ -27,6 +28,12 @@ pytestmark = pytest.mark.integration
 PIN = InitialPublication(
     "space:extension", "init:extension", "admit:map-1", "extension:one", "profile", "first"
 )
+
+
+@pytest.fixture
+def pg(pg):
+    with record_schema(pg.database):
+        yield pg
 
 
 def _forbid_snapshots(monkeypatch):

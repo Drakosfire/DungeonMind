@@ -16,6 +16,7 @@ from dungeonmind.application.vnext.world_copy import copy_native_world
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres import record_world_copy as adapter
+from tests.integration.conftest import record_schema
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated, seed
 from tests.integration.test_postgres_record_source import _operation
@@ -26,9 +27,21 @@ __all__ = ["admitted", "isolated", "seed"]
 pytestmark = pytest.mark.integration
 
 
+@pytest.fixture
+def record_seed(seed):
+    with record_schema(seed[0]):
+        yield seed
+
+
+@pytest.fixture
+def record_admitted(admitted):
+    with record_schema(admitted[0]):
+        yield admitted
+
+
 @pytest.mark.parametrize("admitted", ["native_only"], indirect=True)
-def test_record_copy_preserves_entities_and_remaps_evidence(admitted):
-    db, receipt, make = admitted
+def test_record_copy_preserves_entities_and_remaps_evidence(record_admitted):
+    db, receipt, make = record_admitted
     repo = PostgresNativeSourceEvidenceRepository(db)
     parent = receipt.publication_receipt.published_revision_id
     command = make("copy-template-person", parent)
@@ -91,8 +104,8 @@ def test_record_copy_preserves_entities_and_remaps_evidence(admitted):
     assert repo.get_head(params["source_space_id"]).head_revision_id == pin
 
 
-def test_record_copy_recovers_a_partial_source_and_rejects_another_pin(seed, monkeypatch):
-    db, parent, pins = seed
+def test_record_copy_recovers_a_partial_source_and_rejects_another_pin(record_seed, monkeypatch):
+    db, parent, pins = record_seed
     source = _operation(parent, pins)
     intent = source.prepare(db)
     source.dispatch(db, intent)
@@ -127,8 +140,8 @@ def test_record_copy_recovers_a_partial_source_and_rejects_another_pin(seed, mon
     assert result == adapter.copy_record_native_world(db, **params)
 
 
-def test_empty_copy_has_a_completion_and_can_recover_after_lost_reply(seed, monkeypatch):
-    db, parent, pins = seed
+def test_empty_copy_has_a_completion_and_can_recover_after_lost_reply(record_seed, monkeypatch):
+    db, parent, pins = record_seed
     params = dict(
         operation_id="guest:copy-empty",
         source_space_id=parent.space_id,

@@ -1,7 +1,5 @@
 """Create the canonical empty native revision in a new record-backed space."""
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from typing import Any
 
 from psycopg import Connection
@@ -12,7 +10,7 @@ from ...application.vnext.materialization import encode_native_graph_payload
 from ...application.vnext.records import StoredKnowledgeRevision
 from ...contracts.vnext.knowledge import PublishKnowledgeRevisionCommand
 from ...contracts.vnext.publication import KnowledgePublicationReceipt
-from ...domain.canonical import canonical_sha256, sha256_text
+from ...domain.canonical import canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
 from .database import jsonb
 from .vnext_knowledge import (
@@ -26,16 +24,6 @@ from .vnext_knowledge import (
 )
 
 
-@contextmanager
-def _record_genesis_registration(conn: Connection[Any], space_id: str) -> Iterator[None]:
-    key = "dungeonmind.record_genesis_key"
-    previous = conn.execute("SELECT current_setting(%s, true) AS value", (key,)).fetchone()
-    conn.execute("SELECT set_config(%s, %s, true)", (key, sha256_text(space_id)))
-    # Failure exits the enclosing transaction, which restores the local setting.
-    yield
-    conn.execute("SELECT set_config(%s, %s, true)", (key, previous["value"] or ""))
-
-
 def _require_record_storage(conn: Connection[Any], space_id: str) -> None:
     if not conn.execute(
         """SELECT 1 FROM dungeonmind.knowledge_graph_storage
@@ -43,12 +31,6 @@ def _require_record_storage(conn: Connection[Any], space_id: str) -> None:
         (space_id,),
     ).fetchone():
         raise PersistenceIntegrityError("record initialization requires new record storage")
-
-
-def _register(conn: Connection[Any], command: PublishKnowledgeRevisionCommand) -> None:
-    with _record_genesis_registration(conn, command.space_id):
-        _lock_space(conn, command.space_id, created_at=command.created_at)
-    _require_record_storage(conn, command.space_id)
 
 
 def _insert_initial_header(conn: Connection[Any], stored: StoredKnowledgeRevision) -> None:
@@ -76,7 +58,7 @@ def _insert_initial_header(conn: Connection[Any], stored: StoredKnowledgeRevisio
 
 
 class PostgresRecordGenesisRepository(PostgresKnowledgeRevisionRepository):
-    """Initialize empty record storage by reservation or idempotent allocation."""
+    """Initialize a record Graph on a record-default PostgreSQL schema."""
 
     def _validate_provisioning_replay(self, conn: Connection[Any], space_id: str) -> None:
         _require_record_storage(conn, space_id)
@@ -84,8 +66,7 @@ class PostgresRecordGenesisRepository(PostgresKnowledgeRevisionRepository):
     def _insert_allocated_space(
         self, conn: Connection[Any], command: PublishKnowledgeRevisionCommand
     ) -> None:
-        with _record_genesis_registration(conn, command.space_id):
-            super()._insert_allocated_space(conn, command)
+        super()._insert_allocated_space(conn, command)
         _require_record_storage(conn, command.space_id)
 
     def _insert_provisioning_revision(
@@ -108,7 +89,8 @@ class PostgresRecordGenesisRepository(PostgresKnowledgeRevisionRepository):
         space = command.space_id
         digest = canonical_sha256(command.model_dump(mode="json"))
         with self._database.transaction() as conn:
-            _register(conn, command)
+            _lock_space(conn, space, created_at=command.created_at)
+            _require_record_storage(conn, space)
             existing = _read_receipt(conn, space, publication_id)
             if existing is not None:
                 if existing.command_sha256 != digest:
