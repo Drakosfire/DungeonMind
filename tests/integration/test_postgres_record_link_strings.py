@@ -63,16 +63,22 @@ def test_historical_labels_stay_bound_to_exact_link(relationship, admitted, labe
     later.dispatch(db, pin)
     with pytest.raises(KnowledgeStaleParentRevisionError):
         labels(request=_projection(revision_id=before.child_revision_id))
+    current = read()
     queries = []
+    revision_reads = []
     execute = Connection.execute
 
     def capture(conn, query, *args, **kwargs):
         if "subject_entity_id" in str(query) and "start_at" in str(query):
             queries.append(args[0])
+        if "e.target_revision_id=r.revision_id" in str(query):
+            revision_reads.append(args[0][1])
         return execute(conn, query, *args, **kwargs)
 
     monkeypatch.setattr(Connection, "execute", capture)
-    assert labels() == replace(result, relationship=read())
+    assert labels() == replace(result, relationship=current)
+    assert revision_reads.count(before.child_revision_id) == 1
+    assert revision_reads.count(current.current_revision_id) == 1
     (query,) = queries
     assert query["ids"] == sorted([key.source_id, key.target_id])
     with db.transaction() as conn:

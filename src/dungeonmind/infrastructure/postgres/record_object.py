@@ -23,6 +23,7 @@ from dungeonmind.application.vnext.native_source_admission import build_native_s
 from dungeonmind.application.vnext.provenance import InMemoryKnowledgeSourceReader
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.application.vnext.record_publication import RecordPublicationIntent
+from dungeonmind.application.vnext.record_revision import RecordRevision
 from dungeonmind.application.vnext.records import (
     ParsedAssertion,
     ParsedDomainContractRef,
@@ -37,7 +38,7 @@ from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_add import _verified_source
 from .record_append import _verify_transition
 from .record_connected import ConnectedCreation
-from .record_head import _current_record_parent
+from .record_head import RecordHead, _record_metadata, _registered_header
 from .record_source import RecordSourceCommand
 from .vnext_sources import NativeSourceReadProjection, _PostgresNativeTextSourceView
 
@@ -106,17 +107,14 @@ _Selection = TypeVar(
 
 
 def _existing_endpoints(
-    conn: Connection[Any], pin: RecordPublicationIntent, keys: set[str]
+    conn: Connection[Any], space_id: str, event_id: int, keys: set[str]
 ) -> set[str]:
     # Only the inherited IDs must already have existed. Never read their labels.
     rows = conn.execute(
         """SELECT record_id, body FROM dungeonmind.knowledge_record_versions
            WHERE space_id=%s AND kind='entities' AND record_id=ANY(%s::text[])
-             AND end_at IS NULL AND start_at < (
-                 SELECT event_id FROM dungeonmind.knowledge_head_events
-                 WHERE space_id=%s AND target_revision_id=%s AND event_kind='publish'
-             )""",
-        (pin.space_id, sorted(keys), pin.space_id, pin.expected_published_revision_id),
+             AND end_at IS NULL AND start_at < %s""",
+        (space_id, sorted(keys), event_id),
     ).fetchall()
     if (
         len(rows) != len(keys)
@@ -145,6 +143,15 @@ class _Facts:
 
     def get_evidence(self, evidence_ref_id: str) -> ParsedEvidenceRef | None:
         return self.evidence.get(evidence_ref_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _CreationRead:
+    child: RecordRevision
+    child_event: int
+    current: RecordHead
+    current_event: int
+    assertions: tuple[ParsedAssertion, ...]
 
 
 def read_admitted_record_object(
@@ -176,9 +183,13 @@ def read_admitted_record_object(
     )
     if result is None:
         return None
-    child, current, epoch, assertions = result
     return AdmittedRecordObject(
-        selection.publication.space_id, child, current, epoch, selection.entity_id, assertions
+        selection.publication.space_id,
+        result.child.revision_id,
+        result.current.revision_id,
+        result.current.source_epoch,
+        selection.entity_id,
+        result.assertions,
     )
 
 
@@ -206,9 +217,13 @@ def read_admitted_record_relationship(
     )
     if result is None:
         return None
-    child, current, epoch, (assertion,) = result
+    (assertion,) = result.assertions
     return AdmittedRecordRelationship(
-        selection.publication.space_id, child, current, epoch, assertion
+        selection.publication.space_id,
+        result.child.revision_id,
+        result.current.revision_id,
+        result.current.source_epoch,
+        assertion,
     )
 
 
@@ -224,7 +239,7 @@ def read_admitted_connected_creation(
     authorize: Callable[[Connection[Any], RecordConnectedSelection, _Projection], bool],
 ) -> AdmittedConnectedCreation | None:
     """Return all admitted direct facts and the exact edge together or neither."""
-    return _read_connected_creation(
+    result = _read_connected_creation(
         _creation_snapshot(database),
         selection=selection,
         request=request,
@@ -234,6 +249,7 @@ def read_admitted_connected_creation(
         source_projection=source_projection,
         authorize=authorize,
     )
+    return None if result is None else result[0]
 
 
 def _read_connected_creation(
@@ -246,7 +262,7 @@ def _read_connected_creation(
     domain_policy: DomainAdmissionPolicy,
     source_projection: NativeSourceReadProjection,
     authorize: Callable[[Connection[Any], RecordConnectedSelection, _Projection], bool],
-) -> AdmittedConnectedCreation | None:
+) -> tuple[AdmittedConnectedCreation, _CreationRead] | None:
     """Return all admitted direct facts and the exact edge together or neither."""
     # The endpoint reader also depends on this module's shared fact index.
     from .record_neighborhood import _require_local_policy
@@ -272,20 +288,19 @@ def _read_connected_creation(
     )
     if result is None:
         return None
-    child, current, epoch, assertions = result
-    claims = {row.assertion_id: row for row in assertions}
+    claims = {row.assertion_id: row for row in result.assertions}
     edge = claims.pop(selection.relationship_id, None)
     if edge is None or claims.keys() != selection.assertion_ids:
         raise PersistenceIntegrityError("incomplete connected creation result")
     creation = AdmittedRecordObject(
         selection.publication.space_id,
-        child,
-        current,
-        epoch,
+        result.child.revision_id,
+        result.current.revision_id,
+        result.current.source_epoch,
         selection.entity_id,
         tuple(claims.values()),
     )
-    return AdmittedConnectedCreation(creation, edge)
+    return AdmittedConnectedCreation(creation, edge), result
 
 
 @contextmanager
@@ -305,7 +320,7 @@ def _read_creation(
     authorize: Callable[[Connection[Any], _Selection, _Projection], bool],
     *,
     source_projection: NativeSourceReadProjection | None = None,
-) -> tuple[str, str, int, tuple[ParsedAssertion, ...]] | None:
+) -> _CreationRead | None:
     pin = selection.publication
     if isinstance(selection, (RecordObjectSelection, RecordConnectedSelection)):
         assertion_ids = selection.assertion_ids
@@ -322,7 +337,9 @@ def _read_creation(
     with transaction as conn:
         if authorize(conn, selection, projection.model_copy(deep=True)) is not True:
             raise PermissionError("record creation read denied")
-        current = _current_record_parent(conn, pin.space_id, projection.revision_id)
+        current, current_event = _registered_header(conn, pin.space_id, projection.revision_id)
+        if not isinstance(current, RecordRevision):
+            raise PersistenceIntegrityError("invalid current record parent")
         stored = _verify_transition(conn, pin, require_open=True)
         if stored is None:
             return None
@@ -357,7 +374,11 @@ def _read_creation(
                 link = selection.intent.verify(entity.entity_id, claims)
                 if link != selection.relationship_id:
                     raise PersistenceIntegrityError("connected creation relationship ID drift")
-                entities.update(_existing_endpoints(conn, pin, {selection.intent.existing_id}))
+                entities.update(
+                    _existing_endpoints(
+                        conn, pin.space_id, stored.event_id, {selection.intent.existing_id}
+                    )
+                )
             elif any(isinstance(row.value, EntityRefValue) for row in claims):
                 raise PersistenceIntegrityError("expected standalone object facts")
         else:
@@ -369,22 +390,18 @@ def _read_creation(
                 or edge.value.entity_id != selection.target_id
             ):
                 raise PersistenceIntegrityError("relationship differs from directed intent")
-            entities = _existing_endpoints(conn, pin, {selection.source_id, selection.target_id})
+            entities = _existing_endpoints(
+                conn, pin.space_id, stored.event_id, {selection.source_id, selection.target_id}
+            )
         assertions = _parse_assertion_rows(claims, entities, evidence, audience_schema=audience)
         if assertions.keys() != assertion_ids:
             raise PersistenceIntegrityError("creation assertion identity drift")
-        epoch = conn.execute(
-            "SELECT epoch FROM dungeonmind.knowledge_native_source_authority WHERE singleton_id=1"
-        ).fetchone()["epoch"]
+        head = _record_metadata(conn, current)
         facts = _Facts(
-            pin.space_id,
-            current.revision_id,
-            ParsedDomainContractRef(
-                **current.domain_contract_ref.model_dump(exclude={"schema_version"})
-            ),
-            ParsedSemanticProfileRef(
-                **current.semantic_profile_ref.model_dump(exclude={"schema_version"})
-            ),
+            head.space_id,
+            head.revision_id,
+            head.domain_contract_ref,
+            head.semantic_profile_ref,
             assertions,
             evidence,
         )
@@ -392,7 +409,7 @@ def _read_creation(
         # These two values were checked against the persisted bytes and receipt.
         provenance = (
             _PostgresNativeTextSourceView(
-                _ScopedReadTransactions(conn), pin.space_id, epoch, source_projection
+                _ScopedReadTransactions(conn), pin.space_id, head.source_epoch, source_projection
             )
             if source_projection is not None
             else InMemoryKnowledgeSourceReader(
@@ -424,4 +441,4 @@ def _read_creation(
             child.revision_id != current.revision_id and visible_at(child.revision_id) != visible
         ):
             return None
-        return child.revision_id, current.revision_id, epoch, visible
+        return _CreationRead(child, stored.event_id, head, current_event, visible)

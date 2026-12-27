@@ -13,7 +13,6 @@ from dungeonmind.contracts.vnext.projection import ProjectionRequest, Projection
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase
-from .record_append import _header
 from .record_object import RecordRelationshipSelection, _read_creation
 from .record_source import RecordSourceCommand
 from .record_support import _exclusive_record_support
@@ -60,18 +59,17 @@ def withdraw_record_link(
         verified = _read_creation(
             nullcontext(conn), selection, request, source, source_intent, domain_policy, authorize
         )
-        if verified is None or verified[2] != expected_epoch:
+        if verified is None or verified.current.source_epoch != expected_epoch:
             raise RecordLinkChanged("relationship or source authority changed")
         # An adjacent single-span admission followed by just this assertion
         # establishes exclusivity at the original child. Check current use below.
-        child, _ = _header(conn, space, verified[0])
-        if child.parent_revision_id != source_intent.expected_published_revision_id:
+        if verified.child.parent_revision_id != source_intent.expected_published_revision_id:
             raise RecordLinkChanged("relationship requires its own source revision")
         parts = build_native_source_write_parts(request=source._pinned_request(source_intent))
         if len(parts.evidence) != 1:
             raise RecordLinkChanged("expected exclusive relationship evidence")
         (evidence,) = parts.evidence
-        (edge,) = verified[3]
+        (edge,) = verified.assertions
         if edge.metadata.evidence_ref_ids != (
             evidence.evidence_ref_id,
         ) or not _exclusive_record_support(

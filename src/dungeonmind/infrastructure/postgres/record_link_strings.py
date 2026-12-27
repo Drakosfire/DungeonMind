@@ -15,8 +15,7 @@ from dungeonmind.contracts.vnext.projection import ProjectionRequest, Projection
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase, _ScopedReadTransactions
-from .record_append import _header
-from .record_head import _read_record_head
+from .record_head import RecordHead
 from .record_literal import _subject_strings_at
 from .record_neighborhood import _candidate_facts, _require_local_policy
 from .record_object import (
@@ -71,7 +70,8 @@ def read_admitted_link_strings(
         )
         if verified is None:
             return None
-        child, current, epoch, (edge,) = verified
+        (edge,) = verified.assertions
+        child_head = replace(verified.current, revision_id=verified.child.revision_id)
         values = _endpoint_strings(
             conn,
             projection,
@@ -80,11 +80,17 @@ def read_admitted_link_strings(
             source_projection,
             predicate,
             frozenset((selection.source_id, selection.target_id)),
-            current=current,
-            revision=child,
+            head=child_head,
+            event=verified.child_event,
         )
         return AdmittedLinkStrings(
-            AdmittedRecordRelationship(projection.space_id, child, current, epoch, edge),
+            AdmittedRecordRelationship(
+                projection.space_id,
+                child_head.revision_id,
+                verified.current.revision_id,
+                verified.current.source_epoch,
+                edge,
+            ),
             tuple(sorted(values[selection.source_id])),
             tuple(sorted(values[selection.target_id])),
         )
@@ -126,8 +132,8 @@ def read_admitted_connected_strings(
         )
         if verified is None:
             return None
-        created, existing = verified.creation.entity_id, selection.intent.existing_id
-        current = verified.creation.current_revision_id
+        result, proof = verified
+        created, existing = result.creation.entity_id, selection.intent.existing_id
         values = _endpoint_strings(
             conn,
             projection,
@@ -136,11 +142,11 @@ def read_admitted_connected_strings(
             source_projection,
             predicate,
             frozenset((created, existing)),
-            current=current,
-            revision=current,
+            head=proof.current,
+            event=proof.current_event,
         )
         return AdmittedConnectedStrings(
-            verified, tuple(sorted(values[created])), tuple(sorted(values[existing]))
+            result, tuple(sorted(values[created])), tuple(sorted(values[existing]))
         )
 
 
@@ -153,16 +159,15 @@ def _endpoint_strings(
     predicate: str,
     ids: frozenset[str],
     *,
-    current: str,
-    revision: str,
+    head: RecordHead,
+    event: int,
 ) -> dict[str, set[str]]:
     space = projection.space_id
-    _, event = _header(conn, space, revision)
-    head = _read_record_head(conn, space, current)
+    revision = head.revision_id
     rows = _subject_strings_at(conn, space, event, ids, predicate)
     facts = _candidate_facts(
         conn,
-        replace(head, revision_id=revision),
+        head,
         rows,
         audience=isinstance(projection, ProjectionRequestV2),
         event=event,
