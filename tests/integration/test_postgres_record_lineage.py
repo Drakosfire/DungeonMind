@@ -8,6 +8,7 @@ from psycopg import Connection
 
 from dungeonmind.application.vnext.errors import KnowledgeReadContextIntegrityError
 from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.infrastructure.postgres import record_append, record_lineage
 from dungeonmind.infrastructure.postgres.record_conversion import restore_snapshot_history
 from dungeonmind.infrastructure.postgres.record_lineage import (
     read_retained_record_lineage_if_active,
@@ -89,6 +90,50 @@ def test_exact_interval_after_another_publication_without_graph_reads(admitted, 
     for rid, ancestor in ((source, person), (person, "absent"), ("absent", source)):
         with pytest.raises(KnowledgeReadContextIntegrityError):
             _links(db, rid, ancestor)
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_single_record_link_uses_the_verified_header(admitted, monkeypatch, historical):
+    db, _, _ = admitted
+    source, child, _ = _person(admitted)
+    selected = source if historical else child
+    reads = []
+    interval_queries = []
+    execute: Any = Connection.execute
+    verify = record_append._verify_record_header
+
+    def observe_header(row, space, revision):
+        reads.append(revision)
+        return verify(row, space, revision)
+
+    def observe_query(conn, query, *args, **kwargs):
+        if "AND e.event_id BETWEEN" in str(query):
+            interval_queries.append(query)
+        return execute(conn, query, *args, **kwargs)
+
+    monkeypatch.setattr(record_append, "_verify_record_header", observe_header)
+    monkeypatch.setattr(record_lineage, "_verify_record_header", observe_header)
+    monkeypatch.setattr(Connection, "execute", observe_query)
+    (link,) = _links(db, selected, selected)
+    assert link.revision_id == selected and link.record_header_sha256
+    assert reads.count(selected) == 1
+    assert not interval_queries
+
+
+@pytest.mark.parametrize("converted", [False, True])
+def test_single_link_still_refuses_a_drifted_publication_clock(admitted, converted):
+    db, receipt, _ = admitted
+    source, _, _ = _person(admitted)
+    selected = receipt.publication_receipt.expected_parent_revision_id if converted else source
+    with db.transaction() as conn:
+        conn.execute(
+            """UPDATE dungeonmind.knowledge_head_events
+               SET occurred_at=occurred_at+interval '1 second'
+               WHERE space_id=%s AND target_revision_id=%s""",
+            (SPACE, selected),
+        )
+    with pytest.raises(PersistenceIntegrityError):
+        _links(db, selected, selected)
 
 
 @pytest.mark.parametrize("damage", ["event", "record", "snapshot"])
