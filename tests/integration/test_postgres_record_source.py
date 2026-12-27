@@ -15,6 +15,7 @@ from dungeonmind.contracts.vnext.native_source import (
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres import record_source as adapter
+from dungeonmind.infrastructure.postgres.vnext_sources import _PostgresNativeTextSourceView
 from tests.integration.test_postgres_record_append import isolated, seed
 from tests.unit.test_vnext_native_source_admission import _request
 
@@ -171,7 +172,7 @@ def test_source_corruption_prevents_use(seed, statement):
         command.read(db, intent)
 
 
-def test_copy_uses_the_pinned_record_source_and_honors_withdrawal(seed):
+def test_copy_uses_the_pinned_record_source_and_honors_withdrawal(seed, monkeypatch):
     db, parent, pins = seed
     repo = PostgresNativeSourceEvidenceRepository(db)
     source = _operation(parent, pins)
@@ -191,10 +192,40 @@ def test_copy_uses_the_pinned_record_source_and_honors_withdrawal(seed):
         created_at=source.request.created_at,
         **pins,
     )
-    copied = copy_native_world(**request, operation_id="copy:pinned-record")
+    body_reads = []
+    metadata_reads = []
+    get_body = _PostgresNativeTextSourceView.get_native_text_source
+    get_metadata = _PostgresNativeTextSourceView.get_native_metadata_snapshot
+
+    def count_body(self, **kwargs):
+        if self._space_id == parent.space_id:
+            body_reads.append(kwargs["span_id"])
+        return get_body(self, **kwargs)
+
+    def count_metadata(self, **kwargs):
+        if self._space_id == parent.space_id:
+            metadata_reads.append(kwargs["artifact_ids"])
+        return get_metadata(self, **kwargs)
+
+    with monkeypatch.context() as counted:
+        counted.setattr(_PostgresNativeTextSourceView, "get_native_text_source", count_body)
+        counted.setattr(
+            _PostgresNativeTextSourceView, "get_native_metadata_snapshot", count_metadata,
+        )
+        copied = copy_native_world(**request, operation_id="copy:pinned-record")
+    assert sorted(body_reads) == sorted(binding.span_id for binding in receipt.bindings)
+    assert metadata_reads == [[receipt.source_artifact_id]]
     assert copied == copy_native_world(**request, operation_id="copy:pinned-record")
     stored = repo.get_revision(copied.space_id, copied.revision_id)
     assert len(stored.graph_payload["evidence"]) == len(receipt.bindings)
+    evidence = stored.graph_payload["evidence"][0]
+    snapshot = repo.open_native_source_view(copied.space_id).get_native_metadata_snapshot(
+        artifact_ids=[evidence["source_artifact_id"]],
+        revision_ids=[evidence["source_revision_id"]],
+    )
+    assert snapshot.get_origin(evidence["source_artifact_id"], evidence["source_revision_id"]) == (
+        receipt.origin
+    )
     assert repo.get_head(parent.space_id).head_revision_id == (
         later.read(db, later_intent).publication_receipt.published_revision_id
     )

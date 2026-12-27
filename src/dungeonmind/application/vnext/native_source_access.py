@@ -1004,14 +1004,20 @@ def open_admitted_native_text(
     evidence_ref_id: str,
 ) -> NativeTextSourceAccessV1:
     """Return exact verified body bytes only through evidence in the pinned child."""
+    opened, _ = _open_admitted_native_text_record(context, evidence_ref_id)
+    return opened
+
+
+def _open_admitted_native_text_record(
+    context: NativeTextSourceAccessContext,
+    evidence_ref_id: str,
+) -> tuple[NativeTextSourceAccessV1, StoredNativeTextSource | None]:
+    """Return the source record only after its exact evidence open succeeds."""
     if not isinstance(evidence_ref_id, str) or not evidence_ref_id.strip():
-        return _unavailable()
-    parsed = context.parsed
-    evidence = parsed.get_evidence(evidence_ref_id)
-    if evidence is None:
-        return _unavailable()
-    if not _eligible_evidence(context, evidence):
-        return _unavailable()
+        return _unavailable(), None
+    evidence = context.parsed.get_evidence(evidence_ref_id)
+    if evidence is None or not _eligible_evidence(context, evidence):
+        return _unavailable(), None
 
     try:
         source = context.source_view.get_native_text_source(
@@ -1024,7 +1030,8 @@ def open_admitted_native_text(
         raise
     except PersistenceIntegrityError as exc:
         raise NativeTextSourceAccessIntegrityError("source record integrity failed") from exc
-    return _verify_opened_source(context, evidence, source)
+    opened = _verify_opened_source(context, evidence, source)
+    return opened, source if opened.status == "available" else None
 
 
 def open_admitted_native_text_batch(
