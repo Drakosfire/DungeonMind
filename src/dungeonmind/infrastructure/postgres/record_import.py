@@ -8,7 +8,7 @@ from typing import Any
 from psycopg import Connection
 
 from ...application.vnext.materialization import (
-    decode_native_graph_payload,
+    _decode_native_graph_rows,
     encode_native_graph_payload,
 )
 from ...application.vnext.record_revision import RecordRevision
@@ -116,14 +116,14 @@ def _record_graph(
     """Use native order and defaults for a record append or its deletion checkpoint."""
     # An original snapshot may have order overrides or omitted model defaults.
     # Its child follows the same native encoder as a snapshot publication.
-    content = decode_native_graph_payload(
-        _export_import(conn, target.space_id, step), graph_schema=target.graph_schema
+    entities, assertions, aliases, evidence = _decode_native_graph_rows(
+        _export_import(conn, target.space_id, step), target.graph_schema,
     )
     return encode_native_graph_payload(
-        entities={e.entity_id: e for e in content.entities},
-        assertions={a.assertion_id: a for a in content.assertions},
-        aliases={a.alias_id: a for a in content.aliases},
-        evidence={e.evidence_ref_id: e for e in content.evidence},
+        entities={e.entity_id: e for e in entities},
+        assertions={a.assertion_id: a for a in assertions},
+        aliases={a.alias_id: a for a in aliases},
+        evidence={e.evidence_ref_id: e for e in evidence},
     )
 
 

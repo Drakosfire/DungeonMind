@@ -301,6 +301,23 @@ def decode_native_graph_payload(
     graph_schema: str = NATIVE_VNEXT_GRAPH_SCHEMA,
 ) -> DecodedKnowledgeContent:
     """Contract-validate a native payload using its revision's declared schema."""
+    entities, assertions, aliases, evidence = _decode_native_graph_rows(payload, graph_schema)
+    return DecodedKnowledgeContent(
+        entities=tuple(entities),
+        assertions=tuple(assertions),
+        aliases=tuple(aliases),
+        evidence=tuple(evidence),
+        graph_schema=graph_schema,
+        graph_payload_sha256=canonical_sha256(dict(payload)),
+    )
+
+
+def _decode_native_graph_rows(
+    payload: Mapping[str, Any], graph_schema: str,
+) -> tuple[
+    list[Entity], list[Assertion | AssertionV2], list[IdentityAlias | IdentityAliasV2],
+    list[EvidenceRefV3],
+]:
     if graph_schema == NATIVE_VNEXT_GRAPH_SCHEMA:
         assertion_model, alias_model = Assertion, IdentityAlias
     elif graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA:
@@ -314,14 +331,7 @@ def decode_native_graph_payload(
         evidence = [EvidenceRefV3.model_validate(item) for item in payload["evidence"]]
     except (KeyError, TypeError, ValueError) as exc:
         _fail("native_payload_decode", message=str(exc))
-    return DecodedKnowledgeContent(
-        entities=tuple(entities),
-        assertions=tuple(assertions),
-        aliases=tuple(aliases),
-        evidence=tuple(evidence),
-        graph_schema=graph_schema,
-        graph_payload_sha256=canonical_sha256(dict(payload)),
-    )
+    return entities, assertions, aliases, evidence
 
 
 def _validate_preconditions(

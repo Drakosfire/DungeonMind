@@ -5,12 +5,13 @@ import json
 import pytest
 from psycopg import Connection
 
+from dungeonmind.application.vnext import materialization
 from dungeonmind.application.vnext.materialization import decode_native_graph_payload
 from dungeonmind.application.vnext.native_source_admission import (
     _snapshot_command,
     plan_native_source_append,
 )
-from dungeonmind.domain.canonical import canonical_json
+from dungeonmind.domain.canonical import canonical_json, sha256_text
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import (
     PostgresNativeSourceEvidenceRepository,
@@ -34,7 +35,7 @@ def _export(db, rid):
     return export_record_graph(db, space_id=SPACE, revision_id=rid)
 
 
-def test_preserve_original_order_and_encode_record_child_as_native_snapshot(isolated):
+def test_preserve_original_order_and_encode_record_child_as_native_snapshot(isolated, monkeypatch):
     db = isolated
     with db.transaction() as conn:
         conn.execute(TRUNCATE_SQL)
@@ -55,7 +56,15 @@ def test_preserve_original_order_and_encode_record_child_as_native_snapshot(isol
     command.dispatch(db, pin)
     child = command.read(db, pin).publication_receipt.published_revision_id
     assert _export(db, parent.revision_id) == canonical_json(graph).encode()
-    assert _export(db, child) == canonical_json(expected).encode()
+
+    def unexpected_raw_digest(_payload):
+        pytest.fail("record normalization fingerprinted the raw Graph payload")
+
+    with monkeypatch.context() as normalization:
+        normalization.setattr(materialization, "canonical_sha256", unexpected_raw_digest)
+        assert _export(db, child) == canonical_json(expected).encode()
+        stored = repo._read_record_graph(SPACE, child)
+    assert stored.graph_payload_sha256 == sha256_text(canonical_json(expected))
     assert _export(db, "unknown") is None
     assert export_record_graph(db, space_id="other", revision_id=child) is None
 
