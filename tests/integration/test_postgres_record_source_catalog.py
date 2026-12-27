@@ -107,6 +107,35 @@ def test_authorization_precedes_fallback_and_missing_revision(isolated):
         open_catalog(repo, authorize=_allow, **{**pin, "revision_id": "missing"})
 
 
+def test_selected_evidence_reads_only_requested_intervals(mixed, monkeypatch):
+    db, space, _, receipts = mixed
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    kept, omitted, future = (receipt.bindings[0].evidence_ref_id for receipt in receipts)
+    pin = _pin(space, receipts[1].publication_receipt.published_revision_id, _domain())
+    expected = open_native_text_source_access_context(repository=repo, **pin)
+    original = Connection.execute
+    selections = []
+
+    def trace(conn, query, params=None, **kwargs):
+        sql = " ".join(str(query).split())
+        if "knowledge_record_versions" in sql:
+            assert "kind='evidence'" in sql and "record_id=ANY(%s::text[])" in sql
+            assert params is not None
+            selections.append(params[-1])
+        return original(conn, query, params, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", trace)
+    selected = _active(repo, evidence_ref_ids=[kept, future, kept], **pin)
+    assert tuple(selected.parsed.evidence_by_id) == (kept,)
+    assert read(selected, kept) == read(expected, kept)
+    assert read(expected, omitted).status == "available"
+    assert read(selected, omitted).status == "unavailable"
+    assert read(selected, future).status == "unavailable"
+    empty = _active(repo, evidence_ref_ids=[], **pin)
+    assert not empty.parsed.evidence_by_id and read(empty, kept).status == "unavailable"
+    assert selections == [[kept, future, kept], []]
+
+
 def test_withdrawal_during_open_and_refresh_of_retained_membership(mixed, monkeypatch):
     db, space, _, receipts = mixed
     repo = PostgresNativeSourceEvidenceRepository(db)

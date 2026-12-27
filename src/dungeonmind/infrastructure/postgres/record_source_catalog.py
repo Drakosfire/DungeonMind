@@ -35,9 +35,12 @@ def open_record_source_catalog_if_active(
         | Callable[[DomainContractRef, SemanticProfileRef], DomainContractDescriptor]
     ),
     audience_labels: Sequence[str] = (),
+    evidence_ref_ids: Sequence[str] | None = None,
 ) -> NativeTextSourceAccessContext[_RecordSourceMembership] | None:
     """Authorize the independent corpus, including unreferenced evidence.
 
+    An explicit evidence selection restricts membership to the requested IDs
+    at this revision. Absent IDs remain unavailable to native source readers.
     Only retained snapshots delegate. Use the normal native source readers
     for visibility, withdrawal, origin and byte verification. A selected
     assertion or passage alone never grants catalog access.
@@ -55,13 +58,14 @@ def open_record_source_catalog_if_active(
             head.semantic_profile_ref,
         )
         evidence = {}
-        rows = conn.execute(
-            """SELECT record_id, body FROM dungeonmind.knowledge_record_versions
-               WHERE space_id=%s AND kind='evidence'
-                 AND start_at<=%s AND (end_at IS NULL OR end_at>%s)
-               ORDER BY position_override, record_id""",
-            (space_id, event, event),
-        )
+        query = """SELECT record_id, body FROM dungeonmind.knowledge_record_versions
+                   WHERE space_id=%s AND kind='evidence'
+                     AND start_at<=%s AND (end_at IS NULL OR end_at>%s)"""
+        parameters: tuple[Any, ...] = (space_id, event, event)
+        if evidence_ref_ids is not None:
+            query += " AND record_id=ANY(%s::text[])"
+            parameters += (list(evidence_ref_ids),)
+        rows = conn.execute(query + " ORDER BY position_override, record_id", parameters)
         for row in rows:
             key = row["record_id"]
             try:
