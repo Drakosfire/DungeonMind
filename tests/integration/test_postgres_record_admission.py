@@ -8,7 +8,11 @@ import pytest
 from psycopg import Connection
 
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import (
+    PostgresNativeSourceEvidenceRepository,
+    record_admission,
+    record_append,
+)
 from dungeonmind.infrastructure.postgres.record_admission import (
     RecordAdmissionSelection,
     read_record_admission_if_active,
@@ -44,6 +48,16 @@ def test_exact_admission_current_and_historical_without_snapshot(mixed, monkeypa
     selection = _selection(receipts)
     execution = Connection.execute
     queries = []
+    child = first.publication_receipt.published_revision_id
+    headers = []
+
+    def track_header(read):
+        def record_header(conn, space_id, revision_id):
+            if (space_id, revision_id) == (space, child):
+                headers.append(revision_id)
+            return read(conn, space_id, revision_id)
+
+        return record_header
 
     def record(conn, query, *args, **kwargs):
         queries.append(str(query))
@@ -58,11 +72,13 @@ def test_exact_admission_current_and_historical_without_snapshot(mixed, monkeypa
 
     with monkeypatch.context() as patch:
         patch.setattr(Connection, "execute", record)
+        patch.setattr(record_admission, "_header", track_header(record_admission._header))
+        patch.setattr(record_append, "_header", track_header(record_append._header))
         assert _read(db, selection, allow) == first
+        assert headers == [child]
         assert not any(
             re.search(r"\bgraph_payload\b(?! IS NOT NULL)|jsonb_agg", q, re.I) for q in queries
         )
-    child = first.publication_receipt.published_revision_id
     assert _read(db, replace(selection, revision_id=child)) == first
     assert _read(db, replace(selection, evidence_ref_id=first.bindings[1].evidence_ref_id)) == first
     assert _read(db, replace(selection, admission_id=old.admission_id)) is None

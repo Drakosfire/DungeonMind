@@ -124,7 +124,7 @@ def _verify_selection(
     if not isinstance(child, RecordRevision) or step > at:
         raise PersistenceIntegrityError("source outside selected record history")
     intent = RecordPublicationIntent.from_plan(pin.admission_id, child)
-    transition = _verify_transition(conn, intent)
+    transition = _verify_transition(conn, intent, verified_header=(child, step))
     if transition is None or transition.revision != child:
         raise PersistenceIntegrityError("missing record source transition")
     request = _stored_request(conn, child, step, pin.admission_id)
