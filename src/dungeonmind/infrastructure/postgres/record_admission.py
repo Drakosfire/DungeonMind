@@ -13,7 +13,11 @@ from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import RecordTransition, _header, _verify_transition
 from .record_head import _retained_metadata
-from .record_source import _load_source_companion, _verify_source_companion
+from .record_source import (
+    _load_source_companion,
+    _VerifiedSourceCompanion,
+    _verify_source_companion,
+)
 from .vnext_sources import _reject_cross_format_admission
 
 
@@ -48,7 +52,7 @@ def read_record_admission_if_active(
         if authorize(conn, pin) is not True:
             raise PermissionError("record source inspection denied")
         verified = _verify_selection(conn, pin)
-        return None if verified is None else verified[1]
+        return None if verified is None else verified.receipt
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,10 +89,17 @@ class RecordAdmissionUse:
         verified = _verify_selection(conn, pin, withdrawn_receipt=withdrawn_receipt)
         if verified is None:
             raise PersistenceIntegrityError("dependent edit requires a record admission")
-        transition, _ = verified
+        transition = verified.transition
         if RecordPublicationIntent.from_plan(pin.admission_id, transition.revision) != intent:
             raise PersistenceIntegrityError("passage differs from reviewed source intent")
         return transition
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedAdmission:
+    transition: RecordTransition
+    receipt: NativeSourceAdmissionReceiptV2
+    source: _VerifiedSourceCompanion
 
 
 def _verify_selection(
@@ -96,7 +107,7 @@ def _verify_selection(
     pin: RecordAdmissionSelection,
     *,
     withdrawn_receipt: NativeSourceAdmissionReceiptV2 | None = None,
-) -> tuple[RecordTransition, NativeSourceAdmissionReceiptV2] | None:
+) -> _VerifiedAdmission | None:
     """Use the caller's transaction after authorization, including under the writer locks."""
     space = pin.space_id
     selected = _retained_metadata(conn, space, pin.revision_id)
@@ -121,9 +132,10 @@ def _verify_selection(
     transition = _verify_transition(conn, intent, verified_header=(child, step))
     if transition is None or transition.revision != child:
         raise PersistenceIntegrityError("missing record source transition")
-    receipt, body_sha256 = _verify_source_companion(
+    source = _verify_source_companion(
         conn, intent, transition, row, expected_receipt=withdrawn_receipt
     )
+    receipt = source.receipt
     if withdrawn_receipt is not None:
         if receipt is not None:
             raise PermissionError("source is still active")
@@ -137,7 +149,7 @@ def _verify_selection(
         receipt.source_authority_epoch > pin.source_epoch
         or receipt.source_artifact_id != pin.source_artifact_id
         or receipt.source_revision_id != pin.source_revision_id
-        or body_sha256 != pin.body_sha256
+        or source.revision.content_sha256 != pin.body_sha256
         or pin.evidence_ref_id not in ids
     ):
         raise PersistenceIntegrityError("admitted source identity differs")
@@ -151,4 +163,4 @@ def _verify_selection(
     )
     if {item["record_id"] for item in visible} != ids:
         raise PersistenceIntegrityError("source evidence no longer present at selection")
-    return transition, receipt
+    return _VerifiedAdmission(transition, receipt, source)

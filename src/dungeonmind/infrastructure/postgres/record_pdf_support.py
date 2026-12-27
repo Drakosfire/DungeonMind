@@ -113,8 +113,8 @@ class RecordPdfUse:
                 hashes[key] = converted.intent.evidence_sha256
                 receipt = converted.receipt.model_dump(mode="json")
             else:
-                hashes[key] = verified[0].opened["evidence", key][1]
-                receipt = verified[1].model_dump(mode="json")
+                hashes[key] = verified.transition.opened["evidence", key][1]
+                receipt = verified.receipt.model_dump(mode="json")
             receipts[key] = canonical_sha256(receipt)
         if len(hashes) != len(pin.locators) + len(pin.passages):
             raise PersistenceIntegrityError("duplicate PDF support")

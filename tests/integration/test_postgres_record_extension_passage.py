@@ -6,6 +6,7 @@ from hashlib import sha256
 import pytest
 from psycopg import Connection
 
+from dungeonmind.contracts.vnext.native_source import NativeSourceAdmissionReceiptV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres.record_converted_passage import ConvertedPassage
 from dungeonmind.infrastructure.postgres.record_extension_passage import (
@@ -48,6 +49,8 @@ def test_exact_selection_and_legacy_routing(extended, monkeypatch):
     db, _, _, root, legacy, extension = extended
     pin = _lookup(extension)
     execute = Connection.execute
+    root_id = root.publication_receipt.publication_id
+    root_reads = []
 
     def check(conn, query, *args, **kwargs):
         sql = " ".join(str(query).lower().split())
@@ -55,6 +58,13 @@ def test_exact_selection_and_legacy_routing(extended, monkeypatch):
             "graph_payload is not null", ""
         )
         assert "jsonb_agg" not in sql
+        params = args[0] if args else kwargs.get("params", ())
+        if (
+            "from dungeonmind.knowledge_native_source_admissions a" in sql
+            and root_id in (params or ())
+            and ("body_bytes" in sql or "select a.*" in sql)
+        ):
+            root_reads.append(params)
         return execute(conn, query, *args, **kwargs)
 
     monkeypatch.setattr(Connection, "execute", check)
@@ -63,6 +73,8 @@ def test_exact_selection_and_legacy_routing(extended, monkeypatch):
     assert found.receipt == root and found.extension == extension
     assert found.intent.publication_id == pin.extension_id
     assert found.intent.expected_published_revision_id == pin.revision_id
+    if isinstance(root, NativeSourceAdmissionReceiptV2):
+        assert root_reads == [(pin.space_id, root_id)]
     if legacy:
         selection = replace(
             _lookup(legacy), revision_id=pin.revision_id, source_epoch=pin.source_epoch

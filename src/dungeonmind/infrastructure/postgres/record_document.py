@@ -98,7 +98,7 @@ class RecordDocumentUse:
         root = (
             _verified_passage(conn, pin, withdrawn_receipt=old).receipt
             if verified is None
-            else verified[1]
+            else verified.receipt
         )
         if withdrawn is not None and root != withdrawn:
             raise PersistenceIntegrityError("document journal differs from admission")
@@ -106,7 +106,7 @@ class RecordDocumentUse:
         hashes: dict[str, str] = {}
         for key in keys & root_ids:
             if verified is not None:
-                hashes[key] = verified[0].opened["evidence", key][1]
+                hashes[key] = verified.transition.opened["evidence", key][1]
             else:
                 original = _verified_passage(
                     conn, replace(pin, evidence_ref_id=key), withdrawn_receipt=old

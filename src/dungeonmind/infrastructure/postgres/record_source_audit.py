@@ -14,6 +14,7 @@ from ...application.vnext.record_publication import RecordPublicationIntent
 from ...application.vnext.record_revision import RecordRevision
 from ...contracts.vnext.source import EvidenceRefV3
 from ...domain.errors import PersistenceIntegrityError
+from .record_admission import _VerifiedAdmission
 from .record_append import RecordTransition, _header, _verify_transition
 from .record_source import _load_source_companion, _verify_source_companion
 from .vnext_sources import (
@@ -24,16 +25,9 @@ from .vnext_sources import (
 )
 
 
-def _audit_extension(
-    conn: Connection[Any],
-    intent: RecordPublicationIntent,
-    transition: RecordTransition,
-    step: int,
-    row: dict[str, Any],
-) -> RecordExtensionReceipt | None:
-    """The caller must independently verify the original admission."""
-    space = intent.space_id
-    root_id = row["original_admission_id"]
+def _load_extension_root(
+    conn: Connection[Any], space: str, root_id: str
+) -> tuple[dict[str, Any], int, int, int | None]:
     stored = conn.execute(
         """SELECT a.*, a.schema_version AS view_schema, s.epoch,
                   w.source_authority_epoch AS withdrawn_at
@@ -53,14 +47,41 @@ def _audit_extension(
     _check_view_publications(conn, space, (record,))
     root = record["receipt"]
     _, introduced = _header(conn, space, root.publication_receipt.published_revision_id)
+    return record, introduced, stored["epoch"], stored["withdrawn_at"]
+
+
+def _audit_extension(
+    conn: Connection[Any],
+    intent: RecordPublicationIntent,
+    transition: RecordTransition,
+    step: int,
+    row: dict[str, Any],
+    *,
+    verified_root: _VerifiedAdmission | None = None,
+) -> RecordExtensionReceipt | None:
+    """Check the extension against its authenticated original admission."""
+    space = intent.space_id
+    root_id = row["original_admission_id"]
+    if verified_root is None:
+        record, introduced, epoch, withdrawn_at = _load_extension_root(conn, space, root_id)
+    else:
+        root = verified_root.receipt
+        if (root.publication_receipt.space_id, root.publication_receipt.publication_id) != (
+            space, root_id
+        ):
+            raise PersistenceIntegrityError("verified extension root differs from the admission")
+        source = verified_root.source
+        record = {"receipt": root, "revision": source.revision, "body": source.body}
+        introduced = verified_root.transition.event_id
+        epoch, withdrawn_at = source.epoch, source.withdrawn_at
+    root = record["receipt"]
     (companion,) = _view_extensions(conn, space, record, [row])
-    withdrawn_at = stored["withdrawn_at"]
     if (
         not isinstance(companion, RecordExtensionReceipt)
         or introduced >= step
         or (
             withdrawn_at is not None
-            and not (companion.source_authority_epoch < withdrawn_at <= stored["epoch"])
+            and not (companion.source_authority_epoch < withdrawn_at <= epoch)
         )
     ):
         raise PersistenceIntegrityError("record extension outside source lifetime")
@@ -84,7 +105,7 @@ def _audit_extension(
         root=root,
         body=record["body"],
         evidence=evidence,
-        current_epoch=stored["epoch"],
+        current_epoch=epoch,
         withdrawn=withdrawn_at is not None,
         graph_rows={k: v for k, v in transition.opened.items() if k[0] != "evidence"},
     )
