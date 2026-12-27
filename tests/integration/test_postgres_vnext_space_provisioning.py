@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import UTC, datetime
 
 import pytest
@@ -25,14 +26,19 @@ from dungeonmind.infrastructure.postgres.record_initialization import (
 from dungeonmind.infrastructure.postgres.vnext_knowledge import (
     PostgresKnowledgeRevisionRepository,
 )
+from tests.integration.conftest import record_schema
 
 pytestmark = pytest.mark.integration
 NOW = datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
 
 
 @pytest.fixture(params=[PostgresKnowledgeRevisionRepository, PostgresRecordGenesisRepository])
-def repo_type(request):
-    return request.param
+def repo_type(request, pg):
+    schema = record_schema(pg.database) if request.param is PostgresRecordGenesisRepository else (
+        nullcontext()
+    )
+    with schema:
+        yield request.param
 
 
 def _repo(
@@ -184,7 +190,7 @@ def test_existing_space_collision_retries_without_aliasing(
     del pg
     existing_id = "space:dm:pg-occupied"
     existing = initialize_empty_knowledge_space(
-        repository=_repo(migrated_database),
+        repository=_repo(migrated_database, repo_type),
         space_id=existing_id,
         initialization_id="init:pg-occupied",
         created_at=NOW,

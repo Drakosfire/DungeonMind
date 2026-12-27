@@ -70,10 +70,19 @@ def test_fresh_install_and_previously_fenced_database_share_the_same_schema(data
             assert result.returncode == 0, result.stderr
             _assert_record_only(db)
             repo = PostgresRecordGenesisRepository(db)
-            _, _, receipt = _init(repo)
+            domain, profile, receipt = _init(repo)
             result = _migrate(db, "downgrade", RECOVERY_SCHEMA)
             assert result.returncode == 0, result.stderr
             assert _init(repo)[2] == receipt
+            with pytest.raises(PersistenceIntegrityError, match="requires new record storage"):
+                create_empty_space(
+                    repository=repo,
+                    allocation_id="fixture:no-record-default",
+                    created_at=NOW,
+                    domain_contract=domain,
+                    semantic_profile=profile,
+                )
+            assert repo.get_space_provisioning_receipt("fixture:no-record-default") is None
 
             # Model a host that applied the 0053 operator cutover without
             # advancing its Alembic revision.

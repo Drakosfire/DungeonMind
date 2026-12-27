@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -84,9 +85,14 @@ def database_url() -> str:
 
 @pytest.fixture(scope="session")
 def migrated_database(database_url: str) -> str:
+    _migrate(database_url, "upgrade", RECOVERY_SCHEMA)
+    return database_url
+
+
+def _migrate(database_url: str, *args: str) -> None:
     env = {**os.environ, "DUNGEONMIND_DATABASE_URL": database_url}
     result = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", RECOVERY_SCHEMA],
+        [sys.executable, "-m", "alembic", *args],
         cwd=REPO_ROOT,
         env=env,
         check=False,
@@ -95,10 +101,19 @@ def migrated_database(database_url: str) -> str:
     )
     if result.returncode != 0:
         pytest.fail(
-            f"alembic upgrade {RECOVERY_SCHEMA} failed:"
+            f"alembic {' '.join(args)} failed:"
             f"\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         )
-    return database_url
+
+
+@contextmanager
+def record_schema(database):
+    """Run record writers with the same schema default as a live host."""
+    _migrate(database._database_url, "upgrade", "head")
+    try:
+        yield
+    finally:
+        _migrate(database._database_url, "downgrade", RECOVERY_SCHEMA)
 
 
 @pytest.fixture
