@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -28,13 +28,14 @@ from dungeonmind.contracts.vnext.native_source import (
     NativeTextSourceOriginV1,
 )
 from dungeonmind.contracts.vnext.space_provisioning import KnowledgeSpaceProvisioningReceipt
-from dungeonmind.domain.canonical import canonical_sha256
+from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .admission import visibility_visible
 from .authority import revision_from_command
 from .builder import NATIVE_AUDIENCE_GRAPH_SCHEMA, build_parsed_knowledge_revision
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
+from .model import ParsedKnowledgeRevision
 from .native_source_access import (
     _open_admitted_native_text_record,
     _open_native_text_source_access_from_graph,
@@ -62,12 +63,17 @@ class NativeWorldCopyResult:
     binding_sha256: str
 
 
+NativeWorldCopySourceCheck = Callable[[ParsedKnowledgeRevision, int], None]
+
+
 def _source_material(
     repository: NativeSourceEvidenceRepository,
     source_space_id: str,
     source_revision_id: str,
     domain_contract: DomainContractDescriptor,
     audience_labels: Sequence[str],
+    *,
+    check_source: NativeWorldCopySourceCheck | None = None,
 ) -> tuple[
     StoredKnowledgeRevision | RecordGraphRead, dict[str, Any], dict[tuple[str, str], Any]
 ]:
@@ -84,10 +90,6 @@ def _source_material(
         repository, source_space_id, source_revision_id, stored, load_rows,
         domain_snapshot, audience_labels,
     )
-    if isinstance(stored, RecordGraphRead):
-        graph = json.loads(stored._payload_json)
-    else:
-        graph = copy.deepcopy(stored.graph_payload)
     if any(
         not visibility_visible(
             assertion.metadata.visibility,
@@ -99,6 +101,16 @@ def _source_material(
         raise NativeWorldCopyError(
             "source graph contains assertions outside the authorized audience"
         )
+    if check_source is not None:
+        payload_json = (
+            stored._payload_json if isinstance(stored, RecordGraphRead)
+            else canonical_json(stored.graph_payload)
+        )
+        check_source(context.parsed, len(payload_json.encode("utf-8")))
+    if isinstance(stored, RecordGraphRead):
+        graph = json.loads(stored._payload_json)
+    else:
+        graph = copy.deepcopy(stored.graph_payload)
     groups = {}
     with context.source_view.read_scope() as view:
         scoped = replace(context, source_view=view)
@@ -283,12 +295,15 @@ def copy_native_world(
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
     audience_labels: Sequence[str] = (),
+    check_source: NativeWorldCopySourceCheck | None = None,
 ) -> NativeWorldCopyResult:
     """Copy all supported source records and return the isolated baseline revision.
 
     The same operation ID and exact inputs replay to the same result. The caller
     must keep the destination private until this method succeeds. Unsupported or
     inaccessible source evidence fails closed; it is never omitted.
+    A fresh copy can check the immutable source and its canonical UTF-8 byte size
+    before allocating the destination.
     """
     binding = _copy_binding(
         operation_id, source_space_id, source_revision_id, created_at, domain_contract,
@@ -305,7 +320,8 @@ def copy_native_world(
     material = None
     if existing is None:
         material = _source_material(
-            repository, source_space_id, source_revision_id, domain_contract, labels
+            repository, source_space_id, source_revision_id, domain_contract, labels,
+            check_source=check_source,
         )
         _check_profile(material[0], semantic_profile)
         graph_schema = material[0].revision.graph_schema
