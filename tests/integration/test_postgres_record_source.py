@@ -7,6 +7,7 @@ from hashlib import sha256
 import pytest
 
 from dungeonmind.application.vnext.errors import KnowledgePublicationIdempotencyConflictError
+from dungeonmind.application.vnext.world_copy import NativeWorldCopyError, copy_native_world
 from dungeonmind.contracts.vnext.native_source import (
     NativeTextEvidenceSpanRequestV1,
     NativeTextSourceOriginV1,
@@ -168,3 +169,40 @@ def test_source_corruption_prevents_use(seed, statement):
         conn.execute(statement)
     with pytest.raises(PersistenceIntegrityError):
         command.read(db, intent)
+
+
+def test_copy_uses_the_pinned_record_source_and_honors_withdrawal(seed):
+    db, parent, pins = seed
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    source = _operation(parent, pins)
+    first = source.prepare(db)
+    source.dispatch(db, first)
+    receipt = source.read(db, first)
+    pin = receipt.publication_receipt.published_revision_id
+    later = _operation(parent, pins, key="source:later", body="Map — inland")
+    later.request.expected_parent_revision_id = pin
+    later_intent = later.prepare(db)
+    later.dispatch(db, later_intent)
+
+    request = dict(
+        repository=repo,
+        source_space_id=parent.space_id,
+        source_revision_id=pin,
+        created_at=source.request.created_at,
+        **pins,
+    )
+    copied = copy_native_world(**request, operation_id="copy:pinned-record")
+    assert copied == copy_native_world(**request, operation_id="copy:pinned-record")
+    stored = repo.get_revision(copied.space_id, copied.revision_id)
+    assert len(stored.graph_payload["evidence"]) == len(receipt.bindings)
+    assert repo.get_head(parent.space_id).head_revision_id == (
+        later.read(db, later_intent).publication_receipt.published_revision_id
+    )
+
+    repo.withdraw_native_source(
+        space_id=parent.space_id,
+        source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    with pytest.raises(NativeWorldCopyError, match="unavailable"):
+        copy_native_world(**request, operation_id="copy:withdrawn-record")
