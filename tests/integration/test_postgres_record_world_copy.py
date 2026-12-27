@@ -3,6 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +19,7 @@ from dungeonmind.infrastructure.postgres import record_world_copy as adapter
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated, seed
 from tests.integration.test_postgres_record_source import _operation
+from tests.integration.test_postgres_vnext_deletion import Host
 from tests.unit.test_vnext_native_source_admission import NOW
 
 __all__ = ["admitted", "isolated", "seed"]
@@ -75,6 +77,18 @@ def test_record_copy_preserves_entities_and_remaps_evidence(admitted):
             """SELECT 1 FROM dungeonmind.knowledge_native_read_artifacts WHERE space_id=%s""",
             (first.space_id,),
         ).fetchone()
+
+    host = Host(SimpleNamespace(database=db), first.space_id)
+    request = host.request("entity", result["entities"][0]["entity_id"])
+    args = host.fence(host.api.preview(request=request))
+    assert host.api.confirm(**args, confirmed=True) == host.api.receipt(**args)
+    assert adapter.read_native_copy_completion(
+        db, space_id=first.space_id, expected_revision_id=first.revision_id,
+    )
+    whole = host.fence(host.api.preview(request=host.request()))
+    assert host.api.confirm(**whole, confirmed=True) == host.api.receipt(**whole)
+    assert repo.get_head(first.space_id) is None
+    assert repo.get_head(params["source_space_id"]).head_revision_id == pin
 
 
 def test_record_copy_recovers_a_partial_source_and_rejects_another_pin(seed, monkeypatch):

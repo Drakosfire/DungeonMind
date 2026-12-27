@@ -47,6 +47,17 @@ def _audit_retired_add(conn: Connection[Any], child: RecordRevision, step: int) 
     if row.pop("record_fingerprint") != canonical_sha256(expected) or row != expected:
         raise PersistenceIntegrityError("retired publication receipt drift")
 
+    from .record_world_copy import _COMPLETE, _audit_copy_transition
+
+    if publication == _COMPLETE:
+        opened, closed = _endpoints(conn, space, step, child.opened, 0)
+        _audit_copy_transition(conn, child, publication, opened, closed)
+        if len(opened) == child.opened:
+            child.verify_change(expected_id=rid, opened=opened, closed=closed)
+        # The deletion decision authenticates the exact surviving graph when
+        # some copied rows and their original fingerprints have been removed.
+        return
+
     binding = _read_result_row(conn, space, publication)
     if binding is None and child.opened == 1 and publication.startswith("pdf-region:"):
         from .record_pdf_region import _audit_pdf_region

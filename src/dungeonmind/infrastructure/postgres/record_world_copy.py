@@ -1,5 +1,6 @@
 """Copy a caller-authorized Graph pin into independently owned record storage."""
 
+import re
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
@@ -8,7 +9,7 @@ from psycopg import Connection
 
 from ...application.vnext.publication import _command_from_stored
 from ...application.vnext.record_publication import RecordPublicationIntent
-from ...application.vnext.record_revision import RecordRevision, change_digest
+from ...application.vnext.record_revision import RecordRevision, RecordVersions, change_digest
 from ...application.vnext.space_provisioning import create_empty_space
 from ...application.vnext.world_copy import (
     NativeWorldCopyResult,
@@ -29,7 +30,13 @@ from ...contracts.vnext.publication import KnowledgePublicationReceipt
 from ...domain.canonical import canonical_json, canonical_sha256, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
-from .record_append import RecordAppend, _header, _verify_transition, commit_record_append
+from .record_append import (
+    RecordAppend,
+    _header,
+    _publication_header,
+    _verify_transition,
+    commit_record_append,
+)
 from .record_initialization import PostgresRecordGenesisRepository
 from .record_source import RecordSourceCommand
 from .relational_history import _KEYS
@@ -38,6 +45,69 @@ from .vnext_sources import PostgresNativeSourceEvidenceRepository
 
 _BINDING = "native-copy-binding"
 _COMPLETE = "native-copy-complete"
+
+
+def _stage_command_digest(operation: str, parent_id: str, created_at: datetime) -> str:
+    return canonical_sha256([operation, parent_id, created_at.isoformat()])
+
+
+def _audit_copy_transition(
+    conn: Connection[Any],
+    child: RecordRevision,
+    publication_id: str,
+    opened: RecordVersions,
+    closed: RecordVersions,
+) -> bool:
+    if publication_id not in {_BINDING, _COMPLETE}:
+        return False
+    prefix = _BINDING if publication_id == _BINDING else "native-copy-graph"
+    if len(child.operation_ids) != 1:
+        raise PersistenceIntegrityError("invalid copy stage operation")
+    operation = child.operation_ids[0]
+    match = re.fullmatch(rf"{prefix}:([0-9a-f]{{64}})", operation)
+    if (
+        match is None
+        or child.command_sha256
+        != _stage_command_digest(operation, child.parent_revision_id, child.created_at)
+        or child.closed
+        or closed
+        or not {kind for kind, _ in opened} <= {"entities", "assertions", "aliases"}
+        or any(position is not None for position, _ in opened.values())
+        or len(opened) > child.opened
+    ):
+        raise PersistenceIntegrityError("invalid copy stage records")
+
+    if publication_id == _BINDING:
+        allocations = conn.execute(
+            """SELECT allocation_id FROM dungeonmind.knowledge_space_provisioning_receipts
+               WHERE space_id=%s LIMIT 2""",
+            (child.space_id,),
+        ).fetchall()
+        if len(allocations) != 1 or child.opened != 0:
+            raise PersistenceIntegrityError("invalid copy binding stage")
+        key = allocations[0]["allocation_id"]
+        receipt = _read_space_provisioning_receipt(conn, key)
+        if (
+            not key.startswith("native-world-copy:")
+            or receipt is None
+            or receipt.space_id != child.space_id
+            or receipt.publication_receipt.published_revision_id != child.parent_revision_id
+        ):
+            raise PersistenceIntegrityError("copy binding does not follow its allocation")
+    else:
+        binding = conn.execute(
+            """SELECT published_revision_id FROM dungeonmind.knowledge_publication_receipts
+               WHERE space_id=%s AND publication_id=%s""",
+            (child.space_id, _BINDING),
+        ).fetchone()
+        if binding is None:
+            raise PersistenceIntegrityError("missing copy binding")
+        bound, _ = _header(conn, child.space_id, binding["published_revision_id"])
+        if not isinstance(bound, RecordRevision) or bound.operation_ids != (
+            f"{_BINDING}:{match.group(1)}",
+        ):
+            raise PersistenceIntegrityError("copy completion binding differs")
+    return True
 
 
 def _publish_copy_stage(
@@ -60,7 +130,7 @@ def _publish_copy_stage(
         domain_contract_ref=parent.domain_contract_ref,
         semantic_profile_ref=parent.semantic_profile_ref,
         migration_origin_ref=parent.migration_origin_ref,
-        command_sha256=canonical_sha256([operation, parent.revision_id, created_at.isoformat()]),
+        command_sha256=_stage_command_digest(operation, parent.revision_id, created_at),
         change_sha256=change_digest(opened=opened, closed={}),
         opened=len(rows),
         closed=0,
@@ -95,9 +165,12 @@ def _read_copy_completion(
     binding: str | None = None,
 ) -> str | None:
     row = conn.execute(
-        """SELECT schema_version,published_revision_id
-           FROM dungeonmind.knowledge_publication_receipts
-           WHERE space_id=%s AND publication_id=%s""",
+        """SELECT p.schema_version,p.published_revision_id,
+                  r.retired_payload_sha256 IS NOT NULL AS retired
+           FROM dungeonmind.knowledge_publication_receipts p
+           JOIN dungeonmind.knowledge_revisions r
+             ON r.space_id=p.space_id AND r.revision_id=p.published_revision_id
+           WHERE p.space_id=%s AND p.publication_id=%s""",
         (space_id, _COMPLETE),
     ).fetchone()
     if row is None:
@@ -112,7 +185,7 @@ def _read_copy_completion(
         if binding is not None:
             _verify_legacy_completion(conn, receipt, binding)
         return revision_id
-    revision, _ = _header(conn, space_id, revision_id)
+    revision, step = _publication_header(conn, space_id, revision_id, retired=row["retired"])
     if not isinstance(revision, RecordRevision) or len(revision.operation_ids) != 1:
         raise PersistenceIntegrityError("copy completion requires a record publication")
     operation = revision.operation_ids[0]
@@ -120,9 +193,15 @@ def _read_copy_completion(
         binding is not None and operation != f"native-copy-graph:{binding}"
     ):
         raise PersistenceIntegrityError("copy completion binding differs")
+    if row["retired"]:
+        from .record_retired_add import _audit_retired_add
+
+        _audit_retired_add(conn, revision, step)
+        return revision_id
     transition = _verify_transition(conn, RecordPublicationIntent.from_plan(_COMPLETE, revision))
     if transition is None or transition.revision != revision:
         raise PersistenceIntegrityError("copy completion proof is missing")
+    _audit_copy_transition(conn, revision, _COMPLETE, transition.opened, transition.closed)
     return revision_id
 
 

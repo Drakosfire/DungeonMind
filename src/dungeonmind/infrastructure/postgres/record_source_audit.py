@@ -175,6 +175,12 @@ def audit_record_publication(
     transition = _verify_transition(conn, intent)
     if transition is None or transition.revision != child:
         raise PersistenceIntegrityError("inconsistent record source transition")
+    from .record_world_copy import _audit_copy_transition
+
+    if _audit_copy_transition(conn, child, publication_id, transition.opened, transition.closed):
+        # Copy binding and completion do not introduce evidence. Their source
+        # publications still have their own independently authenticated companions.
+        return False
     kinds = {kind for kind, _ in transition.opened}
     if not kinds or transition.closed or not kinds <= {"entities", "assertions", "evidence"}:
         raise PersistenceIntegrityError("unsupported record source transition")
