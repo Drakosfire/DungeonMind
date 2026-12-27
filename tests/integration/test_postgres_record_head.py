@@ -16,6 +16,8 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres.record_conversion import restore_snapshot_history
 from dungeonmind.infrastructure.postgres.record_head import (
+    RecordGraphCounts,
+    read_current_record_graph_counts_if_active,
     read_record_head,
     read_record_head_if_active,
     read_retained_record_metadata_if_active,
@@ -138,6 +140,56 @@ def test_first_write_recovery_requires_original_parent_and_reservation_time(isol
     with pytest.raises(KnowledgePublicationIdempotencyConflictError):
         later.read(db, later.prepare(db))
     assert _head(db) == after
+
+
+def test_current_counts_authorize_and_pin_the_same_snapshot(isolated):
+    db = isolated
+    with db.transaction() as conn:
+        conn.execute(TRUNCATE_SQL)
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    payload = genesis_command().graph_payload
+    payload["entities"].append({"schema_version": "dm_entity_v1", "entity_id": "ent:bob"})
+    edge = {
+        **payload["assertions"][0],
+        "assertion_id": "asrt:reports",
+        "predicate": "lab:reports_to",
+        "value": {"kind": "entity_ref", "entity_id": "ent:bob"},
+    }
+    payload["assertions"].append(edge)
+    root = repo.publish_revision(genesis_command(payload=payload)).revision
+    with pytest.raises(PermissionError, match="record graph counts access denied"):
+        read_current_record_graph_counts_if_active(
+            db, space_id=SPACE, expected_revision_id="unknown", authorize=lambda *_: False
+        )
+    assert (
+        read_current_record_graph_counts_if_active(
+            db, space_id=SPACE, expected_revision_id=root.revision_id, authorize=lambda *_: True
+        )
+        is None
+    )
+    convert_fixture(db, root)
+    request = _request(space_id=SPACE, parent_revision_id=root.revision_id)
+    source = RecordSourceCommand(request, *_lab_descriptors(), lambda *_: True)
+    intent = source.prepare(db)
+
+    def allow_then_publish(conn, space, rid):
+        assert (space, rid) == (SPACE, root.revision_id)
+        conn.execute("SELECT 1")
+        source.dispatch(db, intent)
+        return True
+
+    before = read_current_record_graph_counts_if_active(
+        db, space_id=SPACE, expected_revision_id=root.revision_id, authorize=allow_then_publish
+    )
+    assert before == RecordGraphCounts(SPACE, root.revision_id, 2, 2, 0, 1, 1)
+    after = read_current_record_graph_counts_if_active(
+        db, space_id=SPACE, expected_revision_id=None, authorize=lambda *_: True
+    )
+    assert after == replace(before, revision_id=intent.expected_published_revision_id, evidence=2)
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        read_current_record_graph_counts_if_active(
+            db, space_id=SPACE, expected_revision_id=root.revision_id, authorize=lambda *_: True
+        )
 
 
 def test_missing_epoch_is_not_zero(isolated, root):
