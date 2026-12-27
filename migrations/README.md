@@ -513,3 +513,42 @@ Existing snapshot Worlds still require the separate maintenance procedure.
 Roll back host selection first. Downgrading to 0051 removes the opt-in
 trigger and leaves record Worlds readable. A record creation request on an
 older schema fails closed. Ordinary snapshot creation remains available.
+
+## Enforce record-only Graph storage after host cutover
+
+After Core 0053 and the host's record creation and expiry writers are live,
+use the owner connection to inventory the active registrations and stored
+snapshot payloads. Reconcile incomplete copies before converting remaining
+snapshot Worlds. Verify conversion against the original revisions and receipts.
+The final inventory must return zero in both columns.
+
+```sql
+SELECT
+    (SELECT count(*) FROM dungeonmind.knowledge_graph_storage
+     WHERE NOT record_backed) AS snapshot_worlds,
+    (SELECT count(*) FROM dungeonmind.knowledge_revisions
+     WHERE graph_payload IS NOT NULL) AS snapshot_payloads;
+```
+
+On the verified target database, apply
+[enforce_record_only_storage.sql](../scripts/enforce_record_only_storage.sql)
+with `psql -X -v ON_ERROR_STOP=1 -f scripts/enforce_record_only_storage.sql`
+in a maintenance window. PostgreSQL validates the registration constraint and
+swaps the default and selector in one transaction. The existing revision
+foreign key prevents snapshot writes against record registrations. The command
+leaves publications, receipts, World contents and Alembic history intact.
+
+If the commit response is lost, inspect the constraint and validate its state
+before taking further action. After a successful cutover, this reports a
+validated constraint and the inventory above remains zero.
+
+```sql
+SELECT convalidated, pg_get_constraintdef(oid)
+FROM pg_constraint
+WHERE conrelid = 'dungeonmind.knowledge_graph_storage'::regclass
+  AND conname = 'graph_storage_record_only';
+```
+
+Rehearse legacy backup recovery on a separate, owner-preserving restore using
+the pinned [history procedure](../Docs/Runbooks/RUNBOOK-relational-history-rehearsal.md).
+Keep the pre-cutover backup and original pins for that purpose.
