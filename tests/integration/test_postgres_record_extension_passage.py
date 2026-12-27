@@ -51,6 +51,7 @@ def test_exact_selection_and_legacy_routing(extended, monkeypatch):
     execute = Connection.execute
     root_id = root.publication_receipt.publication_id
     root_reads = []
+    extension_receipt_reads = []
 
     def check(conn, query, *args, **kwargs):
         sql = " ".join(str(query).lower().split())
@@ -65,6 +66,12 @@ def test_exact_selection_and_legacy_routing(extended, monkeypatch):
             and ("body_bytes" in sql or "select a.*" in sql)
         ):
             root_reads.append(params)
+        if (
+            "from dungeonmind.knowledge_publication_receipts" in sql
+            and len(params or ()) == 2
+            and params[1] in (extension.extension_id, [extension.extension_id])
+        ):
+            extension_receipt_reads.append(params[1])
         return execute(conn, query, *args, **kwargs)
 
     monkeypatch.setattr(Connection, "execute", check)
@@ -73,6 +80,7 @@ def test_exact_selection_and_legacy_routing(extended, monkeypatch):
     assert found.receipt == root and found.extension == extension
     assert found.intent.publication_id == pin.extension_id
     assert found.intent.expected_published_revision_id == pin.revision_id
+    assert extension_receipt_reads == [extension.extension_id]
     if isinstance(root, NativeSourceAdmissionReceiptV2):
         assert root_reads == [(pin.space_id, root_id)]
     if legacy:
