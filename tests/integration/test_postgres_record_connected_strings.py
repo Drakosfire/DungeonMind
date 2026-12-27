@@ -50,18 +50,8 @@ def test_current_labels_follow_original_creation(receipt, admitted, strings, mon
     key, read = receipt
     for name in ("_read_revision", "_reconstruct", "_insert_revision", "_insert_artifact"):
         monkeypatch.setattr(vnext_knowledge, name, lambda *_a, **_k: pytest.fail("snapshot path"))
-    result = strings()
-    assert result.result == read()
-    assert result.created_values == result.existing_values == ("Guide", "Scout")
-    original = result.result.creation.child_revision_id
-    later = make("later", original, key.intent.existing_id)
-    (item,) = later.contribution.items
-    title = item.model_copy(update={"predicate": "lab:title", "value": LiteralValue(value="Later")})
-    saved = _publish(
-        db, replace(later, contribution=later.contribution.model_copy(update={"items": [title]}))
-    )
-    with pytest.raises(KnowledgeStaleParentRevisionError):
-        strings(request=_projection(revision_id=original))
+    expected = read()
+    original = expected.creation.child_revision_id
     queries = []
     revision_reads = []
     execute = Connection.execute
@@ -72,6 +62,24 @@ def test_current_labels_follow_original_creation(receipt, admitted, strings, mon
         if "e.target_revision_id=r.revision_id" in str(query):
             revision_reads.append(args[0][1])
         return execute(conn, query, *args, **kwargs)
+
+    with monkeypatch.context() as fresh:
+        fresh.setattr(Connection, "execute", capture)
+        result = strings()
+    assert result.result == expected
+    assert result.created_values == result.existing_values == ("Guide", "Scout")
+    assert revision_reads.count(original) == 1
+    queries.clear()
+    revision_reads.clear()
+
+    later = make("later", original, key.intent.existing_id)
+    (item,) = later.contribution.items
+    title = item.model_copy(update={"predicate": "lab:title", "value": LiteralValue(value="Later")})
+    saved = _publish(
+        db, replace(later, contribution=later.contribution.model_copy(update={"items": [title]}))
+    )
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        strings(request=_projection(revision_id=original))
 
     monkeypatch.setattr(Connection, "execute", capture)
     current = strings()

@@ -341,7 +341,9 @@ def _read_creation(
         current, current_event = _registered_header(conn, pin.space_id, projection.revision_id)
         if not isinstance(current, RecordRevision):
             raise PersistenceIntegrityError("invalid current record parent")
-        stored = _verify_transition(conn, pin, require_open=True)
+        stored = _verify_transition(
+            conn, pin, require_open=True, verified_current=(current, current_event)
+        )
         if stored is None:
             return None
         child = stored.revision
