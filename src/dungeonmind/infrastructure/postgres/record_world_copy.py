@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -28,6 +29,7 @@ from ...contracts.vnext.domain import (
 from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...contracts.vnext.native_source import NativeTextSourceAdmissionV1
 from ...contracts.vnext.publication import KnowledgePublicationReceipt
+from ...contracts.vnext.space_provisioning import KnowledgeSpaceProvisioningReceipt
 from ...domain.canonical import canonical_json, canonical_sha256, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
@@ -49,6 +51,31 @@ from .vnext_sources import PostgresNativeSourceEvidenceRepository
 
 _BINDING = "native-copy-binding"
 _COMPLETE = "native-copy-complete"
+
+CopyDescriptors = tuple[
+    DomainContractDescriptor, SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
+]
+
+
+class SavedWorldCopyAllocationMismatch(PersistenceIntegrityError):
+    """The host's saved destination no longer matches this allocation."""
+
+
+@dataclass(frozen=True, slots=True)
+class SavedRecordWorldCopy:
+    operation_id: str
+    source_space_id: str
+    source_revision_id: str
+    copy_space_id: str
+    copy_revision_id: str
+    created_at: datetime
+    audience_labels: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class OpenedRecordWorldCopy:
+    copy: NativeWorldCopyResult
+    descriptors: CopyDescriptors
 
 
 def _stage_command_digest(operation: str, parent_id: str, created_at: datetime) -> str:
@@ -264,20 +291,67 @@ def reopen_record_native_world(
         operation_id, source_space_id, source_revision_id, created_at,
         domain_contract, semantic_profile, audience_labels,
     )
+    selection = SavedRecordWorldCopy(
+        operation_id, source_space_id, source_revision_id, copy_space_id, copy_revision_id,
+        created_at, tuple(audience_labels),
+    )
     with database._revision_snapshot() as conn:
-        allocation = _read_space_provisioning_receipt(conn, f"native-world-copy:{operation_id}")
-        if allocation is None or allocation.space_id != copy_space_id:
+        if _saved_copy_allocation(conn, selection) is None:
             raise PersistenceIntegrityError("saved copy differs from its allocation")
-        if copy_space_id == source_space_id:
-            raise PersistenceIntegrityError("copy destination equals source")
-        complete = _read_copy_completion(
-            conn, copy_space_id, expected_revision_id=copy_revision_id,
-            binding=binding, previously_verified=True,
+        return _reopen_saved_copy(conn, selection, binding)
+
+
+def reopen_bound_record_native_world(
+    database: PostgresDatabase,
+    *,
+    selection: SavedRecordWorldCopy,
+    resolve_descriptors: Callable[[KnowledgeRevision | RecordRevision], CopyDescriptors],
+) -> OpenedRecordWorldCopy | None:
+    """Verify a saved copy and resolve the descriptors of its allocation in one read.
+
+    The authorized host supplies the saved scope and resolves immutable
+    descriptors from the checked allocation header. A missing allocation or
+    unmatched completion leaves the host's full recovery path available.
+    """
+    pin = selection
+    with database._revision_snapshot() as conn:
+        allocation = _saved_copy_allocation(conn, pin)
+        if allocation is None:
+            return None
+        genesis, _ = _header(
+            conn, allocation.space_id, allocation.publication_receipt.published_revision_id,
         )
+        descriptors = resolve_descriptors(genesis)
+        binding = _copy_binding(
+            pin.operation_id, pin.source_space_id, pin.source_revision_id, pin.created_at,
+            *descriptors, pin.audience_labels,
+        )
+        result = _reopen_saved_copy(conn, pin, binding)
+    return None if result is None else OpenedRecordWorldCopy(result, descriptors)
+
+
+def _saved_copy_allocation(
+    conn: Connection[Any], pin: SavedRecordWorldCopy,
+) -> KnowledgeSpaceProvisioningReceipt | None:
+    allocation = _read_space_provisioning_receipt(conn, f"native-world-copy:{pin.operation_id}")
+    if allocation is not None and allocation.space_id != pin.copy_space_id:
+        raise SavedWorldCopyAllocationMismatch("saved copy differs from its allocation")
+    return allocation
+
+
+def _reopen_saved_copy(
+    conn: Connection[Any], pin: SavedRecordWorldCopy, binding: str,
+) -> NativeWorldCopyResult | None:
+    if pin.copy_space_id == pin.source_space_id:
+        raise PersistenceIntegrityError("copy destination equals source")
+    complete = _read_copy_completion(
+        conn, pin.copy_space_id, expected_revision_id=pin.copy_revision_id,
+        binding=binding, previously_verified=True,
+    )
     if complete is None:
         return None
     return NativeWorldCopyResult(
-        copy_space_id, complete, source_space_id, source_revision_id, binding,
+        pin.copy_space_id, complete, pin.source_space_id, pin.source_revision_id, binding,
     )
 
 

@@ -102,9 +102,58 @@ def test_record_copy_preserves_entities_and_remaps_evidence(record_admitted, mon
         db, space_id=first.space_id, expected_revision_id=pin,
     )
     saved = dict(copy_space_id=first.space_id, copy_revision_id=first.revision_id, **params)
+    allocation = repo.get_space_provisioning_receipt(f"native-world-copy:{params['operation_id']}")
+    assert allocation is not None
+    selection = adapter.SavedRecordWorldCopy(
+        params["operation_id"], params["source_space_id"], params["source_revision_id"],
+        first.space_id, first.revision_id, NOW,
+    )
+
+    def resolve_genesis(revision):
+        assert revision.space_id == first.space_id
+        assert revision.revision_id == allocation.publication_receipt.published_revision_id
+        return params["domain_contract"], params["semantic_profile"]
 
     def forbid_rows(*_args, **_kwargs):
         pytest.fail("saved copy reopening read the original copy rows")
+
+    with monkeypatch.context() as scoped:
+        counts = []
+        read_allocation = adapter._read_space_provisioning_receipt
+        read_head = adapter._registered_header
+
+        def observe_allocation(conn, allocation_id):
+            counts.append(("allocation", conn))
+            return read_allocation(conn, allocation_id)
+
+        def observe_head(conn, space_id, expected):
+            counts.append(("head", conn))
+            return read_head(conn, space_id, expected)
+
+        scoped.setattr(adapter, "_read_space_provisioning_receipt", observe_allocation)
+        scoped.setattr(adapter, "_registered_header", observe_head)
+        scoped.setattr(adapter, "_verify_transition", forbid_rows)
+        assert adapter.reopen_bound_record_native_world(
+            db, selection=selection, resolve_descriptors=resolve_genesis,
+        ) == adapter.OpenedRecordWorldCopy(
+            first, (params["domain_contract"], params["semantic_profile"]),
+        )
+        assert [kind for kind, _ in counts] == ["allocation", "head"]
+        assert counts[0][1] is counts[1][1]
+        assert adapter.reopen_bound_record_native_world(
+            db, selection=replace(selection, copy_revision_id=pin),
+            resolve_descriptors=resolve_genesis,
+        ) is None
+        with pytest.raises(PersistenceIntegrityError, match="allocation"):
+            adapter.reopen_bound_record_native_world(
+                db, selection=replace(selection, copy_space_id=params["source_space_id"]),
+                resolve_descriptors=resolve_genesis,
+            )
+        with pytest.raises(PersistenceIntegrityError, match="completion binding"):
+            adapter.reopen_bound_record_native_world(
+                db, selection=replace(selection, created_at=NOW + timedelta(seconds=1)),
+                resolve_descriptors=resolve_genesis,
+            )
 
     with monkeypatch.context() as scoped:
         scoped.setattr(adapter, "_verify_transition", forbid_rows)
@@ -134,6 +183,10 @@ def test_record_copy_preserves_entities_and_remaps_evidence(record_admitted, mon
             )
         with pytest.raises(PersistenceIntegrityError, match="receipt drift"):
             adapter.reopen_record_native_world(db, **saved)
+        with pytest.raises(PersistenceIntegrityError, match="receipt drift"):
+            adapter.reopen_bound_record_native_world(
+                db, selection=selection, resolve_descriptors=resolve_genesis,
+            )
         with db.transaction() as conn:
             conn.execute(
                 """UPDATE dungeonmind.knowledge_publication_receipts
