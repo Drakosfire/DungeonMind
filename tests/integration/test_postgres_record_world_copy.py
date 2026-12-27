@@ -23,11 +23,13 @@ from dungeonmind.infrastructure.postgres import (
 )
 from dungeonmind.infrastructure.postgres import record_world_copy as adapter
 from dungeonmind.infrastructure.postgres.record_copy_link import (
+    CopiedRecordAppendSelection,
     CopiedRecordLink,
     CopiedRecordLinkSelection,
     CopiedRecordNode,
     CopiedRecordNodeSelection,
     read_copied_record_link,
+    read_current_copied_record_appends,
     read_current_copied_record_node,
 )
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
@@ -256,6 +258,58 @@ def test_read_copied_directed_link_at_retained_revision(record_admitted, monkeyp
     assert read(replace(pin, revision_id=intent.expected_published_revision_id)) == expected
     assert read_node(node_pin) is None
     assert read_node(replace(node_pin, revision_id=intent.expected_published_revision_id)) == node
+
+
+def test_current_copy_appends_prove_both_intents_without_export(record_seed, monkeypatch):
+    db, parent, pins = record_seed
+    copy = adapter.copy_record_native_world(
+        db, operation_id="guest:scoped-appends", source_space_id=parent.space_id,
+        source_revision_id=parent.revision_id, created_at=NOW, **pins,
+    )
+
+    def forbid_export(*_args, **_kwargs):
+        pytest.fail("copied append read materialized a full Graph")
+
+    monkeypatch.setattr(record_export, "_full_record_read", forbid_export)
+    monkeypatch.setattr(record_import, "_export_import", forbid_export)
+
+    def command(key, revision_id):
+        return RecordSourceCommand(
+            _request(space_id=copy.space_id, admission_id=key, parent_revision_id=revision_id),
+            pins["domain_contract"], pins["semantic_profile"], lambda *_: True,
+        )
+
+    source = command("guest:edit-source", copy.revision_id)
+    source_intent = source.prepare(db)
+    source.dispatch(db, source_intent)
+    edit = command("guest:edit-change", source_intent.expected_published_revision_id)
+    edit_intent = edit.prepare(db)
+    pin = CopiedRecordAppendSelection("guest:scoped-appends", copy.space_id, copy.revision_id, source_intent, edit_intent)
+
+    def read(selection):
+        return read_current_copied_record_appends(db, selection=selection, authorize=lambda *_: True)
+
+    assert read(pin) is None
+    edit.dispatch(db, edit_intent)
+    pair = read(pin)
+    assert pair is not None
+    for step, intent in zip(pair, (source_intent, edit_intent), strict=True):
+        assert step.revision.revision_id == intent.expected_published_revision_id
+        assert not step.closed
+        assert step.current and step.current.keys() == step.opened.keys()
+        assert all(kind == "evidence" and row["evidence_ref_id"] == key
+                   for (kind, key), row in step.current.items())
+    assert read(replace(pin, base_revision_id=source_intent.expected_published_revision_id)) is None
+    with pytest.raises(KnowledgePublicationIdempotencyConflictError):
+        read(replace(pin, change=replace(edit_intent, command_sha256="0" * 64)))
+    with pytest.raises(PermissionError, match="access denied"):
+        read_current_copied_record_appends(db, selection=pin, authorize=lambda *_: False)
+    with pytest.raises(PermissionError, match="allocation differs"):
+        read(replace(pin, allocation_id="guest:other-copy"))
+
+    another = command("guest:another-edit", edit_intent.expected_published_revision_id)
+    another.dispatch(db, another.prepare(db))
+    assert read(pin) is None
 
 
 def test_record_copy_recovers_a_partial_source_and_rejects_another_pin(record_seed, monkeypatch):
