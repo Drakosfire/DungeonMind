@@ -247,6 +247,17 @@ def _retained_metadata(
     conn: Connection[Any], space_id: str, revision_id: str
 ) -> tuple[KnowledgeRevision | RecordRevision, int, RecordHead] | None:
     """The caller must authorize this exact pin on the same read snapshot."""
+    selected = _retained_header(conn, space_id, revision_id)
+    if selected is None:
+        return None
+    revision, event, _ = selected
+    return revision, event, _record_metadata(conn, revision)
+
+
+def _retained_header(
+    conn: Connection[Any], space_id: str, revision_id: str
+) -> tuple[KnowledgeRevision | RecordRevision, int, str] | None:
+    """Return the selected header, its event, and the verified current revision ID."""
     row = conn.execute(
         """SELECT schema_version, graph_payload IS NOT NULL AS has_snapshot
            FROM dungeonmind.knowledge_revisions
@@ -260,7 +271,7 @@ def _retained_metadata(
             raise PersistenceIntegrityError("unexpected snapshot revision")
         return None
     revision, event = _registered_header(conn, space_id, None)
-    if revision.revision_id != revision_id:
+    current_id = revision.revision_id
+    if current_id != revision_id:
         revision, event = _header(conn, space_id, revision_id)
-    pin = _record_metadata(conn, revision)
-    return revision, event, pin
+    return revision, event, current_id

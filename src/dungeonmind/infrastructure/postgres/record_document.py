@@ -7,6 +7,7 @@ from typing import Any
 
 from psycopg import Connection
 
+from ...application.vnext.errors import KnowledgeStaleParentRevisionError
 from ...application.vnext.native_source_admission import allocate_native_source_id
 from ...application.vnext.record_document import DocumentPassageIntent
 from ...contracts.vnext.knowledge import KnowledgeRevision
@@ -27,7 +28,7 @@ from .record_converted_passage import (
     _verified_passage,
 )
 from .record_extension_passage import RecordExtensionLookup, _verified_extension_passage
-from .record_head import _registered_header, _retained_metadata
+from .record_head import RecordHead, _record_metadata, _retained_header
 from .vnext_sources import (
     _read_native_record,
     _read_source_publication,
@@ -50,9 +51,7 @@ class RecordDocumentUse:
     def prepare(self, database: PostgresDatabase) -> DocumentPassageIntent:
         with database.transaction() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            intent = self._verify(conn)
-            _registered_header(conn, intent.space_id, intent.parent_revision_id)
-            return intent
+            return self._verify(conn, require_head=True)
 
     def _verify(
         self,
@@ -60,6 +59,7 @@ class RecordDocumentUse:
         withdrawn: _Receipt | None = None,
         *,
         publication_id: str | None = None,
+        require_head: bool = False,
     ) -> DocumentPassageIntent:
         pin, keys = self.selection, self.evidence_ref_ids
         check = self.authorize if withdrawn is None else self.authorize_recovery
@@ -76,6 +76,12 @@ class RecordDocumentUse:
         _reject_cross_format_admission(
             conn, pin.space_id, pin.admission_id, other_table="knowledge_native_pdf_sources"
         )
+        selected = _retained_header(conn, pin.space_id, pin.revision_id)
+        if selected is None:
+            raise PersistenceIntegrityError("converted passage requires record storage")
+        parent, event, current_id = selected
+        metadata = _record_metadata(conn, parent)
+        retained_context = (event, metadata)
         # A later source save may overtake a lost acknowledgement. Only a
         # publication already present at this parent can take this path.
         if publication_id is not None:
@@ -88,13 +94,18 @@ class RecordDocumentUse:
                 (pin.space_id, publication_id, pin.revision_id),
             ).fetchone()
             if saved is not None:
-                metadata = _retained_metadata(conn, pin.space_id, pin.revision_id)
-                if not metadata or metadata[2].source_epoch < pin.source_epoch:
+                if metadata.source_epoch < pin.source_epoch:
                     raise PermissionError("invalid document replay epoch")
-                pin = replace(pin, source_epoch=metadata[2].source_epoch)
+                pin = replace(pin, source_epoch=metadata.source_epoch)
         old = withdrawn if isinstance(withdrawn, NativeSourceAdmissionReceiptV1) else None
         new = withdrawn if isinstance(withdrawn, NativeSourceAdmissionReceiptV2) else None
-        verified = None if old else _verify_selection(conn, pin, withdrawn_receipt=new)
+        verified = (
+            None
+            if old
+            else _verify_selection(
+                conn, pin, withdrawn_receipt=new, retained_context=retained_context
+            )
+        )
         root = (
             _verified_passage(conn, pin, withdrawn_receipt=old).receipt
             if verified is None
@@ -113,10 +124,17 @@ class RecordDocumentUse:
                 )
                 hashes[key] = original.intent.evidence_sha256
         hashes.update(
-            _extension_hashes(conn, pin, keys - root_ids, root, withdrawn, verified_root=verified)
+            _extension_hashes(
+                conn,
+                pin,
+                keys - root_ids,
+                root,
+                withdrawn,
+                verified_root=verified,
+                retained_context=retained_context,
+            )
         )
-        parent, _ = _header(conn, pin.space_id, pin.revision_id)
-        return DocumentPassageIntent(
+        intent = DocumentPassageIntent(
             pin.space_id,
             pin.revision_id,
             canonical_sha256(parent.model_dump(mode="json")),
@@ -125,6 +143,15 @@ class RecordDocumentUse:
             self.selection.source_epoch,
             canonical_sha256(hashes),
         )
+        # Reject a stale preparation after checking its source, using the head
+        # verified on the same read snapshot as the selected document revision.
+        if require_head and current_id != pin.revision_id:
+            raise KnowledgeStaleParentRevisionError(
+                space_id=pin.space_id,
+                expected_parent_revision_id=pin.revision_id,
+                actual_head_revision_id=current_id,
+            )
+        return intent
 
 
 def _extension_hashes(
@@ -135,6 +162,7 @@ def _extension_hashes(
     withdrawn: _Receipt | None,
     *,
     verified_root: _VerifiedAdmission | None,
+    retained_context: tuple[int, RecordHead],
 ) -> dict[str, str]:
     if not keys:
         return {}
@@ -204,6 +232,7 @@ def _extension_hashes(
             withdrawn_receipt=withdrawn,
             verified_root=verified_root,
             additional_evidence_ref_ids=frozenset(refs - {key}),
+            retained_context=retained_context,
         )
         if (
             isinstance(saved, ConvertedPassage)

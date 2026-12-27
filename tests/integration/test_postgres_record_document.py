@@ -6,10 +6,12 @@ from hashlib import sha256
 import pytest
 from psycopg import Connection
 
+from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import (
     record_admission,
     record_extension_passage,
+    record_head,
     vnext_knowledge,
 )
 from dungeonmind.infrastructure.postgres.record_document import RecordDocumentUse
@@ -132,6 +134,42 @@ def test_document_preparation_reads_the_original_companion_once(selected, monkey
     command = _group(db, root, edit)
     assert command.source_intent.admission_id == root.publication_receipt.publication_id
     assert calls == [(root.publication_receipt.space_id, root.publication_receipt.publication_id)]
+
+
+@pytest.mark.parametrize("selected", ["record"], indirect=True)
+def test_document_reuses_one_checked_registered_head(selected, monkeypatch):
+    db, _, root, edit = selected
+    read = record_head._registered_header
+    calls = []
+
+    def count(conn, space_id, expected):
+        result = read(conn, space_id, expected)
+        calls.append((result[0].space_id, result[0].revision_id))
+        return result
+
+    monkeypatch.setattr(record_head, "_registered_header", count)
+    command = _group(db, root, edit)
+    assert calls == [(command.source.selection.space_id, command.source_intent.parent_revision_id)]
+
+
+@pytest.mark.parametrize("selected", ["record"], indirect=True)
+def test_document_prepare_preserves_source_error_before_stale_head(selected):
+    db, _, root, edit = selected
+    command = _group(db, root, edit)
+    intent = command.prepare(db)
+    command.dispatch(db, intent)
+    assert command.read(db, intent).published_revision_id == intent.expected_published_revision_id
+
+    source = command.source
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        source.prepare(db)
+    bad = replace(
+        source,
+        selection=replace(source.selection, source_artifact_id="other"),
+        authorize=lambda *_: True,
+    )
+    with pytest.raises(PersistenceIntegrityError, match="admitted source identity differs"):
+        bad.prepare(db)
 
 
 @pytest.mark.parametrize("sent", [False, True])

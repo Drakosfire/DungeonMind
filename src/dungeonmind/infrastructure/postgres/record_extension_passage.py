@@ -22,7 +22,7 @@ from .record_converted_passage import (
     ConvertedPassage,
     _verified_passage,
 )
-from .record_head import _retained_metadata
+from .record_head import RecordHead, _retained_metadata
 from .record_source_audit import _audit_extension
 from .vnext_sources import _reject_cross_format_admission
 
@@ -140,13 +140,19 @@ def _verified_extension_passage(
     | None = None,
     verified_root: _VerifiedAdmission | None = None,
     additional_evidence_ref_ids: frozenset[str] = frozenset(),
+    retained_context: tuple[int, RecordHead] | None = None,
 ) -> _VerifiedExtension | ConvertedPassage:
     """Resolve one extension for evidence already authorized in this transaction."""
     space = pin.space_id
-    selected = _retained_metadata(conn, space, pin.revision_id)
-    if selected is None:
-        raise PersistenceIntegrityError("extension passage requires record storage")
-    _, at, metadata = selected
+    if retained_context is None:
+        selected = _retained_metadata(conn, space, pin.revision_id)
+        if selected is None:
+            raise PersistenceIntegrityError("extension passage requires record storage")
+        _, at, metadata = selected
+    else:
+        at, metadata = retained_context
+        if (metadata.space_id, metadata.revision_id) != (space, pin.revision_id):
+            raise PersistenceIntegrityError("retained context differs from extension selection")
     if (
         type(pin.source_epoch) is not int
         or pin.source_epoch > metadata.source_epoch
