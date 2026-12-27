@@ -10,11 +10,12 @@ from ...application.vnext.materialization import (
     NATIVE_AUDIENCE_GRAPH_SCHEMA,
     NATIVE_VNEXT_GRAPH_SCHEMA,
 )
+from ...application.vnext.record_publication import RecordPublicationIntent
 from ...application.vnext.record_revision import RecordRevision
 from ...contracts.vnext.domain import Assertion, AssertionV2, EntityRefValue
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
-from .record_append import _header
+from .record_append import RecordTransition, _header, _verify_transition
 from .record_entity_history import _current_incident_claims
 from .record_head import _registered_header
 from .record_literal import _subject_strings_at
@@ -53,6 +54,69 @@ class CopiedRecordNodeSelection:
 class CopiedRecordNode:
     names: dict[str, str]
     claims: tuple[Assertion | AssertionV2, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CopiedRecordAppendSelection:
+    allocation_id: str
+    space_id: str
+    base_revision_id: str
+    source: RecordPublicationIntent
+    change: RecordPublicationIntent
+
+
+def read_current_copied_record_appends(
+    database: PostgresDatabase,
+    *,
+    selection: CopiedRecordAppendSelection,
+    authorize: Callable[[Connection[Any], CopiedRecordAppendSelection], bool],
+) -> tuple[RecordTransition, RecordTransition] | None:
+    """Prove two consecutive insert-only publications in a completed detached copy."""
+    pin = selection
+    with database.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if (authorize(conn, pin) is not True
+                or pin.source.space_id != pin.space_id or pin.change.space_id != pin.space_id):
+            raise PermissionError("copied record append access denied")
+        _require_allocation(conn, pin.allocation_id, pin.space_id)
+        if not _native_copy_pin(conn, pin.space_id, pin.base_revision_id):
+            return None
+        head, head_step = _registered_header(conn, pin.space_id, None)
+        if (not isinstance(head, RecordRevision)
+                or head.revision_id != pin.change.expected_published_revision_id
+                or head.parent_revision_id != pin.source.expected_published_revision_id
+                or head.closed):
+            return None
+        source_header, source_step = _header(conn, pin.space_id, head.parent_revision_id)
+        if (not isinstance(source_header, RecordRevision)
+                or source_header.parent_revision_id != pin.base_revision_id
+                or source_header.closed):
+            return None
+        base, base_step = _header(conn, pin.space_id, pin.base_revision_id)
+        if not isinstance(base, RecordRevision):
+            return None
+        _require_copy_completion(conn, pin.space_id, base_step)
+        events = conn.execute(
+            """SELECT event_id FROM dungeonmind.knowledge_head_events
+               WHERE space_id=%s AND event_id>%s AND event_id<=%s
+               ORDER BY event_id LIMIT 3""",
+            (pin.space_id, base_step, head_step),
+        ).fetchall()
+        # IDs are global, but row intervals move with the events in this copy.
+        if [event["event_id"] for event in events] != [source_step, head_step]:
+            return None
+
+        source = _verify_transition(conn, pin.source, require_open=True)
+        change = _verify_transition(conn, pin.change, require_open=True)
+        if source is None or change is None:
+            return None
+        for revision in (source.revision, change.revision):
+            if (revision.graph_schema != base.graph_schema
+                    or revision.domain_contract_ref != base.domain_contract_ref
+                    or revision.semantic_profile_ref != base.semantic_profile_ref
+                    or revision.migration_origin_ref != base.migration_origin_ref):
+                return None
+        return source, change
 
 
 def read_current_copied_record_node(
