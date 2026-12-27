@@ -32,6 +32,7 @@ from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import (
     RecordAppend,
+    RecordTransition,
     _header,
     _publication_header,
     _read_record_receipt,
@@ -149,6 +150,10 @@ def _publish_copy_stage(
         closed=0,
     )
     intent = RecordPublicationIntent.from_plan(publication_id, revision)
+
+    def audit_completion(conn: Connection[Any], stored: RecordTransition) -> None:
+        _audit_copy_transition(conn, stored.revision, _COMPLETE, stored.opened, stored.closed)
+
     commit_record_append(
         database,
         intent=intent,
@@ -156,6 +161,7 @@ def _publish_copy_stage(
         expected_parent_revision_id=parent.revision_id,
         plan_locked=lambda conn, locked: RecordAppend(revision, rows, lambda *_: None),
         allow_empty=True,
+        verify_locked_transition=audit_completion if publication_id == _COMPLETE else None,
     )
     return revision.revision_id
 
@@ -397,7 +403,7 @@ def copy_record_native_world(
     )
     with database._revision_snapshot() as conn:
         parent, _ = _header(conn, target, parent_id)
-    complete = _publish_copy_stage(
+    published = _publish_copy_stage(
         database,
         parent=parent,
         publication_id=_COMPLETE,
@@ -406,6 +412,12 @@ def copy_record_native_world(
         rows=rows,
         check_access=check_access,
     )
-    if not read_native_copy_completion(database, space_id=target, expected_revision_id=complete):
+    # The write audited all opened rows. Confirm the committed receipt and binding independently.
+    with database._revision_snapshot() as conn:
+        complete = _read_copy_completion(
+            conn, target, expected_revision_id=published,
+            binding=binding, previously_verified=True,
+        )
+    if complete is None:
         raise PersistenceIntegrityError("copy completion readback is unavailable")
     return NativeWorldCopyResult(target, complete, source_space_id, source_revision_id, binding)

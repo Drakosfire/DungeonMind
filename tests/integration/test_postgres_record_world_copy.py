@@ -18,6 +18,7 @@ from dungeonmind.contracts.vnext.prospective import DurableEntityRef, Prospectiv
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import (
     PostgresNativeSourceEvidenceRepository,
+    record_append,
     record_export,
     record_import,
 )
@@ -355,6 +356,40 @@ def test_record_copy_recovers_a_partial_source_and_rejects_another_pin(record_se
     assert result == adapter.copy_record_native_world(db, **params)
 
 
+@pytest.mark.parametrize("admitted", ["native_only"], indirect=True)
+def test_fresh_copy_reuses_the_verified_append_transition(record_admitted, monkeypatch):
+    db, receipt, make = record_admitted
+    parent = receipt.publication_receipt.published_revision_id
+    command = make("copy-proof-person", parent)
+    intent = command.prepare(db)
+    command.dispatch(db, intent)
+    pin = command.read(db, intent).published_revision_id
+    params = dict(
+        operation_id="guest:copy-proof-once",
+        source_space_id=intent.space_id,
+        source_revision_id=pin,
+        created_at=NOW,
+        domain_contract=command.domain_contract,
+        semantic_profile=command.semantic_profile,
+    )
+    original_endpoints = record_append._endpoints
+    graph_reads = []
+
+    def count_graph_reads(conn, space, step, opening, closing, **kwargs):
+        opened, closed = original_endpoints(conn, space, step, opening, closing, **kwargs)
+        if any(kind == "entities" for kind, _ in opened):
+            graph_reads.append((space, bool(conn.read_only)))
+        return opened, closed
+
+    monkeypatch.setattr(record_append, "_endpoints", count_graph_reads)
+    result = adapter.copy_record_native_world(db, **params)
+    assert [read_only for space, read_only in graph_reads if space == result.space_id] == [False]
+
+    graph_reads.clear()
+    assert adapter.copy_record_native_world(db, **params) == result
+    assert [read_only for space, read_only in graph_reads if space == result.space_id] == [True]
+
+
 def test_empty_copy_has_a_completion_and_can_recover_after_lost_reply(record_seed, monkeypatch):
     db, parent, pins = record_seed
     params = dict(
@@ -366,11 +401,17 @@ def test_empty_copy_has_a_completion_and_can_recover_after_lost_reply(record_see
     )
     repo = PostgresNativeSourceEvidenceRepository(db)
 
-    def lose_response(*_args, **_kwargs):
-        raise RuntimeError("lost final reply")
+    original_read = adapter._read_copy_completion
+
+    def lose_response(conn, space_id, **kwargs):
+        result = original_read(conn, space_id, **kwargs)
+        if kwargs.get("expected_revision_id") is not None:
+            assert result == kwargs["expected_revision_id"]
+            raise RuntimeError("lost final reply")
+        return result
 
     with monkeypatch.context() as scoped:
-        scoped.setattr(adapter, "read_native_copy_completion", lose_response)
+        scoped.setattr(adapter, "_read_copy_completion", lose_response)
         with pytest.raises(RuntimeError, match="lost final reply"):
             adapter.copy_record_native_world(db, **params)
     result = adapter.copy_record_native_world(db, **params)
