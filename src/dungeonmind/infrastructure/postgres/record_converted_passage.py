@@ -9,6 +9,7 @@ from psycopg import Connection
 
 from ...application.vnext.converted_passage import ConvertedPassageIntent
 from ...application.vnext.native_source_admission import allocate_native_source_id
+from ...application.vnext.record_revision import RecordRevision
 from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...contracts.vnext.native_source import (
     NativeSourceAdmissionReceiptV1,
@@ -19,7 +20,7 @@ from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_admission import RecordAdmissionSelection, RecordAdmissionUse
 from .record_append import _header
-from .record_head import _retained_metadata
+from .record_head import RecordHead, _retained_metadata
 from .vnext_knowledge import _read_receipt
 from .vnext_sources import (
     _read_native_record,
@@ -111,12 +112,30 @@ def _verified_passage(
     *,
     withdrawn_receipt: NativeSourceAdmissionReceiptV1 | None = None,
 ) -> ConvertedPassage:
-    """Caller owns authorization and a stable snapshot or the publication locks."""
+    return _verified_passages(conn, pin, withdrawn_receipt=withdrawn_receipt)[pin.evidence_ref_id]
+
+
+def _verified_passages(
+    conn: Connection[Any],
+    pin: RecordAdmissionSelection,
+    *,
+    withdrawn_receipt: NativeSourceAdmissionReceiptV1 | None = None,
+    selected_original_ids: frozenset[str] = frozenset(),
+    retained_context: tuple[KnowledgeRevision | RecordRevision, int, RecordHead] | None = None,
+) -> dict[str, ConvertedPassage]:
+    """Verify already authorized passages within a stable snapshot or publication locks."""
     space = pin.space_id
-    selected = _retained_metadata(conn, space, pin.revision_id)
+    selected = retained_context
+    if selected is None:
+        selected = _retained_metadata(conn, space, pin.revision_id)
     if selected is None:
         raise PersistenceIntegrityError("converted passage requires record storage")
     parent, event, head = selected
+    if (parent.space_id, parent.revision_id) != (space, pin.revision_id) or (
+        head.space_id,
+        head.revision_id,
+    ) != (space, pin.revision_id):
+        raise PersistenceIntegrityError("retained context differs from converted selection")
     if (
         type(pin.source_epoch) is not int
         or pin.source_epoch > head.source_epoch
@@ -179,48 +198,58 @@ def _verified_passage(
 
     extension = None
     if isinstance(pin, ConvertedExtensionSelection):
+        if selected_original_ids:
+            raise PersistenceIntegrityError("converted extension cannot select original passages")
         extension, introduced = _extension_at(conn, pin, receipt, introduced, event)
     bindings = receipt.bindings if extension is None else extension.bindings
     proofs = stored["proofs"] if extension is None else extension.proofs
     allocation_id = pin.admission_id if extension is None else extension.extension_id
+    keys = (selected_original_ids & {binding.evidence_ref_id for binding in bindings}) | {
+        pin.evidence_ref_id
+    }
     rows = conn.execute(
-        """SELECT body FROM dungeonmind.knowledge_record_versions
-           WHERE space_id=%s AND kind='evidence' AND record_id=%s AND start_at=%s
+        """SELECT record_id, body FROM dungeonmind.knowledge_record_versions
+           WHERE space_id=%s AND kind='evidence' AND record_id=ANY(%s) AND start_at=%s
              AND (end_at IS NULL OR end_at>%s)""",
-        (space, pin.evidence_ref_id, introduced, event),
+        (space, sorted(keys), introduced, event),
     ).fetchall()
-    if len(rows) != 1:
+    if len(rows) != len(keys) or {row["record_id"] for row in rows} != keys:
         raise PersistenceIntegrityError("converted passage no longer present at selection")
-    try:
-        evidence = EvidenceRefV3.model_validate(rows[0]["body"])
-        (binding,) = [b for b in bindings if b.evidence_ref_id == pin.evidence_ref_id]
-        (proof,) = [p for p in proofs if p.evidence_ref_id == pin.evidence_ref_id]
-        raw = stored["body"]
-        passage = raw[proof.start_byte : proof.end_byte]
-        passage.decode("utf-8")
-        if (
-            evidence.evidence_ref_id != pin.evidence_ref_id
-            or not evidence.can_open_source
-            or not evidence.can_highlight_span
-            or proof.source_revision_id != pin.source_revision_id
-            or proof.span_id != binding.span_id
-            or proof.end_byte > len(raw)
-            or sha256(passage).hexdigest() != proof.slice_sha256
-            or any(
-                allocate_native_source_id(
-                    space_id=space,
-                    admission_id=allocation_id,
-                    identity_kind=kind,
-                    client_ref=binding.client_ref,
+
+    verified = {}
+    raw = stored["body"]
+    for row in rows:
+        key = row["record_id"]
+        try:
+            evidence = EvidenceRefV3.model_validate(row["body"])
+            (binding,) = [b for b in bindings if b.evidence_ref_id == key]
+            (proof,) = [p for p in proofs if p.evidence_ref_id == key]
+            passage = raw[proof.start_byte : proof.end_byte]
+            passage.decode("utf-8")
+            if (
+                evidence.evidence_ref_id != key
+                or not evidence.can_open_source
+                or not evidence.can_highlight_span
+                or proof.source_revision_id != pin.source_revision_id
+                or proof.span_id != binding.span_id
+                or proof.end_byte > len(raw)
+                or sha256(passage).hexdigest() != proof.slice_sha256
+                or any(
+                    allocate_native_source_id(
+                        space_id=space,
+                        admission_id=allocation_id,
+                        identity_kind=kind,
+                        client_ref=binding.client_ref,
+                    )
+                    != value
+                    for kind, value in (("span", proof.span_id), ("evidence", key))
                 )
-                != identity
-                for kind, identity in (("span", binding.span_id), ("evidence", pin.evidence_ref_id))
+            ):
+                raise ValueError("converted evidence differs")
+            intent = ConvertedPassageIntent.from_selection(
+                parent, receipt, evidence, pin.source_epoch, extension=extension
             )
-        ):
-            raise ValueError("converted evidence differs")
-        intent = ConvertedPassageIntent.from_selection(
-            parent, receipt, evidence, pin.source_epoch, extension=extension
-        )
-    except (ValueError, TypeError) as exc:
-        raise PersistenceIntegrityError("invalid converted passage") from exc
-    return ConvertedPassage(intent, receipt, extension)
+        except (ValueError, TypeError) as exc:
+            raise PersistenceIntegrityError("invalid converted passage") from exc
+        verified[key] = ConvertedPassage(intent, receipt, extension)
+    return verified

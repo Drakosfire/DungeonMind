@@ -7,14 +7,18 @@ import pytest
 from psycopg import Connection
 
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
+from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import (
     record_admission,
+    record_converted_passage,
     record_extension_passage,
     record_head,
     vnext_knowledge,
 )
+from dungeonmind.infrastructure.postgres.record_admission import RecordAdmissionSelection
 from dungeonmind.infrastructure.postgres.record_document import RecordDocumentUse
+from tests.integration import test_postgres_record_extension_dependent as extension_fixture
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_extension_dependent import _ready, selected
 from tests.integration.test_postgres_record_extension_passage import _lookup
@@ -118,6 +122,72 @@ def test_document_batches_extension_locators_and_visibility(isolated, monkeypatc
         replace(
             use, evidence_ref_ids=missing, authorize=lambda _, choice, refs: refs == missing
         ).prepare(db)
+
+
+@pytest.mark.parametrize("include_seed", [False, True])
+def test_converted_document_checks_selected_original_spans_with_one_body_read(
+    isolated, monkeypatch, include_seed
+):
+    request_for = extension_fixture._request
+
+    def two_spans(**options):
+        request = request_for(**options)
+        other = request.spans[0].model_copy(
+            update={
+                "client_ref": "other",
+                "start_byte": 0,
+                "end_byte": 3,
+                "expected_slice_sha256": sha256(options["body"].encode()[:3]).hexdigest(),
+            }
+        )
+        return request.model_copy(update={"spans": [*request.spans, other]})
+
+    monkeypatch.setattr(extension_fixture, "_request", two_spans)
+    db, _, root, writer, _ = _ready(isolated, "converted")
+    seed, sibling = [binding.evidence_ref_id for binding in root.bindings]
+    keys = frozenset({seed, sibling} if include_seed else {sibling})
+    pin = RecordAdmissionSelection(
+        root.space_id,
+        root.published_revision_id,
+        root.source_authority_epoch,
+        root.admission_id,
+        seed,
+        root.source_artifact_id,
+        root.source_revision_id,
+        writer.request.expected_body_sha256,
+    )
+    use = RecordDocumentUse(pin, keys, lambda _, choice, refs: choice == pin and refs == keys)
+    read = record_converted_passage._read_native_record
+    execute = Connection.execute
+    bodies = []
+    intervals = []
+
+    def count(conn, space, admission, **options):
+        result = read(conn, space, admission, **options)
+        if options.get("include_body"):
+            bodies.append((space, admission))
+        return result
+
+    def inspect(conn, query, *args, **kwargs):
+        params = args[0] if args else kwargs.get("params", ())
+        if "kind='evidence' AND record_id=ANY(%s) AND start_at=%s" in str(query):
+            intervals.append(set(params[1]))
+        return execute(conn, query, *args, **kwargs)
+
+    monkeypatch.setattr(record_converted_passage, "_read_native_record", count)
+    monkeypatch.setattr(Connection, "execute", inspect)
+    prepared = use.prepare(db)
+    assert prepared.admission_id == root.admission_id
+    assert bodies == [(root.space_id, root.admission_id)]
+    assert intervals == [{seed, sibling}]
+
+    separate = {
+        key: record_converted_passage.read_converted_passage(
+            db, selection=replace(pin, evidence_ref_id=key), authorize=lambda *_: True
+        ).intent.evidence_sha256
+        for key in keys
+    }
+    assert prepared.evidence_sha256 == canonical_sha256(separate)
 
 
 @pytest.mark.parametrize("selected", ["record"], indirect=True)
