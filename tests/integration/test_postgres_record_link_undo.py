@@ -8,7 +8,7 @@ import pytest
 from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from dungeonmind.infrastructure.postgres import vnext_knowledge
+from dungeonmind.infrastructure.postgres import record_source, vnext_knowledge
 from dungeonmind.infrastructure.postgres.record_link_undo import (
     RecordLinkChanged,
     withdraw_record_link,
@@ -105,7 +105,26 @@ def test_later_head_and_lost_reply_recover_one_epoch(admitted, edge, monkeypatch
         undo(request=_projection(revision_id=before.current_revision_id))
     current = read()
     assert current.current_revision_id == saved.published_revision_id
-    epoch = undo()
+    source_preparations = []
+    build = record_source.build_native_source_write_parts
+
+    def observe(*, request):
+        source_preparations.append(request.admission_id)
+        return build(request=request)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(record_source, "build_native_source_write_parts", observe)
+        epoch = withdraw_record_link(
+            db,
+            **(
+                read.keywords
+                | dict(
+                    request=_projection(revision_id=current.current_revision_id),
+                    expected_epoch=current.source_epoch,
+                )
+            ),
+        )
+    assert source_preparations == [command.source_intent.publication_id]
     assert epoch == current.source_epoch + 1
     assert command.source.read(db, command.source_intent) is None
     assert another.source.read(db, another.source_intent) == receipt

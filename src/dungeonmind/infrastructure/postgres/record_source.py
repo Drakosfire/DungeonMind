@@ -10,6 +10,7 @@ from typing import Any
 from psycopg import Connection
 
 from dungeonmind.application.vnext.native_source_admission import (
+    NativeSourceWriteParts,
     build_native_source_write_parts,
     plan_source_record_revision,
     source_record_command_sha256,
@@ -221,13 +222,19 @@ class RecordSourceCommand:
         )
 
     def _pinned_request(self, intent: RecordPublicationIntent) -> NativeTextSourceAdmissionV1:
+        request, _ = self._pinned_source(intent)
+        return request
+
+    def _pinned_source(
+        self, intent: RecordPublicationIntent
+    ) -> tuple[NativeTextSourceAdmissionV1, NativeSourceWriteParts]:
         request = self.request.model_copy(deep=True)
         if (request.space_id, request.admission_id) != (intent.space_id, intent.publication_id):
             raise PersistenceIntegrityError("source intent identity mismatch")
         parts = build_native_source_write_parts(request=request)
         if source_record_command_sha256(request, parts) != intent.command_sha256:
             raise PersistenceIntegrityError("source intent command mismatch")
-        return request
+        return request, parts
 
     def _plan(
         self, request: NativeTextSourceAdmissionV1, parent: KnowledgeRevision | RecordRevision

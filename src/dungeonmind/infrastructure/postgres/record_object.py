@@ -19,7 +19,7 @@ from dungeonmind.application.vnext.builder import (
     _parse_evidence,
 )
 from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
-from dungeonmind.application.vnext.native_source_admission import build_native_source_write_parts
+from dungeonmind.application.vnext.native_source_admission import NativeSourceWriteParts
 from dungeonmind.application.vnext.provenance import InMemoryKnowledgeSourceReader
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.application.vnext.record_publication import RecordPublicationIntent
@@ -152,6 +152,7 @@ class _CreationRead:
     current: RecordHead
     current_event: int
     assertions: tuple[ParsedAssertion, ...]
+    source_parts: NativeSourceWriteParts
 
 
 def read_admitted_record_object(
@@ -358,8 +359,7 @@ def _read_creation(
         bodies = stored.current
         if bodies is None:
             raise PersistenceIntegrityError("missing current creation records")
-        _verified_source(conn, pin.space_id, source, source_intent, require_open=True)
-        parts = build_native_source_write_parts(request=source._pinned_request(source_intent))
+        _, _, parts = _verified_source(conn, pin.space_id, source, source_intent, require_open=True)
         evidence = {row.evidence_ref_id: _parse_evidence(row) for row in parts.evidence}
         model = AssertionV2 if audience else Assertion
         claims = [model.model_validate(bodies["assertions", key]) for key in sorted(assertion_ids)]
@@ -441,4 +441,4 @@ def _read_creation(
             child.revision_id != current.revision_id and visible_at(child.revision_id) != visible
         ):
             return None
-        return _CreationRead(child, stored.event_id, head, current_event, visible)
+        return _CreationRead(child, stored.event_id, head, current_event, visible, parts)
