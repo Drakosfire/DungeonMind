@@ -30,6 +30,18 @@ class PublicationLink:
     record_header_sha256: str | None
 
 
+def _link(header: KnowledgeRevision | RecordRevision) -> PublicationLink:
+    return PublicationLink(
+        header.space_id,
+        header.revision_id,
+        header.parent_revision_id,
+        header.domain_contract_ref,
+        header.semantic_profile_ref,
+        header.graph_payload_sha256 if isinstance(header, KnowledgeRevision) else None,
+        header.header_sha256 if isinstance(header, RecordRevision) else None,
+    )
+
+
 def read_retained_record_lineage_if_active(
     database: PostgresDatabase,
     *,
@@ -51,7 +63,17 @@ def read_retained_record_lineage_if_active(
         selected = _retained_metadata(conn, space_id, revision_id)
         if selected is None:
             return None
-        _, step, _ = selected
+        tip, step, _ = selected
+        links: list[PublicationLink] = []
+        expected: str | None = revision_id
+        child: KnowledgeRevision | RecordRevision | None = None
+        if isinstance(tip, RecordRevision):
+            # The native header already authenticates this exact publication event.
+            links.append(_link(tip))
+            if revision_id == ancestor_revision_id:
+                return tuple(links)
+            child, expected = tip, tip.parent_revision_id
+            step -= 1
         rows = conn.execute(
             """
             SELECT e.event_kind, e.target_revision_id, e.previous_revision_id, e.occurred_at,
@@ -69,9 +91,6 @@ def read_retained_record_lineage_if_active(
             """,
             (space_id, space_id, ancestor_revision_id, step),
         )
-        links: list[PublicationLink] = []
-        expected: str | None = revision_id
-        child: KnowledgeRevision | RecordRevision | None = None
         for row in rows:
             if row["retired"]:
                 raise KnowledgeReadContextIntegrityError("retired graph lineage")
@@ -83,11 +102,13 @@ def read_retained_record_lineage_if_active(
                 or row["created_at"] != row["occurred_at"]
             ):
                 raise PersistenceIntegrityError("inconsistent publication lineage")
-            parent = (
-                _verify_revision_header(row, space_id, rid)
-                if row["schema_version"] == "dm_knowledge_revision_v1"
-                else _verify_record_header(row, space_id, rid)
-            )
+            if rid == tip.revision_id:
+                # A converted header still needs the publication clock check above.
+                parent = tip
+            elif row["schema_version"] == "dm_knowledge_revision_v1":
+                parent = _verify_revision_header(row, space_id, rid)
+            else:
+                parent = _verify_record_header(row, space_id, rid)
             if isinstance(child, RecordRevision) and (
                 child.graph_schema != parent.graph_schema
                 or child.domain_contract_ref != parent.domain_contract_ref
@@ -95,17 +116,7 @@ def read_retained_record_lineage_if_active(
                 or child.migration_origin_ref != parent.migration_origin_ref
             ):
                 raise PersistenceIntegrityError("record append changed parent descriptors")
-            links.append(
-                PublicationLink(
-                    space_id,
-                    rid,
-                    parent.parent_revision_id,
-                    parent.domain_contract_ref,
-                    parent.semantic_profile_ref,
-                    parent.graph_payload_sha256 if isinstance(parent, KnowledgeRevision) else None,
-                    parent.header_sha256 if isinstance(parent, RecordRevision) else None,
-                )
-            )
+            links.append(_link(parent))
             child, expected = parent, parent.parent_revision_id
         if not links or links[-1].revision_id != ancestor_revision_id:
             raise KnowledgeReadContextIntegrityError("missing graph ancestor")
