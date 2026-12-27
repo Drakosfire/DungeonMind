@@ -13,6 +13,7 @@ from ...application.vnext.record_revision import RecordRevision, RecordVersions,
 from ...application.vnext.space_provisioning import create_empty_space
 from ...application.vnext.world_copy import (
     NativeWorldCopyResult,
+    NativeWorldCopySourceCheck,
     _check_profile,
     _copied_admission,
     _copy_binding,
@@ -307,8 +308,13 @@ def copy_record_native_world(
     domain_contract: DomainContractDescriptor,
     semantic_profile: SemanticProfileDescriptorV2 | SemanticProfileDescriptorV3,
     audience_labels: Sequence[str] = (),
+    check_source: NativeWorldCopySourceCheck | None = None,
 ) -> NativeWorldCopyResult:
-    """Copy a pinned World. The caller authorizes the source and keeps incomplete copies private."""
+    """Copy a caller-authorized pin and keep incomplete copies private.
+
+    A fresh copy can check the immutable source and its canonical UTF-8 byte
+    size before allocating the destination.
+    """
     binding = _copy_binding(
         operation_id, source_space_id, source_revision_id, created_at, domain_contract,
         semantic_profile, audience_labels,
@@ -330,6 +336,7 @@ def copy_record_native_world(
 
     source, graph, groups = _source_material(
         source_repo, source_space_id, source_revision_id, domain_contract, audience_labels,
+        check_source=check_source if allocation is None else None,
     )
     _check_profile(source, semantic_profile)
     allocation = create_empty_space(

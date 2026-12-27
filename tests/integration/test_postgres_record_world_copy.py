@@ -390,6 +390,37 @@ def test_fresh_copy_reuses_the_verified_append_transition(record_admitted, monke
     assert [read_only for space, read_only in graph_reads if space == result.space_id] == [True]
 
 
+def test_fresh_record_copy_checks_source_before_allocating(record_seed):
+    db, parent, pins = record_seed
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    source = _operation(parent, pins)
+    intent = source.prepare(db)
+    source.dispatch(db, intent)
+    pin = source.read(db, intent).publication_receipt.published_revision_id
+    params = dict(
+        operation_id="guest:copy-source-check",
+        source_space_id=parent.space_id,
+        source_revision_id=pin,
+        created_at=NOW,
+        **pins,
+    )
+    source_graph = repo._read_record_graph(parent.space_id, pin)
+    source_bytes = source_graph._payload_json.encode("utf-8")
+
+    def reject_source(source, payload_size):
+        assert source.revision_id == pin
+        assert payload_size == len(source_bytes)
+        raise ValueError("source exceeds capacity")
+
+    with pytest.raises(ValueError, match="source exceeds capacity"):
+        adapter.copy_record_native_world(db, check_source=reject_source, **params)
+    allocation_id = "native-world-copy:" + params["operation_id"]
+    assert repo.get_space_provisioning_receipt(allocation_id) is None
+
+    result = adapter.copy_record_native_world(db, **params)
+    assert adapter.copy_record_native_world(db, check_source=reject_source, **params) == result
+
+
 def test_empty_copy_has_a_completion_and_can_recover_after_lost_reply(record_seed, monkeypatch):
     db, parent, pins = record_seed
     params = dict(
