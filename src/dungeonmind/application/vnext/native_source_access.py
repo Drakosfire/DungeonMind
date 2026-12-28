@@ -829,6 +829,9 @@ def search_admitted_native_spans(
 
     Candidate work is bounded by the existing one-to-four passage waves in a
     single source snapshot. A caller can keep more matches for its own ordering.
+    Every candidate must be a proper subrange. Index probes can cover all
+    partitions because they return pins and matched query terms only. Opening
+    text still enforces cumulative source limits independently.
     Incomplete results leave omitted evidence unexplored.
     """
     if type(transfer_waves) is not int or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES:
