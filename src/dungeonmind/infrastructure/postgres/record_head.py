@@ -46,7 +46,11 @@ class RecordGraphCounts:
 
 
 def _registered_header(
-    conn: Connection[Any], space_id: str, expected_parent_revision_id: str | None
+    conn: Connection[Any],
+    space_id: str,
+    expected_parent_revision_id: str | None,
+    *,
+    verified_header: tuple[RecordRevision, int] | None = None,
 ) -> tuple[KnowledgeRevision | RecordRevision, int]:
     head = _read_head(conn, space_id)
     if expected_parent_revision_id is not None and (
@@ -59,13 +63,25 @@ def _registered_header(
         )
     if head is None:
         raise PersistenceIntegrityError("missing record head")
-    return _verify_registered_header(conn, head)
+    return _verify_registered_header(conn, head, verified_header=verified_header)
 
 
 def _verify_registered_header(
-    conn: Connection[Any], head: KnowledgeHead
+    conn: Connection[Any],
+    head: KnowledgeHead,
+    *,
+    verified_header: tuple[RecordRevision, int] | None = None,
 ) -> tuple[KnowledgeRevision | RecordRevision, int]:
-    parent, step = _header(conn, head.space_id, head.head_revision_id)
+    """Check the live tip, reusing its header when verified on this connection."""
+    parent: KnowledgeRevision | RecordRevision
+    if (
+        verified_header is not None
+        and verified_header[0].space_id == head.space_id
+        and verified_header[0].revision_id == head.head_revision_id
+    ):
+        parent, step = verified_header
+    else:
+        parent, step = _header(conn, head.space_id, head.head_revision_id)
     if (
         parent.created_at != head.updated_at
         or not conn.execute(

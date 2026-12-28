@@ -75,16 +75,16 @@ class NativeSourceReceiptUnavailable(PermissionError):
     """The exact source has no active receipt."""
 
 
-def _matches(
-    conn: Connection[Any], lookup: AddLookup, step: int | None, kind: str, keys: frozenset[str]
+def _evidence_bodies(
+    conn: Connection[Any], lookup: AddLookup, step: int | None
 ) -> dict[str, Any]:
-    if not keys:
+    if not lookup.evidence_ids:
         return {}
     query = """
         SELECT record_id,body FROM dungeonmind.knowledge_record_versions
-        WHERE space_id=%s AND kind=%s AND record_id=ANY(%s::text[])
+        WHERE space_id=%s AND kind='evidence' AND record_id=ANY(%s::text[])
     """
-    params = (lookup.space_id, kind, sorted(keys))
+    params = (lookup.space_id, sorted(lookup.evidence_ids))
     if step is None:
         rows = conn.execute(query + " AND end_at IS NULL", params)
     else:
@@ -95,12 +95,27 @@ def _matches(
 
 
 def _membership(conn: Connection[Any], lookup: AddLookup, step: int | None) -> AddDependencies:
-    return AddDependencies(
-        lookup,
-        frozenset(_matches(conn, lookup, step, "entities", lookup.entity_ids)),
-        frozenset(_matches(conn, lookup, step, "assertions", lookup.assertion_ids)),
-        (),
-    )
+    if not lookup.entity_ids and not lookup.assertion_ids:
+        return AddDependencies(lookup, frozenset(), frozenset(), ())
+
+    query = """
+        SELECT kind,record_id FROM dungeonmind.knowledge_record_versions
+        WHERE space_id=%s AND (
+            (kind='entities' AND record_id=ANY(%s::text[]))
+            OR (kind='assertions' AND record_id=ANY(%s::text[]))
+        )
+    """
+    params = (lookup.space_id, sorted(lookup.entity_ids), sorted(lookup.assertion_ids))
+    if step is None:
+        rows = conn.execute(query + " AND end_at IS NULL", params)
+    else:
+        rows = conn.execute(
+            query + " AND int8range(start_at,end_at,'[)') @> %s::bigint", (*params, step)
+        )
+    found: dict[str, set[str]] = {"entities": set(), "assertions": set()}
+    for row in rows:
+        found[row["kind"]].add(row["record_id"])
+    return AddDependencies(lookup, frozenset(found["entities"]), frozenset(found["assertions"]), ())
 
 
 def _dependencies(
@@ -124,7 +139,7 @@ def _dependencies(
         raise PermissionError("dependent edit must cite exactly the selected document passages")
 
     evidence = []
-    bodies = _matches(conn, lookup, step, "evidence", lookup.evidence_ids)
+    bodies = _evidence_bodies(conn, lookup, step)
     for key, body in sorted(bodies.items()):
         if isinstance(source, ConvertedPassage):
             if (
@@ -294,7 +309,9 @@ def read_native_source_preparation(
         )
         if authorize(conn, lookup, receipt.model_copy(deep=True)) is not True:
             raise PermissionError("record preparation denied")
-        parent = _current_record_parent(conn, space, revision)
+        parent, _ = _registered_header(
+            conn, space, revision, verified_header=(transition.revision, transition.event_id)
+        )
         dependencies = _dependencies(conn, lookup, transition, None, source)
         return RecordPreparation(parent, source_intent, dependencies), receipt
 
@@ -386,7 +403,15 @@ class RecordAddCommand:
         self, conn: Connection[Any], space: str, source: _Verified
     ) -> tuple[KnowledgeRevision | RecordRevision, int | None]:
         rid = self.publication.expected_parent_revision_id
-        parent, step = _header(conn, space, rid)
+        parent: KnowledgeRevision | RecordRevision
+        if (
+            isinstance(source, RecordTransition)
+            and source.revision.space_id == space
+            and source.revision.revision_id == rid
+        ):
+            parent, step = source.revision, source.event_id
+        else:
+            parent, step = _header(conn, space, rid)
         self._check_dependency_parent(parent, source)
         head = _read_head(conn, space)
         if head is None:
