@@ -15,7 +15,10 @@ from dungeonmind.application.vnext.materialization import decode_native_graph_pa
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.application.vnext.records import ParsedEntityRefValue, ParsedLiteralValue
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import (
+    PostgresNativeSourceEvidenceRepository,
+    record_neighborhood,
+)
 from dungeonmind.infrastructure.postgres.record_neighborhood import (
     DirectedRecordLink,
     read_visible_record_endpoints,
@@ -23,7 +26,7 @@ from dungeonmind.infrastructure.postgres.record_neighborhood import (
 )
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated
-from tests.integration.test_postgres_record_export import _export
+from tests.integration.test_postgres_record_export import _export, _publish
 from tests.integration.test_postgres_record_object import _projection
 from tests.integration.test_postgres_record_relationship import relationship
 from tests.unit.test_vnext_cas_publication import SPACE, genesis_command
@@ -76,11 +79,14 @@ def _catalogue(db, rid, policy):
     )
 
 
-def test_target_only_visibility_and_directed_links_match_catalogue(relationship, admitted):
+@pytest.mark.parametrize("witness_predicate", [None, "lab:title"])
+def test_target_only_visibility_and_directed_links_match_catalogue(
+    relationship, admitted, witness_predicate
+):
     db, receipt, _ = admitted
     key, _, _ = relationship
     rid = key.publication.expected_published_revision_id
-    read = _read(db, rid)
+    read = partial(_read(db, rid), visibility_witness_predicate=witness_predicate)
     both = frozenset({key.source_id, key.target_id})
     result = read(entity_ids=both | {"unknown"})
     assert result.entity_ids == both
@@ -104,10 +110,16 @@ def test_target_only_visibility_and_directed_links_match_catalogue(relationship,
     assert actual.entity_ids == {key.source_id} and not actual.links
 
 
-def test_restrictions_and_withdrawal_hide_all_dependent_endpoints(relationship, admitted):
+@pytest.mark.parametrize("witness_predicate", [None, "lab:title"])
+def test_restrictions_and_withdrawal_hide_all_dependent_endpoints(
+    relationship, admitted, witness_predicate
+):
     db, receipt, _ = admitted
     key, _, _ = relationship
-    read = _read(db, key.publication.expected_published_revision_id)
+    read = partial(
+        _read(db, key.publication.expected_published_revision_id),
+        visibility_witness_predicate=witness_predicate,
+    )
     both = frozenset({key.source_id, key.target_id})
 
     def hide(space, entries):
@@ -125,6 +137,46 @@ def test_restrictions_and_withdrawal_hide_all_dependent_endpoints(relationship, 
     withdrawn = read(entity_ids=both)
     assert not withdrawn.links and not withdrawn.entity_ids
     assert withdrawn.head.source_epoch > hidden.head.source_epoch
+
+
+def test_witnesses_skip_unrelated_incident_claims(relationship, admitted, monkeypatch):
+    db, _, make = admitted
+    requested, _, _ = relationship
+    person = _publish(db, make("neighbor", requested.publication.expected_published_revision_id))
+    neighbor = next(row.durable_id for row in person.results if row.client_op_id == "entity-op")
+    extra = _publish(db, make("neighbor-link", person.published_revision_id, neighbor))
+    rid = extra.published_revision_id
+    unrelated = extra.results[0].durable_id
+    ids = frozenset({requested.source_id, requested.target_id})
+    candidates = []
+    admit = record_neighborhood._admit_rows
+
+    def capture(conn, head, rows, *args):
+        candidates.append({row["record_id"] for row in rows})
+        return admit(conn, head, rows, *args)
+
+    monkeypatch.setattr(record_neighborhood, "_admit_rows", capture)
+    read = _read(db, rid)
+    incident = read(entity_ids=ids)
+    witnessed = read(entity_ids=ids, visibility_witness_predicate="lab:title")
+    assert witnessed == incident
+    assert witnessed.entity_ids == ids
+    assert witnessed.links == (
+        DirectedRecordLink(
+            requested.assertion_id, requested.source_id, requested.predicate, requested.target_id
+        ),
+    )
+    assert len(candidates) == 2
+    assert unrelated in candidates[0] - candidates[1]
+    assert candidates[1] < candidates[0]
+
+    # The target has no visible title of its own. A singleton must fall back
+    # to the incoming link and still match the full incident read.
+    candidates.clear()
+    selected_target = frozenset({requested.target_id})
+    target = read(entity_ids=selected_target, visibility_witness_predicate="lab:title")
+    assert target.entity_ids == selected_target and target.links == ()
+    assert len(candidates) == 2 and requested.assertion_id in candidates[1]
 
 
 def test_exact_authorized_scope_and_no_unrelated_rows(relationship, admitted, monkeypatch):

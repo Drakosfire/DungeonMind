@@ -69,6 +69,21 @@ def _incident_assertions(
     ).fetchall()
 
 
+def _endpoint_witness_assertions(
+    conn: Connection[Any], space_id: str, ids: frozenset[str], predicate: str
+) -> list[dict[str, Any]]:
+    """Read explicit visibility witnesses and every directed link within the selection."""
+    return conn.execute(
+        """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+           WHERE space_id=%(space)s AND kind='assertions' AND end_at IS NULL
+             AND (body->>'subject_entity_id') COLLATE "C" = ANY(%(ids)s::text[])
+             AND ((body->>'predicate') COLLATE "C" = %(predicate)s
+                  OR (body#>>'{value,kind}'='entity_ref'
+                      AND (body#>>'{value,entity_id}') COLLATE "C" = ANY(%(ids)s::text[])))""",
+        {"space": space_id, "ids": sorted(ids), "predicate": predicate},
+    ).fetchall()
+
+
 @dataclass(frozen=True, slots=True)
 class DirectedRecordLink:
     assertion_id: str
@@ -182,6 +197,25 @@ def _selection_head(conn: Connection[Any], projection: _Projection) -> RecordHea
     return head
 
 
+@contextmanager
+def _candidate_snapshot(
+    transaction: AbstractContextManager[Connection[Any]],
+    *,
+    authorize: Callable[[Connection[Any], _Projection], bool],
+    request: _Projection,
+    domain_policy: DomainAdmissionPolicy,
+    source_projection: NativeSourceReadProjection,
+) -> Iterator[tuple[Connection[Any], RecordHead, _Projection]]:
+    projection = type(request).model_validate(request.model_dump(mode="json"))
+    if not projection.revision_id:
+        raise ValueError("expected pinned selection")
+    _require_local_policy(domain_policy, source_projection)
+    with transaction as conn:
+        if authorize(conn, projection.model_copy(deep=True)) is not True:
+            raise PermissionError("record selection denied")
+        yield conn, _selection_head(conn, projection), projection
+
+
 def _admitted_candidates(
     transaction: AbstractContextManager[Connection[Any]],
     *,
@@ -193,14 +227,13 @@ def _admitted_candidates(
     domain_policy: DomainAdmissionPolicy,
     source_projection: NativeSourceReadProjection,
 ) -> tuple[RecordHead, tuple[ParsedAssertion, ...]]:
-    projection = type(request).model_validate(request.model_dump(mode="json"))
-    if not projection.revision_id:
-        raise ValueError("expected pinned selection")
-    _require_local_policy(domain_policy, source_projection)
-    with transaction as conn:
-        if authorize(conn, projection.model_copy(deep=True)) is not True:
-            raise PermissionError("record selection denied")
-        head = _selection_head(conn, projection)
+    with _candidate_snapshot(
+        transaction,
+        authorize=authorize,
+        request=request,
+        domain_policy=domain_policy,
+        source_projection=source_projection,
+    ) as (conn, head, projection):
         return head, _admit_rows(
             conn,
             head,
@@ -285,8 +318,14 @@ def read_visible_record_endpoints(
     domain_policy: DomainAdmissionPolicy,
     source_projection: NativeSourceReadProjection,
     authorize: Callable[[Connection[Any], frozenset[str], _Projection], bool],
+    visibility_witness_predicate: str | None = None,
 ) -> VisibleRecordEndpoints:
-    """Return only requested visible IDs and admitted links wholly inside the selection."""
+    """Return requested visible IDs and admitted links wholly inside the selection.
+
+    A host with a source projection that treats each source independently
+    of the rest of the batch may provide a predicate as a visibility hint.
+    Unproven membership falls back to complete incident admission.
+    """
     return _selected_endpoints(
         _read_snapshot(database),
         entity_ids=entity_ids,
@@ -296,6 +335,7 @@ def read_visible_record_endpoints(
         domain_policy=domain_policy,
         source_projection=source_projection,
         authorize=authorize,
+        visibility_witness_predicate=visibility_witness_predicate,
     )
 
 
@@ -309,20 +349,44 @@ def _selected_endpoints(
     domain_policy: DomainAdmissionPolicy,
     source_projection: NativeSourceReadProjection,
     authorize: Callable[[Connection[Any], frozenset[str], _Projection], bool],
+    visibility_witness_predicate: str | None,
 ) -> VisibleRecordEndpoints:
     ids = frozenset(entity_ids)
     if not ids or any(not isinstance(x, str) or not x.strip() for x in ids):
         raise ValueError("expected pinned endpoint selection")
-    head, claims = _admitted_candidates(
+    if visibility_witness_predicate is not None and (
+        not visibility_witness_predicate
+        or visibility_witness_predicate != visibility_witness_predicate.strip()
+    ):
+        raise ValueError("expected a nonempty visibility witness predicate")
+
+    with _candidate_snapshot(
         transaction,
-        select=lambda conn, space: _incident_assertions(conn, space, ids),
         authorize=lambda conn, projection: authorize(conn, ids, projection),
         request=request,
-        domain_contract=domain_contract,
-        semantic_profile=semantic_profile,
         domain_policy=domain_policy,
         source_projection=source_projection,
-    )
+    ) as (conn, head, projection):
+        def admit_endpoints(rows: list[dict[str, Any]]) -> VisibleRecordEndpoints:
+            claims = _admit_rows(
+                conn, head, rows, projection, domain_contract, semantic_profile, domain_policy,
+                source_projection,
+            )
+            return _visible_endpoints(head, ids, claims)
+
+        if visibility_witness_predicate is not None:
+            rows = _endpoint_witness_assertions(
+                conn, head.space_id, ids, visibility_witness_predicate
+            )
+            witnesses = admit_endpoints(rows)
+            if witnesses.entity_ids == ids:
+                return witnesses
+        return admit_endpoints(_incident_assertions(conn, head.space_id, ids))
+
+
+def _visible_endpoints(
+    head: RecordHead, ids: frozenset[str], claims: tuple[ParsedAssertion, ...]
+) -> VisibleRecordEndpoints:
     visible = set()
     links = []
     for assertion in claims:
@@ -351,6 +415,8 @@ class RecordLinkAdmission:
     source_projection: NativeSourceReadProjection
     authorize: Callable[[Connection[Any], frozenset[str], _Projection], bool]
     allow_links: Callable[[tuple[DirectedRecordLink, ...]], bool]
+    # Only for a source projection that treats each source independently.
+    visibility_witness_predicate: str | None = None
 
     def check_locked(
         self,
@@ -382,6 +448,7 @@ class RecordLinkAdmission:
             domain_policy=self.domain_policy,
             source_projection=self.source_projection,
             authorize=self.authorize,
+            visibility_witness_predicate=self.visibility_witness_predicate,
         )
         if selected.entity_ids != ids or self.allow_links(selected.links) is not True:
             raise RecordLinkAdmissionDenied("record link no longer admitted")
@@ -396,6 +463,8 @@ class RecordConnectedAdmission:
     domain_policy: DomainAdmissionPolicy
     source_projection: NativeSourceReadProjection
     authorize: Callable[[Connection[Any], frozenset[str], _Projection], bool]
+    # Only for a source projection that treats each source independently.
+    visibility_witness_predicate: str | None = None
 
     def check_locked(
         self,
@@ -428,6 +497,7 @@ class RecordConnectedAdmission:
             domain_policy=self.domain_policy,
             source_projection=self.source_projection,
             authorize=self.authorize,
+            visibility_witness_predicate=self.visibility_witness_predicate,
         )
         if selected.entity_ids != ids:
             raise RecordLinkAdmissionDenied("record link no longer admitted")
