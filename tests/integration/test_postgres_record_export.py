@@ -16,6 +16,7 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import (
     PostgresNativeSourceEvidenceRepository,
     record_append,
+    record_export,
 )
 from dungeonmind.infrastructure.postgres.record_export import export_record_graph
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
@@ -75,7 +76,8 @@ def _publish(db, command):
     return command.read(db, pin)
 
 
-def test_pin_source_person_and_link_independently(admitted, monkeypatch):
+@pytest.mark.parametrize("split_batches", [False, True])
+def test_pin_source_person_and_link_independently(admitted, monkeypatch, split_batches):
     db, receipt, make = admitted
     source = receipt.publication_receipt.published_revision_id
     before = _export(db, source)
@@ -91,6 +93,8 @@ def test_pin_source_person_and_link_independently(admitted, monkeypatch):
     assert {ids["Scout"], ids["Guide"]} <= previous
     checked_headers = []
     receipt_reads = []
+    header_reads = []
+    endpoint_reads = []
     read_header = record_append._verify_record_header
     execute = Connection.execute
 
@@ -105,14 +109,23 @@ def test_pin_source_person_and_link_independently(admitted, monkeypatch):
             and "record_fingerprint" in statement
         ):
             receipt_reads.append(statement)
+        if "JOIN dungeonmind.knowledge_head_events tip" in statement:
+            header_reads.append(statement)
+        if "true AS opening" in statement:
+            endpoint_reads.append(statement)
         return execute(conn, query, *args, **kwargs)
 
     with monkeypatch.context() as observed:
         observed.setattr(record_append, "_verify_record_header", observe_header)
         observed.setattr(Connection, "execute", observe_query)
+        if split_batches:
+            observed.setattr(record_export, "_HISTORY_BATCH_SIZE", 2)
         current = json.loads(_export(db, link.published_revision_id))
     assert checked_headers == [link.published_revision_id, person.published_revision_id, source]
     assert len(receipt_reads) == 1
+    batches = 2 if split_batches else 1
+    assert len(header_reads) == 1 + batches
+    assert len(endpoint_reads) == batches
     assert {a["assertion_id"] for a in current["assertions"]} == previous | {
         link.results[0].durable_id
     }
