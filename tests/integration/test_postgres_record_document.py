@@ -170,7 +170,10 @@ def test_converted_document_checks_selected_original_spans_with_one_body_read(
 
     def inspect(conn, query, *args, **kwargs):
         params = args[0] if args else kwargs.get("params", ())
-        if "kind='evidence' AND record_id=ANY(%s) AND start_at=%s" in str(query):
+        if (
+            "kind='evidence' AND record_id=ANY(%s) AND start_at >= %s AND start_at <= %s"
+            in " ".join(str(query).split())
+        ):
             intervals.append(set(params[1]))
         return execute(conn, query, *args, **kwargs)
 
