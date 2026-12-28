@@ -70,12 +70,22 @@ def _verify_suffix(conn: Connection[Any], space: str, target: RecordRevision, st
     except ValueError as exc:
         raise PersistenceIntegrityError("record target is outside publication history") from exc
     parents = islice(reversed(lineage), len(lineage) - target_index, None)
-    publications: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in conn.execute(
+    receipt_query = (
         _RECORD_RECEIPT_SELECT
-        + "WHERE space_id=%s AND schema_version='dm_knowledge_publication_receipt_v2'",
-        (space,),
-    ):
+        + "WHERE space_id=%s AND schema_version='dm_knowledge_publication_receipt_v2'"
+    )
+    receipt_params: tuple[str | int, ...] = (space,)
+    if target_index < len(lineage) - 1:
+        receipt_query += """
+          AND published_revision_id IN (
+              SELECT target_revision_id FROM dungeonmind.knowledge_head_events
+              WHERE space_id=%s AND event_id<=%s AND event_kind='publish'
+          )
+        """
+        receipt_params += (space, step)
+
+    publications: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in conn.execute(receipt_query, receipt_params):
         publications[row["published_revision_id"]].append(row)
 
     child = target
