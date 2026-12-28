@@ -681,17 +681,17 @@ class EntityReadService:
         self, context: KnowledgeReadContext,
     ) -> tuple[EntityListResult, tuple[ParsedAssertion, ...]]:
         """Return the catalogue and its claims with the same admitted support."""
-        listing, _, independent_evidence = self._list_entities(context)
-        return listing, _admitted_assertions(
-            context, listing.admitted_assertion_ids, independent_evidence,
-        )
+        listing, _, assertions = self._list_entities(context, include_assertions=True)
+        return listing, assertions
 
     def _list_entities(
-        self, context: KnowledgeReadContext
-    ) -> tuple[EntityListResult, KnowledgeProvenanceSnapshot, dict[str, tuple[str, ...]]]:
+        self, context: KnowledgeReadContext, *, include_assertions: bool = False,
+    ) -> tuple[EntityListResult, KnowledgeProvenanceSnapshot, tuple[ParsedAssertion, ...]]:
         parsed = context.parsed
         admission, provenance = context.evaluate_candidates(tuple(parsed.assertions_by_id))
+        independent_evidence = dict(admission.independent_evidence) if include_assertions else None
         identifiers: set[str] = set()
+        assertions = []
         for assertion_id in admission.admitted_assertion_ids:
             assertion = parsed.get_assertion(assertion_id)
             if assertion is None:
@@ -701,6 +701,8 @@ class EntityReadService:
             identifiers.add(assertion.subject_entity_id)
             if isinstance(assertion.value, ParsedEntityRefValue):
                 identifiers.add(assertion.value.entity_id)
+            if independent_evidence is not None:
+                assertions.append(project_assertion_evidence(assertion, independent_evidence))
         entities = []
         for entity_id in sorted(identifiers):
             entity = parsed.get_entity(entity_id)
@@ -729,7 +731,7 @@ class EntityReadService:
             admitted_assertion_ids=admission.admitted_assertion_ids,
             completeness=completeness,
             result_digest=digest,
-        ), provenance, dict(admission.independent_evidence)
+        ), provenance, tuple(assertions)
 
     def list_entities_with_aliases(
         self, context: KnowledgeReadContext
@@ -743,10 +745,7 @@ class EntityReadService:
         self, context: KnowledgeReadContext
     ) -> EntityListWithSupportResult:
         """Assemble authorized support without fetching another provenance snapshot."""
-        listing, provenance, independent_evidence = self._list_entities(context)
-        assertions = _admitted_assertions(
-            context, listing.admitted_assertion_ids, independent_evidence,
-        )
+        listing, provenance, assertions = self._list_entities(context, include_assertions=True)
         aliases, alias_provenance = self._listing_aliases(context, listing)
         evidence_ids = [
             ref for assertion in assertions for ref in assertion.metadata.evidence_ref_ids
