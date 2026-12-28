@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol
 
@@ -498,15 +498,29 @@ def collect_evidence_dependencies(
     parsed: CandidateFacts,
     candidate_assertion_ids: Sequence[str],
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    return collect_assertion_evidence_dependencies(
+        parsed,
+        (
+            assertion
+            for assertion_id in candidate_assertion_ids
+            if (assertion := parsed.get_assertion(assertion_id)) is not None
+        ),
+    )
+
+
+def collect_assertion_evidence_dependencies(
+    parsed: CandidateFacts,
+    assertions: Iterable[ParsedAssertion],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Collect the source keys for already resolved candidates."""
     evidence_ids: set[str] = set()
     artifact_ids: set[str] = set()
     revision_ids: set[str] = set()
 
-    for assertion_id in candidate_assertion_ids:
-        assertion = parsed.get_assertion(assertion_id)
-        if assertion is None:
-            continue
+    for assertion in assertions:
         for evidence_ref_id in assertion.metadata.evidence_ref_ids:
+            if evidence_ref_id in evidence_ids:
+                continue
             evidence_ids.add(evidence_ref_id)
             evidence = parsed.get_evidence(evidence_ref_id)
             if evidence is None:

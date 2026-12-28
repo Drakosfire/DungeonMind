@@ -24,7 +24,7 @@ from .admission import (
     DomainAdmissionPolicy,
     assertion_visibility_passes,
     assess_assertion_evidence,
-    collect_evidence_dependencies,
+    collect_assertion_evidence_dependencies,
     compute_result_digest,
     domain_declaration_passes,
     scope_passes,
@@ -36,7 +36,7 @@ from .errors import CandidateAdmissionIntegrityError, KnowledgeReadContextIntegr
 from .frozen_json import FrozenJsonValue, freeze_json_value, thaw_json_value
 from .ports import KnowledgeSourceReader
 from .provenance import KnowledgeProvenanceSnapshot, validate_provenance_snapshot_integrity
-from .records import ParsedDomainContractRef, ParsedSemanticProfileRef
+from .records import ParsedAssertion, ParsedDomainContractRef, ParsedSemanticProfileRef
 
 
 class _ReadFacts(CandidateFacts, Protocol):
@@ -202,20 +202,24 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
         domain_contract = self.domain_contract
         semantic_profile = self.semantic_profile
 
-        normalized_ids = tuple(dict.fromkeys(candidate_assertion_ids))
-        for assertion_id in normalized_ids:
-            if self.parsed.get_assertion(assertion_id) is None:
+        candidates: dict[str, ParsedAssertion] = {}
+        for assertion_id in dict.fromkeys(candidate_assertion_ids):
+            assertion = self.parsed.get_assertion(assertion_id)
+            if assertion is None:
                 raise CandidateAdmissionIntegrityError(
                     f"unknown candidate assertion id: {assertion_id}"
                 )
+            candidates[assertion_id] = assertion
 
-        evaluation_order = tuple(sorted(normalized_ids))
+        evaluation_order = sorted(candidates)
         assertions_evaluated = len(evaluation_order)
         (
             evidence_ids,
             artifact_ids,
             revision_ids,
-        ) = collect_evidence_dependencies(self.parsed, evaluation_order)
+        ) = collect_assertion_evidence_dependencies(
+            self.parsed, (candidates[assertion_id] for assertion_id in evaluation_order),
+        )
 
         if project_provenance is None:
             snapshot_calls_before = getattr(self.source_reader, "snapshot_call_count", None)
@@ -251,8 +255,7 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
         uses_custom_policy = type(self.domain_policy) is not AlwaysAdmitPolicy
 
         for assertion_id in evaluation_order:
-            assertion = self.parsed.get_assertion(assertion_id)
-            assert assertion is not None
+            assertion = candidates[assertion_id]
 
             if standing_selector is None:
                 reason = None if assertion.metadata.lifecycle == "active" else "lifecycle"
