@@ -67,12 +67,12 @@ def open_record_source_catalog_if_active(
     ),
     audience_labels: Sequence[str] = (),
     evidence_ref_ids: Sequence[str] | None = None,
-    source_revision: tuple[str, str] | None = None,
+    source_revision: tuple[str | None, str] | None = None,
 ) -> NativeTextSourceAccessContext[_RecordSourceMembership] | None:
     """Authorize retained evidence, including evidence without an assertion.
 
-    Optional evidence IDs and an artifact/revision pair restrict membership
-    before decoding. They select evidence within the caller's grant. Only
+    Optional evidence IDs or a source revision restrict membership before
+    decoding. Supply an artifact ID when it is part of the selector. Only
     retained snapshots delegate. Normal readers still verify visibility,
     withdrawal, source origin and bytes.
     """
@@ -252,7 +252,7 @@ def _read_catalog_evidence(
     conn: Connection[Any], space_id: str, event: int,
     evidence_ref_ids: Sequence[str] | None = None,
     *,
-    source_revision: tuple[str, str] | None = None,
+    source_revision: tuple[str | None, str] | None = None,
 ) -> FrozenDict[str, ParsedEvidenceRef]:
     query = """SELECT record_id, body FROM dungeonmind.knowledge_record_versions
                WHERE space_id=%s AND kind='evidence'
@@ -262,9 +262,12 @@ def _read_catalog_evidence(
         query += " AND record_id=ANY(%s::text[])"
         parameters += (list(evidence_ref_ids),)
     if source_revision is not None:
-        query += """ AND (body->'source_artifact_id') @> to_jsonb(%s::text)
-                     AND (body->'source_revision_id') @> to_jsonb(%s::text)"""
-        parameters += source_revision
+        artifact_id, revision_id = source_revision
+        query += " AND (body->'source_revision_id') @> to_jsonb(%s::text)"
+        parameters += (revision_id,)
+        if artifact_id is not None:
+            query += " AND (body->'source_artifact_id') @> to_jsonb(%s::text)"
+            parameters += (artifact_id,)
     evidence = {}
     for row in conn.execute(query + " ORDER BY position_override, record_id", parameters):
         key = row["record_id"]
