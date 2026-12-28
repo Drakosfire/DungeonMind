@@ -130,7 +130,6 @@ jobs:
       - name: Integration tests
         env:
           PARTITION: ${{ matrix.partition }}
-          LC_ALL: C
         run: |
           set -euo pipefail
           # Split the collected suite by whole files to keep their fixtures together.
@@ -138,7 +137,7 @@ jobs:
           cutoff=tests/integration/test_postgres_record_profile.py
           collected=$(uv run --locked --extra postgres --extra api pytest --collect-only -qm integration)
           mapfile -t tests < <(
-            awk -v cutoff="$cutoff" -v partition="$PARTITION" '
+            LC_ALL=C awk -v cutoff="$cutoff" -v partition="$PARTITION" '
               /^tests\/[^:]+: [0-9]+$/ {
                 sub(/:$/, "", $1)
                 if ((partition == "earlier" && $1 <= cutoff) ||
