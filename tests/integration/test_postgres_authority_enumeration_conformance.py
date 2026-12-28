@@ -135,3 +135,34 @@ def test_inventory_rejects_unverified_genesis(pg, damage, message) -> None:
 
     with pytest.raises(PersistenceIntegrityError, match=message):
         verify_world_inventory(pg.database)
+
+
+@pytest.mark.parametrize("family", ["adoption", "initialization"])
+def test_genesis_verifier_requires_the_exact_receipt_revision(pg, family) -> None:
+    from dungeonmind.domain.errors import PersistenceIntegrityError
+    from tests.conformance.authority_enumeration_contract_cases import (
+        _adopt_world,
+        _initialize_world,
+    )
+
+    world_id = "world:inventory-exact-revision"
+    bundle = _enumeration_bundle(pg)
+    if family == "adoption":
+        _adopt_world(bundle, world_id=world_id, token="inventory-exact-adoption")
+        repository = pg.existing_world_adoptions
+    else:
+        _initialize_world(bundle, world_id=world_id, token="inventory-exact-init")
+        repository = pg.reviewed_world_initializations
+    receipt = repository.get_for_world(world_id)
+    assert receipt is not None
+    with pg.database.transaction() as connection:
+        revision_row = connection.execute(
+            "SELECT * FROM dungeonmind.graph_revisions WHERE world_id = %s AND revision_id = %s",
+            (world_id, receipt.published_revision_id),
+        ).fetchone()
+    assert revision_row is not None
+    repository._verify_revision(receipt, revision_row)
+
+    wrong_receipt = receipt.model_copy(update={"published_revision_id": "different-revision"})
+    with pytest.raises(PersistenceIntegrityError, match="disagrees with its published revision"):
+        repository._verify_revision(wrong_receipt, revision_row)

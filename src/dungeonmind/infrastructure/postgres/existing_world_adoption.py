@@ -345,6 +345,7 @@ class PostgresExistingWorldAdoptionRepository:
             stored.revision.graph_payload_sha256 != receipt.graph_payload_sha256
             or stored.revision.graph_schema != receipt.graph_schema
             or stored.revision.world_id != receipt.world_id
+            or stored.revision.revision_id != receipt.published_revision_id
         ):
             raise PersistenceIntegrityError(
                 "existing-world adoption receipt disagrees with its published revision"

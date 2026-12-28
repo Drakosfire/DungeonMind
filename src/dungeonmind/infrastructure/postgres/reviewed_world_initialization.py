@@ -189,6 +189,7 @@ class PostgresReviewedWorldInitializationRepository:
             stored.revision.graph_payload_sha256 != receipt.published_graph_payload_sha256
             or stored.revision.graph_schema != receipt.published_graph_schema
             or stored.revision.world_id != receipt.world_id
+            or stored.revision.revision_id != receipt.published_revision_id
             or stored.revision.parent_revision_id is not None
         ):
             raise PersistenceIntegrityError(
