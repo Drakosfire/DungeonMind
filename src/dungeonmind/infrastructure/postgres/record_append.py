@@ -253,6 +253,25 @@ def commit_record_append(
     allow_empty: bool = False,
     verify_locked_transition: Callable[[Connection[Any], RecordTransition], None] | None = None,
 ) -> None:
+    """Publish strictly insert-only changes."""
+    _commit_record_change(
+        database, intent=intent, check_access=check_access,
+        expected_parent_revision_id=expected_parent_revision_id, plan_locked=plan_locked,
+        allow_empty=allow_empty, verify_locked_transition=verify_locked_transition,
+    )
+
+
+def _commit_record_change(
+    database: PostgresDatabase,
+    *,
+    intent: RecordPublicationIntent,
+    check_access: Callable[[Connection[Any]], None],
+    expected_parent_revision_id: str,
+    plan_locked: Callable[[Connection[Any], KnowledgeRevision | RecordRevision], RecordAppend],
+    allow_empty: bool = False,
+    verify_locked_transition: Callable[[Connection[Any], RecordTransition], None] | None = None,
+    replace_assertions: Callable[[Connection[Any], RecordAppend, int], None] | None = None,
+) -> None:
     """Dispatch only. Reconcile on a fresh connection before reporting success.
 
     The command owner checks authority and live dependencies in plan_locked.
@@ -288,7 +307,7 @@ def commit_record_append(
         if (
             child.parent_revision_id != expected_parent_revision_id
             or RecordPublicationIntent.from_plan(intent.publication_id, child) != intent
-            or child.closed != 0
+            or child.closed != (0 if replace_assertions is None else len(append.rows))
             or child.opened != len(append.rows)
             or (not append.rows and not allow_empty)
         ):
@@ -322,19 +341,22 @@ def commit_record_append(
         ).fetchone()
         if event is None:
             raise PersistenceIntegrityError("missing record event position")
-        key = sha256_text(space)
-        with conn.cursor() as cursor:
-            cursor.executemany(
-                """
-                INSERT INTO dungeonmind.knowledge_record_versions
-                    (space_id,space_key,kind,record_id,start_at,body)
-                VALUES (%s,%s,%s,%s,%s,%s::jsonb)
-                """,
-                [
-                    (space, key, kind, identity, event["event_id"], body)
-                    for kind, identity, body in append.rows
-                ],
-            )
+        if replace_assertions is not None:
+            replace_assertions(conn, append, event["event_id"])
+        else:
+            key = sha256_text(space)
+            with conn.cursor() as cursor:
+                cursor.executemany(
+                    """
+                    INSERT INTO dungeonmind.knowledge_record_versions
+                        (space_id,space_key,kind,record_id,start_at,body)
+                    VALUES (%s,%s,%s,%s,%s,%s::jsonb)
+                    """,
+                    [
+                        (space, key, kind, identity, event["event_id"], body)
+                        for kind, identity, body in append.rows
+                    ],
+                )
         receipt = _append_receipt(intent, child)
         conn.execute(
             """

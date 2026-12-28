@@ -145,8 +145,13 @@ def audit_record_publication(
         # Copy binding and completion do not introduce evidence. Their source
         # publications still have their own independently authenticated companions.
         return False
+    if transition.closed:
+        from .record_vocabulary import _audit_vocabulary
+
+        _audit_vocabulary(conn, transition)
+        return False
     kinds = {kind for kind, _ in transition.opened}
-    if not kinds or transition.closed or not kinds <= {"entities", "assertions", "evidence"}:
+    if not kinds or not kinds <= {"entities", "assertions", "evidence"}:
         raise PersistenceIntegrityError("unsupported record source transition")
     if "evidence" not in kinds:
         return False
