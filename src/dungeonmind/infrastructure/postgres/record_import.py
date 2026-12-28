@@ -7,6 +7,7 @@ from typing import Any
 
 from psycopg import Connection
 
+from ...application.vnext.builder import DecodedKnowledgeContent
 from ...application.vnext.materialization import (
     _decode_native_graph_rows,
     encode_native_graph_payload,
@@ -111,7 +112,8 @@ def _export_import(conn: Connection[Any], space_id: str, step: int) -> dict[str,
 
 
 def _record_graph(
-    conn: Connection[Any], target: KnowledgeRevision | RecordRevision, step: int
+    conn: Connection[Any], target: KnowledgeRevision | RecordRevision, step: int,
+    *, keep_models: Callable[[DecodedKnowledgeContent], None] | None = None,
 ) -> dict[str, Any]:
     """Use native order and defaults for a record append or its deletion checkpoint."""
     # An original snapshot may have order overrides or omitted model defaults.
@@ -119,11 +121,18 @@ def _record_graph(
     entities, assertions, aliases, evidence = _decode_native_graph_rows(
         _export_import(conn, target.space_id, step), target.graph_schema,
     )
+    entity_rows = {row.entity_id: row for row in entities}
+    assertion_rows = {row.assertion_id: row for row in assertions}
+    alias_rows = {row.alias_id: row for row in aliases}
+    evidence_rows = {row.evidence_ref_id: row for row in evidence}
+    if keep_models is not None:
+        keep_models(DecodedKnowledgeContent(
+            entities=tuple(entity_rows.values()), assertions=tuple(assertion_rows.values()),
+            aliases=tuple(alias_rows.values()), evidence=tuple(evidence_rows.values()),
+        ))
     return encode_native_graph_payload(
-        entities={e.entity_id: e for e in entities},
-        assertions={a.assertion_id: a for a in assertions},
-        aliases={a.alias_id: a for a in aliases},
-        evidence={e.evidence_ref_id: e for e in evidence},
+        entities=entity_rows, assertions=assertion_rows,
+        aliases=alias_rows, evidence=evidence_rows,
     )
 
 

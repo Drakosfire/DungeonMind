@@ -436,6 +436,9 @@ def _record_parts(
     dict[str, ParsedIdentityAlias], dict[str, ParsedEvidenceRef],
 ]:
     header = stored.revision
+    if load_rows is None and stored._load_parsed_rows is not None:
+        records = stored._load_parsed_rows(stored)
+        return _parsed_identity(header, stored.graph_payload_sha256), *records
     payload = json.loads(stored._payload_json) if load_rows is None else load_rows()
     decoded = decode_native_graph_payload(
         payload, graph_schema=header.graph_schema,

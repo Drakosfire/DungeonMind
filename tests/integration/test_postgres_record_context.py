@@ -1,11 +1,12 @@
 """Explicit full reads of record children through existing native application calls."""
 
 import json
+from dataclasses import replace
 from hashlib import sha256
 
 import pytest
 
-from dungeonmind.application.vnext import builder
+from dungeonmind.application.vnext import builder, native_source_access
 from dungeonmind.application.vnext.authority import revision_from_command
 from dungeonmind.application.vnext.errors import KnowledgeReadContextIntegrityError
 from dungeonmind.application.vnext.materialization import decode_native_graph_payload
@@ -121,7 +122,11 @@ def test_full_and_overview_keep_record_pin_and_export_hash(admitted, prefer_rows
     def no_snapshot(*args, **kwargs):
         pytest.fail("read a snapshot artifact for a record child")
 
+    def no_second_decode(*args, **kwargs):
+        pytest.fail("decoded a record-backed graph after PostgreSQL already validated its models")
+
     monkeypatch.setattr(repo, "get_native_read_artifact", no_snapshot)
+    monkeypatch.setattr(native_source_access, "decode_native_graph_payload", no_second_decode)
     child = full()
     assert child.parsed.aliases_by_id == oracle.aliases_by_id
     with monkeypatch.context() as guard:
@@ -152,6 +157,27 @@ def test_full_and_overview_keep_record_pin_and_export_hash(admitted, prefer_rows
     for pin in ("missing", " "):
         with pytest.raises(KnowledgeReadContextIntegrityError):
             full(pin)
+
+
+@pytest.mark.parametrize("keep_models", [False, True])
+def test_record_context_rejects_payload_mismatch(admitted, monkeypatch, keep_models):
+    db, receipt, _ = admitted
+    rid = receipt.publication_receipt.published_revision_id
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    domain, _ = _lab_descriptors()
+    args = dict(repository=repo, space_id=SPACE, revision_id=rid, domain_contract=domain)
+    expected = open_native_graph_overview_context(**args).parsed
+    selected = repo._read_record_graph(SPACE, rid)
+    if not keep_models:
+        selected = replace(selected, _load_parsed_rows=None)
+    monkeypatch.setattr(repo, "_read_record_graph", lambda *_: selected)
+    assert open_native_graph_overview_context(**args).parsed == expected
+
+    selected = replace(selected, _payload_json=json.dumps({
+        "entities": [], "assertions": [], "aliases": [], "evidence": [],
+    }))
+    with pytest.raises(PersistenceIntegrityError, match="record graph export"):
+        open_native_graph_overview_context(**args)
 
 
 def test_context_rechecks_transitions_before_reusing_either_cache(admitted):
