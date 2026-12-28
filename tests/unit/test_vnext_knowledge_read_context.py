@@ -21,6 +21,7 @@ from dungeonmind.application.vnext.admission import (
     ClaimModeFilterPolicy,
     DomainAdmissionPolicyRegistry,
     ExcludeByAssertionIdPolicy,
+    collect_evidence_dependencies,
 )
 from dungeonmind.application.vnext.builder import (
     _parse_assertion_metadata,
@@ -1224,15 +1225,40 @@ def test_42_unrelated_sources_not_loaded(org_context: tuple[KnowledgeReadContext
 
 
 def test_43_duplicate_evidence_ids_deduplicated(
-    org_context: tuple[KnowledgeReadContext, Any],
+    org_context: tuple[KnowledgeReadContext, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     context, reader = org_context
+    selected = ["asrt:priya-owns-retrieval-apr", "asrt:marco-owns-retrieval-sep"]
+    resolved = []
+    resolve = type(context.parsed).get_assertion
+
+    def record_resolution(parsed, assertion_id):
+        resolved.append(assertion_id)
+        return resolve(parsed, assertion_id)
+
+    monkeypatch.setattr(type(context.parsed), "get_assertion", record_resolution)
     reader.snapshot_call_count = 0
-    result = context.admit_candidates(
-        ["asrt:priya-owns-retrieval-apr", "asrt:marco-owns-retrieval-sep"]
-    )
+    result = context.admit_candidates([*selected, selected[0]])
     assert result.work.provenance_snapshot_calls == 1
     assert result.work.artifact_ids_requested == 1
+    assert result.work.candidate_count == 2
+    assert resolved == selected
+
+    evidence_reads = []
+    resolve_evidence = type(context.parsed).get_evidence
+
+    def record_evidence(parsed, evidence_id):
+        evidence_reads.append(evidence_id)
+        return resolve_evidence(parsed, evidence_id)
+
+    monkeypatch.setattr(type(context.parsed), "get_evidence", record_evidence)
+    evidence_ids, artifacts, revisions = collect_evidence_dependencies(
+        context.parsed, [selected[0], selected[0]]
+    )
+    assert evidence_ids == ("evidence:ownership-doc-1",)
+    assert artifacts == ("src:ownership-document",)
+    assert revisions == ("srcrev:ownership-document-v1",)
+    assert tuple(evidence_reads) == evidence_ids
 
 
 def test_44_provenance_snapshot_deeply_immutable(
