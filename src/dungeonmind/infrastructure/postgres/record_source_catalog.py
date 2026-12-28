@@ -66,12 +66,15 @@ def open_record_source_catalog_if_active(
         | Callable[[DomainContractRef, SemanticProfileRef], DomainContractDescriptor]
     ),
     audience_labels: Sequence[str] = (),
+    evidence_ref_ids: Sequence[str] | None = None,
+    source_revision: tuple[str, str] | None = None,
 ) -> NativeTextSourceAccessContext[_RecordSourceMembership] | None:
-    """Authorize the independent corpus, including unreferenced evidence.
+    """Authorize retained evidence, including evidence without an assertion.
 
-    Only retained snapshots delegate. Use the normal native source readers
-    for visibility, withdrawal, origin and byte verification. A selected
-    assertion or passage alone never grants catalog access.
+    Optional evidence IDs and an artifact/revision pair restrict membership
+    before decoding. They select evidence within the caller's grant. Only
+    retained snapshots delegate. Normal readers still verify visibility,
+    withdrawal, source origin and bytes.
     """
     with _read_snapshot(repository._database) as conn:
         if authorize(conn, space_id, revision_id) is not True:
@@ -85,7 +88,9 @@ def open_record_source_catalog_if_active(
             space_id, revision_id, head.graph_schema, head.domain_contract_ref,
             head.semantic_profile_ref,
         )
-        evidence = _read_catalog_evidence(conn, space_id, event)
+        evidence = _read_catalog_evidence(
+            conn, space_id, event, evidence_ref_ids, source_revision=source_revision,
+        )
 
     def revalidate(owner: object, epoch: int) -> None:
         if owner is not repository:
@@ -246,6 +251,8 @@ def read_admitted_record_excerpts(
 def _read_catalog_evidence(
     conn: Connection[Any], space_id: str, event: int,
     evidence_ref_ids: Sequence[str] | None = None,
+    *,
+    source_revision: tuple[str, str] | None = None,
 ) -> FrozenDict[str, ParsedEvidenceRef]:
     query = """SELECT record_id, body FROM dungeonmind.knowledge_record_versions
                WHERE space_id=%s AND kind='evidence'
@@ -254,6 +261,10 @@ def _read_catalog_evidence(
     if evidence_ref_ids is not None:
         query += " AND record_id=ANY(%s::text[])"
         parameters += (list(evidence_ref_ids),)
+    if source_revision is not None:
+        query += """ AND (body->'source_artifact_id') @> to_jsonb(%s::text)
+                     AND (body->'source_revision_id') @> to_jsonb(%s::text)"""
+        parameters += source_revision
     evidence = {}
     for row in conn.execute(query + " ORDER BY position_override, record_id", parameters):
         key = row["record_id"]
