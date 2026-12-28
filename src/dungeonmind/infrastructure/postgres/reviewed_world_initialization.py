@@ -173,6 +173,13 @@ class PostgresReviewedWorldInitializationRepository:
             ).format(sql.Identifier(SCHEMA)),
             (receipt.world_id, receipt.published_revision_id),
         ).fetchone()
+        self._verify_revision(receipt, revision_row)
+        return receipt
+
+    @staticmethod
+    def _verify_revision(
+        receipt: ReviewedWorldInitializationReceiptV1, revision_row: dict[str, Any] | None
+    ) -> None:
         if revision_row is None:
             raise PersistenceIntegrityError(
                 "reviewed-world initialization receipt references a missing revision"
@@ -187,7 +194,6 @@ class PostgresReviewedWorldInitializationRepository:
             raise PersistenceIntegrityError(
                 "reviewed-world initialization receipt disagrees with its published revision"
             )
-        return receipt
 
     def _assert_pristine(self, conn: Connection[Any], world_id: str) -> None:
         checks = (
