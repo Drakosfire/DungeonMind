@@ -52,8 +52,12 @@ Recovery is another reviewed publication from the exact child, using
 `plan.recovery` and a fresh ID. Compare original wire bodies including
 their order overrides. An additive profile adoption stays in history.
 Downgrading the schema stops new vocabulary changes without undoing data.
-Permanent deletion still refuses unsupported closed dependencies. Do not
-bypass that protection or claim deletion support from an export test.
+Permanent deletion audits intact vocabulary transitions against the receipt
+and every pair. After a confirmed erasure, require matching surviving pairs,
+the original signed-off receipt and the authenticated deletion residuals.
+Erased intervals cannot provide a publication proof. Other closed dependencies
+remain unsupported. Test this boundary with the isolated sequential assertion,
+entity and World removal in test_postgres_record_vocabulary_retirement.py.
 
 Run the PostgreSQL tests in `tests/integration/test_postgres_record_vocabulary.py`
 against a dedicated loopback test service with the recovery schema.

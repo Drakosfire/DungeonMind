@@ -90,6 +90,22 @@ def _audit_vocabulary(
         or rev.operation_ids != ("vocabulary:v1:" + rev.command_sha256,)
     ):
         raise PersistenceIntegrityError("unsupported record replacement")
+    edits = _surviving_pairs(conn, rev, transition.event_id)
+    if len(edits) != rev.closed:
+        raise PersistenceIntegrityError("incomplete vocabulary pairs")
+    request = VocabularyRequest(
+        space_id=rev.space_id,
+        parent_revision_id=rev.parent_revision_id,
+        publication_id=transition.receipt.publication_id,
+        created_at=rev.created_at,
+        edits=tuple(edits),
+    )
+    if canonical_sha256(request.model_dump(mode="json")) != rev.command_sha256:
+        raise PersistenceIntegrityError("vocabulary command mismatch")
+    return transition.receipt
+
+
+def _surviving_pairs(conn: Connection[Any], rev: RecordRevision, step: int) -> list[TermEdit]:
     edits = []
     for row in conn.execute(
         """
@@ -101,7 +117,7 @@ def _audit_vocabulary(
         WHERE a.space_id=%s AND a.kind='assertions' AND a.end_at=%s
         ORDER BY a.record_id COLLATE "C"
     """,
-        (rev.space_id, transition.event_id),
+        (rev.space_id, step),
     ):
         old, new = row["old"], row["new"]
         term = old["value"]["kind"] == "term_ref"
@@ -116,18 +132,34 @@ def _audit_vocabulary(
         if old != new:
             raise PersistenceIntegrityError("vocabulary pair changed additional facts")
         edits.append(edit)
-    if len(edits) != rev.closed:
-        raise PersistenceIntegrityError("incomplete vocabulary pairs")
-    request = VocabularyRequest(
-        space_id=rev.space_id,
-        parent_revision_id=rev.parent_revision_id,
-        publication_id=transition.receipt.publication_id,
-        created_at=rev.created_at,
-        edits=tuple(edits),
-    )
-    if canonical_sha256(request.model_dump(mode="json")) != rev.command_sha256:
-        raise PersistenceIntegrityError("vocabulary command mismatch")
-    return transition.receipt
+    return edits
+
+
+def _audit_retired_vocabulary(
+    conn: Connection[Any], child: RecordRevision, step: int, receipt: KnowledgePublicationReceiptV2
+) -> None:
+    """Only inside the retirement audit, after checking the original receipt.
+
+    A deletion removes both intervals for a dependent assertion. Require exact
+    surviving pairs and rely on the authenticated checkpoint residuals for
+    erasures. Never produce a publication proof from this audit.
+    """
+    from .record_append import _endpoints
+
+    opened, closed = _endpoints(conn, child.space_id, step, child.opened, child.closed)
+    if (
+        child.opened != child.closed
+        or child.operation_ids != ("vocabulary:v1:" + child.command_sha256,)
+        or len(opened) > child.opened
+        or opened.keys() != closed.keys()
+        or any(kind != "assertions" for kind, _ in opened)
+    ):
+        raise PersistenceIntegrityError("invalid retired vocabulary endpoints")
+    if len(opened) == child.opened:
+        child.verify_change(expected_id=child.revision_id, opened=opened, closed=closed)
+        _audit_vocabulary(conn, RecordTransition(receipt, child, opened, closed, step))
+    elif len(_surviving_pairs(conn, child, step)) != len(opened):
+        raise PersistenceIntegrityError("invalid retired vocabulary pairs")
 
 
 def publish_vocabulary(
