@@ -29,3 +29,31 @@ Run `uv run pytest tests/unit/test_vnext_record_vocabulary.py` for both
 graph schemas, deterministic replay, authority drift and inverse checks.
 Production remains gated on locked publication, receipt verification,
 disposable storage recovery and product acceptance.
+
+## Operator publication on record storage
+
+Use schema `0055_record_vocabulary` as the record table owner. Never grant
+the runtime UPDATE. Deployment order is the reviewed schema, readers that
+recognize the selected profile, a separately receipted profile adoption
+if needed, then the reviewed assertion change while ordinary writes are
+paused. Check fresh capacity, the World binding and recovery evidence.
+
+Use `infrastructure/postgres/record_vocabulary.prepare_vocabulary` on the
+exact parent. Save the request, returned intent and inverse privately.
+Pass that exact intent and request to `publish_vocabulary`. It replans
+under the epoch and space locks, closes only the selected assertions,
+inserts their successors and advances the head atomically. The database
+checks each pair and receipt at commit. A fresh read authenticates the
+receipt and both sides of each replacement. Retry the same request and
+intent after a lost response. A retry after descendants proves the
+historical commit only. Verify the actual serving head independently.
+
+Recovery is another reviewed publication from the exact child, using
+`plan.recovery` and a fresh ID. Compare original wire bodies including
+their order overrides. An additive profile adoption stays in history.
+Downgrading the schema stops new vocabulary changes without undoing data.
+Permanent deletion still refuses unsupported closed dependencies. Do not
+bypass that protection or claim deletion support from an export test.
+
+Run the PostgreSQL tests in `tests/integration/test_postgres_record_vocabulary.py`
+against a dedicated loopback test service with the recovery schema.

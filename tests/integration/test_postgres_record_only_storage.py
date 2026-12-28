@@ -31,7 +31,7 @@ from tests.unit.test_vnext_native_source_admission import NOW
 
 __all__ = ["isolated", "seed"]
 pytestmark = pytest.mark.integration
-_RECORD_ONLY_SCHEMA = "0054_record_only_storage"
+_RECORD_ONLY_SCHEMA = "0055_record_vocabulary"
 
 
 def _migrate(db, *args):
