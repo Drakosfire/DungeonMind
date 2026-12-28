@@ -294,7 +294,9 @@ def read_native_source_preparation(
         )
         if authorize(conn, lookup, receipt.model_copy(deep=True)) is not True:
             raise PermissionError("record preparation denied")
-        parent = _current_record_parent(conn, space, revision)
+        parent, _ = _registered_header(
+            conn, space, revision, verified_header=(transition.revision, transition.event_id)
+        )
         dependencies = _dependencies(conn, lookup, transition, None, source)
         return RecordPreparation(parent, source_intent, dependencies), receipt
 
@@ -386,7 +388,15 @@ class RecordAddCommand:
         self, conn: Connection[Any], space: str, source: _Verified
     ) -> tuple[KnowledgeRevision | RecordRevision, int | None]:
         rid = self.publication.expected_parent_revision_id
-        parent, step = _header(conn, space, rid)
+        parent: KnowledgeRevision | RecordRevision
+        if (
+            isinstance(source, RecordTransition)
+            and source.revision.space_id == space
+            and source.revision.revision_id == rid
+        ):
+            parent, step = source.revision, source.event_id
+        else:
+            parent, step = _header(conn, space, rid)
         self._check_dependency_parent(parent, source)
         head = _read_head(conn, space)
         if head is None:
