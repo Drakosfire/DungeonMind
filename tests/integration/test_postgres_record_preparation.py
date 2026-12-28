@@ -8,9 +8,11 @@ import pytest
 
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import (
+    PostgresNativeSourceEvidenceRepository,
+    record_append,
+)
 from dungeonmind.infrastructure.postgres import record_add as adapter
-from dungeonmind.infrastructure.postgres import record_append
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_vnext_native_source_evidence_extension import snapshot

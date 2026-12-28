@@ -11,9 +11,11 @@ from dungeonmind.contracts.vnext.domain import LiteralValue
 from dungeonmind.contracts.vnext.prospective import DurableEntityRef
 from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import (
+    PostgresNativeSourceEvidenceRepository,
+    record_append,
+)
 from dungeonmind.infrastructure.postgres import record_add as adapter
-from dungeonmind.infrastructure.postgres import record_append
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.conftest import TRUNCATE_SQL
 from tests.integration.record_conversion import convert_fixture
