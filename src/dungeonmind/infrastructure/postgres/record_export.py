@@ -8,8 +8,9 @@ from typing import Any
 
 from psycopg import Connection
 
+from ...application.vnext.builder import DecodedKnowledgeContent, _decode_graph_records
 from ...application.vnext.record_publication import RecordPublicationIntent
-from ...application.vnext.record_revision import RecordGraphRead, RecordRevision
+from ...application.vnext.record_revision import RecordGraphRead, RecordRevision, _ParsedRecordRows
 from ...domain.canonical import canonical_json, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
@@ -135,8 +136,29 @@ def _full_record_read(
     if not isinstance(target, RecordRevision):
         raise PersistenceIntegrityError("expected record revision for full read")
     _verify_suffix(conn, space, target, step)
-    payload = canonical_json(_record_graph(conn, target, step))
-    return RecordGraphRead(target, sha256_text(payload), payload)
+    models: list[DecodedKnowledgeContent] = []
+    payload = canonical_json(_record_graph(conn, target, step, keep_models=models.append))
+    (content,) = models
+    digest = sha256_text(payload)
+
+    def load_parsed_rows(read: RecordGraphRead) -> _ParsedRecordRows:
+        if (
+            read.revision.space_id != space
+            or read.revision.revision_id != rid
+            or read.graph_payload_sha256 != digest
+            or read._payload_json != payload
+        ):
+            raise PersistenceIntegrityError("record graph export differs from verified models")
+        # Match the canonical export's ID order. Build parsed facts only on a cache miss.
+        return _decode_graph_records(
+            read.revision.graph_schema,
+            sorted(content.entities, key=lambda row: row.entity_id),
+            sorted(content.assertions, key=lambda row: row.assertion_id),
+            sorted(content.aliases, key=lambda row: row.alias_id),
+            sorted(content.evidence, key=lambda row: row.evidence_ref_id),
+        )
+
+    return RecordGraphRead(target, digest, payload, _load_parsed_rows=load_parsed_rows)
 
 
 def export_record_graph(

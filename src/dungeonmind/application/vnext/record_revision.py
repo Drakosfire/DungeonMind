@@ -6,8 +6,8 @@ change digest. Historical snapshot identities keep their original algorithm.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Literal
 
 from pydantic import AwareDatetime, Field, field_validator
@@ -20,6 +20,7 @@ from dungeonmind.contracts.vnext.knowledge import MigrationOriginRef
 from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
+from .records import ParsedAssertion, ParsedEntity, ParsedEvidenceRef, ParsedIdentityAlias
 from .revision_ids import REVISION_ID_HEX_LENGTH, REVISION_ID_PREFIX
 
 # (collection, durable ID) -> (historical order override, canonical row digest).
@@ -88,6 +89,12 @@ class RecordRevision(DungeonMindModel):
             raise PersistenceIntegrityError("record revision change mismatch")
 
 
+_ParsedRecordRows = tuple[
+    dict[str, ParsedEntity], dict[str, ParsedAssertion],
+    dict[str, ParsedIdentityAlias], dict[str, ParsedEvidenceRef],
+]
+
+
 @dataclass(frozen=True, slots=True)
 class RecordGraphRead:
     """A verified full export for parsing only. Never a publication envelope."""
@@ -95,6 +102,9 @@ class RecordGraphRead:
     revision: RecordRevision
     graph_payload_sha256: str
     _payload_json: str
+    _load_parsed_rows: Callable[[RecordGraphRead], _ParsedRecordRows] | None = field(
+        default=None, repr=False, compare=False,
+    )
 
 
 class RecordGraphRequired(PersistenceIntegrityError):
