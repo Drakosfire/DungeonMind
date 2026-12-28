@@ -59,8 +59,10 @@ _PUBLICATION_HEADER_SELECT = """
     JOIN dungeonmind.knowledge_head_events tip
       ON tip.space_id=h.space_id AND tip.target_revision_id=h.head_revision_id
     WHERE tip.event_kind='publish' AND tip.event_id >= e.event_id
-      AND r.space_id=%s AND (r.retired_payload_sha256 IS NOT NULL)=%s
-      AND e.event_kind='publish'
+      AND r.space_id=%s
+"""
+_PUBLICATION_HEADER_VISIBILITY = """
+      AND (r.retired_payload_sha256 IS NOT NULL)=%s AND e.event_kind='publish'
 """
 
 
@@ -69,8 +71,8 @@ def _publication_header(
 ) -> tuple[KnowledgeRevision | RecordRevision, int]:
     """Select exactly one visibility state. Only retirement audits request retired links."""
     row = conn.execute(
-        _PUBLICATION_HEADER_SELECT + "AND r.revision_id=%s",
-        (space, retired, rid),
+        _PUBLICATION_HEADER_SELECT + "AND r.revision_id=%s" + _PUBLICATION_HEADER_VISIBILITY,
+        (space, rid, retired),
     ).fetchone()
     return _decode_publication_header(row, space, rid)
 

@@ -15,6 +15,7 @@ from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import (
     _PUBLICATION_HEADER_SELECT,
+    _PUBLICATION_HEADER_VISIBILITY,
     _RECORD_RECEIPT_SELECT,
     _decode_endpoints,
     _decode_publication_header,
@@ -81,8 +82,9 @@ def _verify_suffix(conn: Connection[Any], space: str, target: RecordRevision, st
         headers = {
             row["revision_id"]: row
             for row in conn.execute(
-                _PUBLICATION_HEADER_SELECT + "AND r.revision_id=ANY(%s)",
-                (space, False, [revision_id for _, revision_id in parent_batch]),
+                _PUBLICATION_HEADER_SELECT + "AND r.revision_id=ANY(%s)"
+                + _PUBLICATION_HEADER_VISIBILITY,
+                (space, [revision_id for _, revision_id in parent_batch], False),
             )
         }
         revisions = []
