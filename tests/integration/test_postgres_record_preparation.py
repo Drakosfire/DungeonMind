@@ -5,11 +5,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from psycopg import Cursor
 
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
+from dungeonmind.application.vnext.record_add import AddLookup
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres import record_add as adapter
+from dungeonmind.infrastructure.postgres.record_append import _header
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_vnext_native_source_evidence_extension import snapshot
@@ -77,6 +80,49 @@ def test_exact_parent_ordinary_add_and_dependent_endpoint(admitted, monkeypatch)
     assert selected.dependencies.entity_ids == {person}
     assert selected.dependencies.evidence == first.dependencies.evidence
     assert selected.parent.revision_id == result.published_revision_id
+
+
+def test_add_membership_reads_only_selected_keys_at_the_requested_revision(admitted, monkeypatch):
+    db, receipt, make = admitted
+    parent = receipt.publication_receipt.published_revision_id
+    command = make("person", parent)
+    pin = command.prepare(db)
+    command.dispatch(db, pin)
+    result = command.read(db, pin)
+    assert result is not None
+    entity = next(item.durable_id for item in result.results if item.result_kind == "entity")
+    assertion = next(item.durable_id for item in result.results if item.result_kind == "assertion")
+    lookup = AddLookup(
+        SPACE,
+        result.published_revision_id,
+        frozenset({entity, assertion}),
+        frozenset({assertion, entity}),
+        frozenset(),
+    )
+    empty = replace(lookup, entity_ids=frozenset(), assertion_ids=frozenset())
+    projections = []
+    execute = Cursor.execute
+
+    def observe(cursor, query, *args, **kwargs):
+        result_cursor = execute(cursor, query, *args, **kwargs)
+        if isinstance(query, str) and "FROM dungeonmind.knowledge_record_versions" in query:
+            assert result_cursor.description is not None
+            projections.append(tuple(column.name for column in result_cursor.description))
+        return result_cursor
+
+    with db.transaction() as conn:
+        _, previous_step = _header(conn, SPACE, parent)
+        monkeypatch.setattr(Cursor, "execute", observe)
+        none = adapter._membership(conn, empty, None)
+        assert not none.entity_ids and not none.assertion_ids and not projections
+        current = adapter._membership(conn, lookup, None)
+        assert current.entity_ids == {entity} and current.assertion_ids == {assertion}
+        historical = adapter._membership(
+            conn, replace(lookup, revision_id=parent), previous_step
+        )
+        assert not historical.entity_ids and not historical.assertion_ids
+
+    assert projections == [("kind", "record_id"), ("kind", "record_id")]
 
 
 def test_preparation_refuses_wider_scope_wrong_source_and_withdrawal(admitted):
