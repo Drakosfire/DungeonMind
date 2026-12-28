@@ -594,7 +594,7 @@ def test_independent_evidence_groups_require_an_actual_support_reference(role):
         )
 
 
-def test_independent_evidence_withdraws_only_the_failed_group_and_last_support():
+def test_independent_evidence_withdraws_only_the_failed_group_and_last_support(monkeypatch):
     artifacts = {
         key: SourceArtifactV3(
             source_artifact_id=key, source_classification="organization:document",
@@ -652,12 +652,31 @@ def test_independent_evidence_withdraws_only_the_failed_group_and_last_support()
     assert len(claims.assertions) == 2
     assert claims.assertions[0].metadata.evidence_ref_ids == ("ev:b",)
     assert claims.assertions[0].metadata.domain_metadata == ()
+    resolved = []
+    resolve = type(visible.parsed).get_assertion
+    evaluate = type(visible).evaluate_candidates
+
+    def record_resolution(parsed, assertion_id):
+        if parsed is visible.parsed:
+            resolved.append(assertion_id)
+        return resolve(parsed, assertion_id)
+
+    def start_listing(context, candidate_ids):
+        evaluated = evaluate(context, candidate_ids)
+        resolved.clear()
+        return evaluated
+
+    monkeypatch.setattr(type(visible.parsed), "get_assertion", record_resolution)
+    monkeypatch.setattr(type(visible), "evaluate_candidates", start_listing)
     catalogue, assertions = EntityReadService().list_entities_with_assertions(visible)
+    assert tuple(resolved) == catalogue.admitted_assertion_ids
     assert catalogue.admitted_assertion_ids == ("asrt:independent", "asrt:manual")
     assert assertions[0].metadata.evidence_ref_ids == ("ev:b",)
     assert assertions[0].metadata.domain_metadata == ()
     bulk = EntityReadService().list_entities_with_support(visible)
     assert bulk.assertions == assertions
+    assert tuple(resolved) == catalogue.admitted_assertion_ids
+    assert bulk.listing == catalogue
     assert [record.evidence_ref_id for record in bulk.evidence] == ["ev:b"]
     proof = EvidenceReadService()
     assert not proof.get_evidence(visible, "ev:a").available
