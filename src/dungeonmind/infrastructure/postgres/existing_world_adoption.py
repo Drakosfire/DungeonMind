@@ -329,6 +329,13 @@ class PostgresExistingWorldAdoptionRepository:
             ).format(sql.Identifier(SCHEMA)),
             (receipt.world_id, receipt.published_revision_id),
         ).fetchone()
+        self._verify_revision(receipt, revision_row)
+        return receipt
+
+    @staticmethod
+    def _verify_revision(
+        receipt: DurableExistingWorldAdoptionReceipt, revision_row: dict[str, Any] | None
+    ) -> None:
         if revision_row is None:
             raise PersistenceIntegrityError(
                 "existing-world adoption receipt references a missing revision"
@@ -338,11 +345,11 @@ class PostgresExistingWorldAdoptionRepository:
             stored.revision.graph_payload_sha256 != receipt.graph_payload_sha256
             or stored.revision.graph_schema != receipt.graph_schema
             or stored.revision.world_id != receipt.world_id
+            or stored.revision.revision_id != receipt.published_revision_id
         ):
             raise PersistenceIntegrityError(
                 "existing-world adoption receipt disagrees with its published revision"
             )
-        return receipt
 
     def _return_withdrawal_receipt(
         self, row: dict[str, Any]
