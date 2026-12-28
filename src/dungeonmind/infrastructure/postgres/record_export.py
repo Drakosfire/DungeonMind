@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from functools import partial
+from collections import defaultdict
+from itertools import islice
 from typing import Any
 
 from psycopg import Connection
@@ -12,47 +13,107 @@ from ...application.vnext.record_revision import RecordGraphRead, RecordRevision
 from ...domain.canonical import canonical_json, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
-from .record_append import _RECORD_RECEIPT_SELECT, _endpoints, _header, _verify_record_receipt_v2
+from .record_append import (
+    _PUBLICATION_HEADER_SELECT,
+    _RECORD_RECEIPT_SELECT,
+    _decode_endpoints,
+    _decode_publication_header,
+    _header,
+    _verify_record_receipt_v2,
+)
 from .record_import import _read_imported_revision, _record_graph
 from .relational_history import _lineage
 
+_HISTORY_BATCH_SIZE = 64
+
+
+def _verify_batch_endpoints(
+    conn: Connection[Any], space: str, revisions: list[tuple[int, RecordRevision, str]],
+) -> None:
+    # Keep the original per-publication bounds. One extra row is enough to detect drift.
+    rows_by_step: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for row in conn.execute(
+        """
+        SELECT batch.step, endpoint.*
+        FROM unnest(%s::bigint[], %s::bigint[], %s::bigint[])
+             AS batch(step, opening_limit, closing_limit)
+        CROSS JOIN LATERAL (
+            (SELECT true AS opening, kind, record_id, position_override, body
+             FROM dungeonmind.knowledge_record_versions
+             WHERE space_id=%s AND start_at=batch.step LIMIT batch.opening_limit)
+            UNION ALL
+            (SELECT false, kind, record_id, position_override, body
+             FROM dungeonmind.knowledge_record_versions
+             WHERE space_id=%s AND end_at=batch.step LIMIT batch.closing_limit)
+        ) AS endpoint
+        """,
+        (
+            [step for step, _, _ in revisions],
+            [revision.opened + 1 for _, revision, _ in revisions],
+            [revision.closed + 1 for _, revision, _ in revisions],
+            space, space,
+        ),
+    ):
+        rows_by_step[row["step"]].append(row)
+    for step, revision, receipt_revision_id in revisions:
+        opened, closed = _decode_endpoints(rows_by_step[step])
+        revision.verify_change(expected_id=receipt_revision_id, opened=opened, closed=closed)
+
 
 def _verify_suffix(conn: Connection[Any], space: str, target: RecordRevision, step: int) -> None:
-    # A consistent but unrelated event inserted between two pinned parents would
-    # change range membership. Check that the event order is the actual chain.
-    _lineage(conn, space)
-    publications: dict[str, list[dict[str, Any]]] = {}
+    # Range membership and the actual publication chain must agree.
+    lineage = _lineage(conn, space)
+    try:
+        target_index = lineage.index((step, target.revision_id))
+    except ValueError as exc:
+        raise PersistenceIntegrityError("record target is outside publication history") from exc
+    parents = islice(reversed(lineage), len(lineage) - target_index, None)
+    publications: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in conn.execute(
         _RECORD_RECEIPT_SELECT
         + "WHERE space_id=%s AND schema_version='dm_knowledge_publication_receipt_v2'",
         (space,),
     ):
-        publications.setdefault(row["published_revision_id"], []).append(row)
+        publications[row["published_revision_id"]].append(row)
 
     child = target
-    while True:
-        receipts = publications.get(child.revision_id, [])
-        if len(receipts) != 1:
-            raise PersistenceIntegrityError("expected one publication for record revision")
-        receipt = _verify_record_receipt_v2(receipts[0])
-        intent = RecordPublicationIntent.from_plan(receipt.publication_id, child)
-        intent.verify(
-            receipt=receipt, revision=child, read_change=partial(_endpoints, conn, space, step),
-        )
-        parent, parent_step = _header(conn, space, child.parent_revision_id)
-        if (
-            child.graph_schema != parent.graph_schema
-            or child.domain_contract_ref != parent.domain_contract_ref
-            or child.semantic_profile_ref != parent.semantic_profile_ref
-            or child.migration_origin_ref != parent.migration_origin_ref
-        ):
-            raise PersistenceIntegrityError("record append changed parent descriptors")
-        if not isinstance(parent, RecordRevision):
-            # Authenticate all inherited rows together once, using original v1 order.
-            if _read_imported_revision(conn, space, parent.revision_id) is None:
-                raise PersistenceIntegrityError("missing imported record ancestor")
-            return
-        child, step = parent, parent_step
+    while parent_batch := list(islice(parents, _HISTORY_BATCH_SIZE)):
+        headers = {
+            row["revision_id"]: row
+            for row in conn.execute(
+                _PUBLICATION_HEADER_SELECT + "AND r.revision_id=ANY(%s)",
+                (space, False, [revision_id for _, revision_id in parent_batch]),
+            )
+        }
+        revisions = []
+        for parent_step, parent_id in parent_batch:
+            if child.parent_revision_id != parent_id:
+                raise PersistenceIntegrityError("record parent differs from publication history")
+            receipts = publications[child.revision_id]
+            if len(receipts) != 1:
+                raise PersistenceIntegrityError("expected one publication for record revision")
+            receipt = _verify_record_receipt_v2(receipts[0])
+            intent = RecordPublicationIntent.from_plan(receipt.publication_id, child)
+            intent.verify_header(receipt=receipt, revision=child)
+            revisions.append((step, child, receipt.published_revision_id))
+
+            parent, event = _decode_publication_header(headers.get(parent_id), space, parent_id)
+            if event != parent_step or (
+                child.graph_schema != parent.graph_schema
+                or child.domain_contract_ref != parent.domain_contract_ref
+                or child.semantic_profile_ref != parent.semantic_profile_ref
+                or child.migration_origin_ref != parent.migration_origin_ref
+            ):
+                raise PersistenceIntegrityError("record append changed parent descriptors or event")
+            if not isinstance(parent, RecordRevision):
+                _verify_batch_endpoints(conn, space, revisions)
+                # Authenticate inherited rows once, using their original v1 order.
+                if _read_imported_revision(conn, space, parent.revision_id) is None:
+                    raise PersistenceIntegrityError("missing imported record ancestor")
+                return
+            child, step = parent, parent_step
+        _verify_batch_endpoints(conn, space, revisions)
+    raise PersistenceIntegrityError("missing imported record ancestor")
 
 
 def _full_record_read(

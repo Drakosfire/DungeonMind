@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
@@ -47,28 +47,37 @@ def _header(
     return _publication_header(conn, space, rid, retired=False)
 
 
+_PUBLICATION_HEADER_SELECT = """
+    SELECT r.revision_id, r.parent_revision_id, r.created_at, r.graph_schema, r.schema_version,
+           r.graph_payload_sha256, r.record_fingerprint, r.revision_payload,
+           e.event_id, e.previous_revision_id,
+           e.occurred_at
+    FROM dungeonmind.knowledge_revisions r
+    JOIN dungeonmind.knowledge_head_events e
+      ON e.space_id=r.space_id AND e.target_revision_id=r.revision_id
+    JOIN dungeonmind.knowledge_heads h ON h.space_id=r.space_id
+    JOIN dungeonmind.knowledge_head_events tip
+      ON tip.space_id=h.space_id AND tip.target_revision_id=h.head_revision_id
+    WHERE tip.event_kind='publish' AND tip.event_id >= e.event_id
+      AND r.space_id=%s AND (r.retired_payload_sha256 IS NOT NULL)=%s
+      AND e.event_kind='publish'
+"""
+
+
 def _publication_header(
     conn: Connection[Any], space: str, rid: str, *, retired: bool
 ) -> tuple[KnowledgeRevision | RecordRevision, int]:
     """Select exactly one visibility state. Only retirement audits request retired links."""
     row = conn.execute(
-        """
-        SELECT r.parent_revision_id, r.created_at, r.graph_schema, r.schema_version,
-               r.graph_payload_sha256, r.record_fingerprint, r.revision_payload,
-               e.event_id, e.previous_revision_id,
-               e.occurred_at
-        FROM dungeonmind.knowledge_revisions r
-        JOIN dungeonmind.knowledge_head_events e
-          ON e.space_id=r.space_id AND e.target_revision_id=r.revision_id
-        JOIN dungeonmind.knowledge_heads h ON h.space_id=r.space_id
-        JOIN dungeonmind.knowledge_head_events tip
-          ON tip.space_id=h.space_id AND tip.target_revision_id=h.head_revision_id
-        WHERE tip.event_kind='publish' AND tip.event_id >= e.event_id
-          AND r.space_id=%s AND r.revision_id=%s AND (r.retired_payload_sha256 IS NOT NULL)=%s
-          AND e.event_kind='publish'
-        """,
-        (space, rid, retired),
+        _PUBLICATION_HEADER_SELECT + "AND r.revision_id=%s",
+        (space, retired, rid),
     ).fetchone()
+    return _decode_publication_header(row, space, rid)
+
+
+def _decode_publication_header(
+    row: dict[str, Any] | None, space: str, rid: str,
+) -> tuple[KnowledgeRevision | RecordRevision, int]:
     if row is None or row["parent_revision_id"] != row["previous_revision_id"]:
         raise PersistenceIntegrityError("missing or inconsistent record publication event")
     if row["schema_version"] == "dm_knowledge_revision_v1":
@@ -105,9 +114,7 @@ def _endpoints(
     *,
     current: dict[tuple[str, str], Any] | None = None,
 ) -> tuple[RecordVersions, RecordVersions]:
-    opened: dict[tuple[str, str], tuple[int | None, str]] = {}
-    closed: dict[tuple[str, str], tuple[int | None, str]] = {}
-    for row in conn.execute(
+    rows = conn.execute(
         """
         (SELECT true AS opening, kind, record_id, position_override, body, end_at
          FROM dungeonmind.knowledge_record_versions
@@ -118,7 +125,16 @@ def _endpoints(
          WHERE space_id=%s AND end_at=%s LIMIT %s)
         """,
         (space, step, opening + 1, space, step, closing + 1),
-    ):
+    )
+    return _decode_endpoints(rows, current=current)
+
+
+def _decode_endpoints(
+    rows: Iterable[dict[str, Any]], *, current: dict[tuple[str, str], Any] | None = None,
+) -> tuple[RecordVersions, RecordVersions]:
+    opened: RecordVersions = {}
+    closed: RecordVersions = {}
+    for row in rows:
         side = opened if row["opening"] else closed
         key = (row["kind"], row["record_id"])
         if key in side:
