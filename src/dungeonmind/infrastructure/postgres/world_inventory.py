@@ -31,13 +31,17 @@ def verify_world_inventory(database: PostgresDatabase) -> tuple[WorldGraphHead, 
         adoptions = {
             row["world_id"]: adoption_repository._return_receipt(row)
             for row in connection.execute(
-                sql.SQL(f"SELECT {_ADOPTION_SELECT} FROM {{}}.existing_world_adoptions").format(schema)
+                sql.SQL(
+                    f"SELECT {_ADOPTION_SELECT} FROM {{}}.existing_world_adoptions"
+                ).format(schema)
             )
         }
         initializations = {
             row["world_id"]: initialization_repository._return_receipt(row)
             for row in connection.execute(
-                sql.SQL(f"SELECT {_INIT_SELECT} FROM {{}}.reviewed_world_initializations").format(schema)
+                sql.SQL(
+                    f"SELECT {_INIT_SELECT} FROM {{}}.reviewed_world_initializations"
+                ).format(schema)
             )
         }
         for world_id in sorted(heads.keys() | adoptions.keys() | initializations.keys()):
@@ -59,7 +63,8 @@ def verify_world_inventory(database: PostgresDatabase) -> tuple[WorldGraphHead, 
             WHERE (world_id, revision_id) IN (
                 SELECT world_id, published_revision_id FROM {{schema}}.existing_world_adoptions
                 UNION
-                SELECT world_id, published_revision_id FROM {{schema}}.reviewed_world_initializations
+                SELECT world_id, published_revision_id
+                FROM {{schema}}.reviewed_world_initializations
             )
             """
         ).format(schema=schema)
@@ -70,7 +75,8 @@ def verify_world_inventory(database: PostgresDatabase) -> tuple[WorldGraphHead, 
                     receipt = adoptions.pop(world_id)
                     adoption_repository._verify_revision(receipt, row)
                 else:
-                    initialization_repository._verify_revision(initializations.pop(world_id), row)
+                    initialization = initializations.pop(world_id)
+                    initialization_repository._verify_revision(initialization, row)
         if adoptions or initializations:
             raise PersistenceIntegrityError("A World genesis receipt references a missing revision")
         return tuple(heads[world_id] for world_id in sorted(heads))
