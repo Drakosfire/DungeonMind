@@ -65,6 +65,10 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [earlier, later]
     services:
       postgres:
         image: pgvector/pgvector:0.8.6-pg16@sha256:a36250871de0833b8757561c72f2477ef1ddd1101afa4e617fb552e0de514c6b
@@ -85,6 +89,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Check out exact accepted WorldKeeper consumer pin
+        if: matrix.partition == 'earlier'
         uses: actions/checkout@v4
         with:
           repository: Drakosfire/WorldKeeper
@@ -103,9 +108,11 @@ jobs:
         run: uv sync --locked --extra postgres --extra api
 
       - name: Type check PostgreSQL adapters
+        if: matrix.partition == 'earlier'
         run: uv run pyright src/dungeonmind/infrastructure/postgres
 
       - name: Type check service host
+        if: matrix.partition == 'earlier'
         run: uv run pyright src/dungeonmind/service
 
       - name: Provision the isolated test cluster's trigger owner
@@ -121,9 +128,28 @@ jobs:
         run: uv run alembic upgrade 0053_direct_record_retirement
 
       - name: Integration tests
-        run: uv run pytest -m integration
+        env:
+          PARTITION: ${{ matrix.partition }}
+        run: |
+          set -euo pipefail
+          # Split the collected suite by whole files to keep their fixtures together.
+          # The cutoff divides the previous hosted run near its elapsed midpoint.
+          cutoff=tests/integration/test_postgres_record_profile.py
+          collected=$(uv run --locked --extra postgres --extra api pytest --collect-only -qm integration)
+          mapfile -t tests < <(
+            LC_ALL=C awk -v cutoff="$cutoff" -v partition="$PARTITION" '
+              /^tests\/[^:]+: [0-9]+$/ {
+                sub(/:$/, "", $1)
+                if ((partition == "earlier" && $1 <= cutoff) ||
+                    (partition == "later" && $1 > cutoff)) print $1
+              }
+            ' <<< "$collected"
+          )
+          test "${#tests[@]}" -gt 0
+          uv run --locked --extra postgres --extra api pytest -m integration "${tests[@]}"
 
       - name: Native source admission through actual WorldKeeper
+        if: matrix.partition == 'earlier'
         run: >-
           PYTHONPATH=src:.ci/worldkeeper/src
           uv run python scripts/verify_native_source_evidence_consumer.py
