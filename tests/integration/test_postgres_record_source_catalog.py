@@ -144,6 +144,65 @@ def test_selected_evidence_reads_only_requested_intervals(mixed, monkeypatch):
     assert selections == [[kept, future, kept], []]
 
 
+def test_revalidating_membership_decodes_only_the_selected_evidence(mixed, monkeypatch):
+    from dungeonmind.infrastructure.postgres import record_source_catalog
+
+    db, space, _, (source, unrelated, future) = mixed
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    pin = _pin(space, unrelated.publication_receipt.published_revision_id, _domain())
+    full = _active(repo, **pin)
+    first, second = (binding.evidence_ref_id for binding in source.bindings)
+    unrelated_ref = unrelated.bindings[0].evidence_ref_id
+    assert set(full.parsed.evidence_by_id) == {
+        first, second, *(binding.evidence_ref_id for binding in unrelated.bindings),
+    }
+    original = record_source_catalog._parse_evidence
+    decoded = []
+
+    def trace(evidence):
+        decoded.append(evidence.evidence_ref_id)
+        return original(evidence)
+
+    monkeypatch.setattr(record_source_catalog, "_parse_evidence", trace)
+    allowed = True
+
+    def authorize(conn, selected, revision):
+        return allowed and _allow(conn, selected, revision)
+
+    single = open_catalog(repo, authorize=authorize, evidence_ref_ids=(first,), **pin)
+    assert single is not None
+    assert decoded == [first]
+    assert read(single, first) == read(full, first)
+    assert read(single, second).status == "unavailable"
+    assert refresh(repository=repo, context=single).parsed is single.parsed
+
+    decoded.clear()
+    pair = open_catalog(
+        repo, authorize=authorize,
+        source_revision=(source.source_artifact_id, source.source_revision_id),
+        **pin,
+    )
+    assert pair is not None
+    assert set(decoded) == {first, second} and len(decoded) == 2
+    assert catalog(pair).sources == tuple(
+        item for item in catalog(full).sources
+        if item.source_artifact.source_artifact_id == source.source_artifact_id
+    )
+    assert read(pair, unrelated_ref).status == "unavailable"
+
+    decoded.clear()
+    absent = open_catalog(
+        repo, authorize=authorize,
+        source_revision=(future.source_artifact_id, future.source_revision_id),
+        **pin,
+    )
+    assert absent is not None and not absent.parsed.evidence_by_id
+    assert decoded == []
+    allowed = False
+    with pytest.raises(PermissionError, match="access denied"):
+        refresh(repository=repo, context=pair)
+
+
 def test_source_snapshot_is_stable_during_concurrent_withdrawal(mixed, monkeypatch):
     db, space, _, receipts = mixed
     repo = PostgresNativeSourceEvidenceRepository(db)
