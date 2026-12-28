@@ -10,6 +10,7 @@ from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionErr
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres import record_add as adapter
+from dungeonmind.infrastructure.postgres import record_append
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_vnext_native_source_evidence_extension import snapshot
@@ -110,7 +111,14 @@ def test_native_source_and_dependencies_share_one_verified_read(admitted, monkey
     previous = _read(db, command, entity_ids=endpoints, evidence_ref_ids={evidence})
     assert previous.dependencies.entity_ids == {"ent:alice"}
     connections = []
+    headers = []
     read_source = adapter._read_source
+    read_header = record_append._publication_header
+
+    def observe_header(conn, space, revision, *, retired):
+        if (space, revision) == (SPACE, rid):
+            headers.append(conn)
+        return read_header(conn, space, revision, retired=retired)
 
     def observe_source(conn, *args, **kwargs):
         connections.append(conn)
@@ -129,6 +137,7 @@ def test_native_source_and_dependencies_share_one_verified_read(admitted, monkey
         return connections == [conn]
 
     monkeypatch.setattr(adapter, "_read_source", observe_source)
+    monkeypatch.setattr(record_append, "_publication_header", observe_header)
     selected, verified = adapter.read_native_source_preparation(
         db,
         entity_ids=endpoints,
@@ -138,6 +147,7 @@ def test_native_source_and_dependencies_share_one_verified_read(admitted, monkey
     )
     assert selected == previous and verified == receipt
     assert len(connections) == 1
+    assert headers == connections
 
 
 def test_native_source_preparation_refuses_denial_stale_head_and_withdrawal(admitted):

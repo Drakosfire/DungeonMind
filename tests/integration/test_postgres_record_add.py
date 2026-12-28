@@ -13,6 +13,7 @@ from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres import record_add as adapter
+from dungeonmind.infrastructure.postgres import record_append
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.conftest import TRUNCATE_SQL
 from tests.integration.record_conversion import convert_fixture
@@ -156,7 +157,17 @@ def test_prepared_readback_checks_the_receipt_without_rebuilding_the_change(admi
 
     parent = receipt.publication_receipt.published_revision_id
     command = replace(make("person", parent), authorize=authorize)
+    headers = []
+    read_header = record_append._publication_header
+
+    def observe_header(conn, space, revision, *, retired):
+        if (space, revision) == (SPACE, parent):
+            headers.append(conn)
+        return read_header(conn, space, revision, retired=retired)
+
+    monkeypatch.setattr(record_append, "_publication_header", observe_header)
     intent, readback = command.prepare_with_readback(db)
+    assert len(headers) == 1
     command.dispatch(db, intent)
     saved = command.read(db, intent)
     assert saved is not None
@@ -170,8 +181,10 @@ def test_prepared_readback_checks_the_receipt_without_rebuilding_the_change(admi
         pytest.fail("readback rebuilt the change")
 
     monkeypatch.setattr(adapter, "plan_record_add", unexpected_plan)
+    headers.clear()
     result = readback()
     assert result is not None and result == saved
+    assert len(headers) == 1
     result.results.clear()
     assert readback() == saved
     allow = False
