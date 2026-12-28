@@ -191,6 +191,14 @@ def test_revalidating_membership_decodes_only_the_selected_evidence(mixed, monke
     assert read(pair, unrelated_ref).status == "unavailable"
 
     decoded.clear()
+    by_revision = open_catalog(
+        repo, authorize=authorize, source_revision=(None, source.source_revision_id), **pin,
+    )
+    assert by_revision is not None
+    assert set(decoded) == {first, second} and len(decoded) == 2
+    assert catalog(by_revision) == catalog(pair)
+
+    decoded.clear()
     absent = open_catalog(
         repo, authorize=authorize,
         source_revision=(future.source_artifact_id, future.source_revision_id),
