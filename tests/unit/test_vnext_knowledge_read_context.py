@@ -674,6 +674,21 @@ def test_independent_evidence_withdraws_only_the_failed_group_and_last_support(m
     assert catalogue.admitted_assertion_ids == ("asrt:independent", "asrt:manual")
     assert assertions[0].metadata.evidence_ref_ids == ("ev:b",)
     assert assertions[0].metadata.domain_metadata == ()
+    with monkeypatch.context() as patch:
+        def unexpected_catalogue_receipt(_):
+            pytest.fail("admitted rows should not encode a catalogue receipt")
+
+        patch.setattr(
+            "dungeonmind.application.vnext.entity_reads.canonical_sha256",
+            unexpected_catalogue_receipt,
+        )
+        rows = EntityReadService().list_entity_rows(visible)
+    assert rows.identity == catalogue.identity
+    assert rows.entities == catalogue.entities
+    assert rows.admitted_assertion_ids == catalogue.admitted_assertion_ids
+    assert rows.completeness == catalogue.completeness
+    assert rows.assertions == assertions
+    assert tuple(resolved) == rows.admitted_assertion_ids
     bulk = EntityReadService().list_entities_with_support(visible)
     assert bulk.assertions == assertions
     assert tuple(resolved) == catalogue.admitted_assertion_ids

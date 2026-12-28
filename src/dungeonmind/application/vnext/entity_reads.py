@@ -124,6 +124,17 @@ class EntityListResult:
 
 
 @dataclass(frozen=True, slots=True)
+class EntityListRows:
+    """Admitted catalogue rows for a consumer that owns its response format."""
+
+    identity: ParsedKnowledgeRevisionIdentity
+    entities: tuple[ParsedEntity, ...]
+    admitted_assertion_ids: tuple[str, ...]
+    completeness: EntityReadCompleteness
+    assertions: tuple[ParsedAssertion, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class EntityListWithSupportResult:
     """Authorized bulk graph membership and its reachable provenance."""
 
@@ -674,19 +685,24 @@ class EntityReadService:
 
     def list_entities(self, context: KnowledgeReadContext) -> EntityListResult:
         """Enumerate admitted presence once, without search, ranking or a result cap."""
-        listing, _, _ = self._list_entities(context)
-        return listing
+        rows, _ = self._list_entities(context)
+        return self._listing_result(context, rows)
 
     def list_entities_with_assertions(
         self, context: KnowledgeReadContext,
     ) -> tuple[EntityListResult, tuple[ParsedAssertion, ...]]:
         """Return the catalogue and its claims with the same admitted support."""
-        listing, _, assertions = self._list_entities(context, include_assertions=True)
-        return listing, assertions
+        rows = self.list_entity_rows(context)
+        return self._listing_result(context, rows), rows.assertions
+
+    def list_entity_rows(self, context: KnowledgeReadContext) -> EntityListRows:
+        """Return the admitted catalogue facts without encoding a catalogue receipt."""
+        rows, _ = self._list_entities(context, include_assertions=True)
+        return rows
 
     def _list_entities(
         self, context: KnowledgeReadContext, *, include_assertions: bool = False,
-    ) -> tuple[EntityListResult, KnowledgeProvenanceSnapshot, tuple[ParsedAssertion, ...]]:
+    ) -> tuple[EntityListRows, KnowledgeProvenanceSnapshot]:
         parsed = context.parsed
         admission, provenance = context.evaluate_candidates(tuple(parsed.assertions_by_id))
         independent_evidence = dict(admission.independent_evidence) if include_assertions else None
@@ -711,27 +727,39 @@ class EntityReadService:
                     f"admitted listing endpoint missing from revision: {entity_id}"
                 )
             entities.append(entity)
-        request_sha256 = canonical_sha256(context.request.model_dump(mode="json"))
-        completeness = EntityReadCompleteness(status="complete")
-        digest = canonical_sha256({
-            "space_id": parsed.space_id,
-            "revision_id": parsed.revision_id,
-            "graph_payload_sha256": parsed.graph_payload_sha256,
-            "domain_contract_ref": asdict(parsed.domain_contract_ref),
-            "semantic_profile_ref": asdict(parsed.semantic_profile_ref),
-            "request_sha256": request_sha256,
-            "entity_ids": [entity.entity_id for entity in entities],
-            "admitted_assertion_ids": list(admission.admitted_assertion_ids),
-            "completeness": completeness.status,
-        })
-        return EntityListResult(
+        return EntityListRows(
             identity=parsed.identity,
-            request_sha256=request_sha256,
             entities=tuple(entities),
             admitted_assertion_ids=admission.admitted_assertion_ids,
-            completeness=completeness,
+            completeness=EntityReadCompleteness(status="complete"),
+            assertions=tuple(assertions),
+        ), provenance
+
+    @staticmethod
+    def _listing_result(
+        context: KnowledgeReadContext, rows: EntityListRows,
+    ) -> EntityListResult:
+        identity = rows.identity
+        request_sha256 = canonical_sha256(context.request.model_dump(mode="json"))
+        digest = canonical_sha256({
+            "space_id": identity.space_id,
+            "revision_id": identity.revision_id,
+            "graph_payload_sha256": identity.graph_payload_sha256,
+            "domain_contract_ref": asdict(identity.domain_contract_ref),
+            "semantic_profile_ref": asdict(identity.semantic_profile_ref),
+            "request_sha256": request_sha256,
+            "entity_ids": [entity.entity_id for entity in rows.entities],
+            "admitted_assertion_ids": list(rows.admitted_assertion_ids),
+            "completeness": rows.completeness.status,
+        })
+        return EntityListResult(
+            identity=identity,
+            request_sha256=request_sha256,
+            entities=rows.entities,
+            admitted_assertion_ids=rows.admitted_assertion_ids,
+            completeness=rows.completeness,
             result_digest=digest,
-        ), provenance, tuple(assertions)
+        )
 
     def list_entities_with_aliases(
         self, context: KnowledgeReadContext
@@ -745,7 +773,9 @@ class EntityReadService:
         self, context: KnowledgeReadContext
     ) -> EntityListWithSupportResult:
         """Assemble authorized support without fetching another provenance snapshot."""
-        listing, provenance, assertions = self._list_entities(context, include_assertions=True)
+        rows, provenance = self._list_entities(context, include_assertions=True)
+        listing = self._listing_result(context, rows)
+        assertions = rows.assertions
         aliases, alias_provenance = self._listing_aliases(context, listing)
         evidence_ids = [
             ref for assertion in assertions for ref in assertion.metadata.evidence_ref_ids
