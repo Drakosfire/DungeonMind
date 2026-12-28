@@ -67,6 +67,7 @@ def connected(admitted, request):
         request=_projection(revision_id=parent),
         domain_policy=AlwaysAdmitPolicy("lab.always"),
         source_projection=lambda _, rows: [row[0] for row in rows],
+        visibility_witness_predicate="lab:title",
         authorize=lambda _, requested, scope: (
             requested == {existing} and scope.revision_id == parent
         ),
