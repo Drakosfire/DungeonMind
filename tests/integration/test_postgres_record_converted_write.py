@@ -280,3 +280,25 @@ def test_extension_rechecked_at_publication(isolated, change):
     with pytest.raises(PersistenceIntegrityError):
         command.dispatch(db, intent)
     assert repo.get_head(SPACE).head_revision_id == parent
+
+
+def test_only_continuous_identical_converted_passages_survive_position_rewrites():
+    from dungeonmind.infrastructure.postgres.record_converted_passage import _continuous_evidence
+
+    def row(start, end, text="original", key="a"):
+        return dict(record_id=key, start_at=start, end_at=end, body={"text": text})
+
+    first, middle, last = row(1, 3), row(3, 4), row(4, None)
+    other = row(1, 6, key="b")
+    assert _continuous_evidence([first, middle, last, other], 1, 5) == [last, other]
+    assert _continuous_evidence([first], 1, 2) == [first]
+    for invalid in (
+        [first, last],
+        [first, row(3, 4, "changed"), last],
+        [middle, last],
+        [first, middle],
+        [first, row(2, 4), last],
+        [first, middle, last, row(1, 5, key="b")],
+    ):
+        with pytest.raises(PersistenceIntegrityError):
+            _continuous_evidence(invalid, 1, 5)
