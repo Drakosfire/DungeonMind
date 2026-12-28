@@ -84,7 +84,11 @@ def _graph_at(
         if isinstance(header, RecordRevision):
             if header.migration_origin_ref is not None:
                 raise DeletionRefused("external_authority")
-            if header.closed:
+            # _check_links and _source_proofs authenticate every intact
+            # record change (including both sides of any vocabulary edit).
+            if header.closed and header.operation_ids != (
+                "vocabulary:v1:" + header.command_sha256,
+            ):
                 raise DeletionRefused("unsupported_dependency")
             return _record_graph(conn, header, step), True
         stored = _read_imported_revision(conn, space, rid)

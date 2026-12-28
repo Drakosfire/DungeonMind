@@ -32,7 +32,7 @@ def _audit_retired_add(conn: Connection[Any], child: RecordRevision, step: int) 
         """,
         (space, rid),
     ).fetchall()
-    if len(rows) != 1 or child.closed or not child.opened:
+    if len(rows) != 1 or not child.opened:
         raise PersistenceIntegrityError("expected one retired append publication")
     if conn.execute(
         """SELECT 1 FROM dungeonmind.knowledge_native_source_admissions
@@ -46,6 +46,12 @@ def _audit_retired_add(conn: Connection[Any], child: RecordRevision, step: int) 
     expected = _append_receipt(intent, child).model_dump(mode="json")
     if row.pop("record_fingerprint") != canonical_sha256(expected) or row != expected:
         raise PersistenceIntegrityError("retired publication receipt drift")
+
+    if child.closed:
+        from .record_vocabulary import _audit_retired_vocabulary
+
+        _audit_retired_vocabulary(conn, child, step, _append_receipt(intent, child))
+        return
 
     from .record_world_copy import _COMPLETE, _audit_copy_transition
 
