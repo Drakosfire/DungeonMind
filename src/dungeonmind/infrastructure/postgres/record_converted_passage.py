@@ -16,6 +16,7 @@ from ...contracts.vnext.native_source import (
     NativeSourceEvidenceExtensionReceiptV1,
 )
 from ...contracts.vnext.source import EvidenceRefV3
+from ...domain.canonical import canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_admission import RecordAdmissionSelection, RecordAdmissionUse
@@ -115,6 +116,34 @@ def _verified_passage(
     return _verified_passages(conn, pin, withdrawn_receipt=withdrawn_receipt)[pin.evidence_ref_id]
 
 
+def _continuous_evidence(
+    rows: list[dict[str, Any]], introduced: int, event: int
+) -> list[dict[str, Any]]:
+    """A converted snapshot can re-emit identical evidence at a new position.
+
+    Prove the entire interval. Equal endpoints alone would allow reintroduction
+    after withdrawal or an intervening substitution.
+    """
+    latest: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        key = row["record_id"]
+        prior = latest.get(key)
+        if (
+            row["start_at"] != (introduced if prior is None else prior["end_at"])
+            or row["start_at"] > event
+            or (row["end_at"] is not None and row["end_at"] <= row["start_at"])
+            or (
+                prior is not None
+                and canonical_sha256(prior["body"]) != canonical_sha256(row["body"])
+            )
+        ):
+            raise PersistenceIntegrityError("converted passage continuity lost")
+        latest[key] = row
+    if any(row["end_at"] is not None and row["end_at"] <= event for row in latest.values()):
+        raise PersistenceIntegrityError("converted passage no longer present at selection")
+    return list(latest.values())
+
+
 def _verified_passages(
     conn: Connection[Any],
     pin: RecordAdmissionSelection,
@@ -208,11 +237,12 @@ def _verified_passages(
         pin.evidence_ref_id
     }
     rows = conn.execute(
-        """SELECT record_id, body FROM dungeonmind.knowledge_record_versions
-           WHERE space_id=%s AND kind='evidence' AND record_id=ANY(%s) AND start_at=%s
-             AND (end_at IS NULL OR end_at>%s)""",
+        """SELECT record_id, start_at, end_at, body FROM dungeonmind.knowledge_record_versions
+           WHERE space_id=%s AND kind='evidence' AND record_id=ANY(%s)
+             AND start_at >= %s AND start_at <= %s ORDER BY record_id, start_at""",
         (space, sorted(keys), introduced, event),
     ).fetchall()
+    rows = _continuous_evidence(rows, introduced, event)
     if len(rows) != len(keys) or {row["record_id"] for row in rows} != keys:
         raise PersistenceIntegrityError("converted passage no longer present at selection")
 
