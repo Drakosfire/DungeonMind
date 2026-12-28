@@ -542,3 +542,5 @@ Admission becomes candidate-local.
 Provenance stays coherent and fresh.
 Domain meaning stays outside the Kernel.
 ```
+
+See the [searchable source lifecycle](../Contracts/CONTRACT-searchable-source-lifecycle.md) for the target coverage and reopening contract.
