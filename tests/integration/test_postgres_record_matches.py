@@ -241,3 +241,51 @@ def test_projected_facts_and_scope_witnesses(matches):
         ],
     )
     assert not withdrawn.scopes and not withdrawn.assertions
+
+
+def test_empty_selection_still_checks_contract(matches):
+    from dungeonmind.application.vnext.errors import KnowledgeReadContextIntegrityError
+
+    match, _, _, _ = matches
+    query = RecordFactQuery(
+        frozenset(), "lab:class", frozenset(), frozenset(), frozenset(), "lab:other"
+    )
+    with pytest.raises(KnowledgeReadContextIntegrityError, match="policy identity"):
+        read_visible_record_facts(
+            *match.args,
+            query=query,
+            request=match.keywords["request"],
+            domain_contract=match.keywords["domain_contract"],
+            semantic_profile=match.keywords["semantic_profile"],
+            domain_policy=AlwaysAdmitPolicy("other"),
+            source_projection=match.keywords["source_projection"],
+            authorize=lambda *_: True,
+        )
+
+
+def test_admission_evidence_is_projected_before_returning_facts(matches, monkeypatch):
+    from dungeonmind.application.vnext.read_context import KnowledgeReadContext
+
+    match, ids, _, _ = matches
+    original = KnowledgeReadContext.admit_candidates
+
+    def project(context, candidates):
+        result = original(context, candidates)
+        return replace(result, independent_evidence=((ids["first_title"], ("remaining",)),))
+
+    monkeypatch.setattr(KnowledgeReadContext, "admit_candidates", project)
+    query = RecordFactQuery(
+        frozenset({"lab:title"}), "lab:class", frozenset(), frozenset(), frozenset(), "lab:scope"
+    )
+    facts = read_visible_record_facts(
+        *match.args,
+        query=query,
+        request=match.keywords["request"],
+        domain_contract=match.keywords["domain_contract"],
+        semantic_profile=match.keywords["semantic_profile"],
+        domain_policy=match.keywords["domain_policy"],
+        source_projection=match.keywords["source_projection"],
+        authorize=lambda *_: True,
+    )
+    claim = next(a for a in facts.assertions if a.assertion_id == ids["first_title"])
+    assert claim.metadata.evidence_ref_ids == ("remaining",)

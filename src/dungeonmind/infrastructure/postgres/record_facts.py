@@ -73,8 +73,6 @@ def read_visible_record_facts(
         scopes: set[str] = set()
 
         def admit(rows: list[dict[str, Any]]) -> tuple[ParsedAssertion, ...]:
-            if not rows:
-                return ()
             admitted = _admit_rows(
                 conn,
                 head,
