@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from typing import Any
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any, cast
 
 from psycopg import Connection
+from pydantic import BaseModel
 
 from ...application.vnext.builder import DecodedKnowledgeContent
 from ...application.vnext.materialization import (
     _decode_native_graph_rows,
+    _NativeGraphRows,
+    _RowModel,
     encode_native_graph_payload,
 )
 from ...application.vnext.publication import _verified_snapshot_command_digest
@@ -95,14 +98,18 @@ def import_record_history(
         return report
 
 
+_SnapshotModelKey = tuple[str, str, str, int]
+
+
 class _SnapshotGraphRows:
-    """Reuse interval bodies for one World in a caller-owned stable read snapshot."""
+    """Reuse interval bodies and models for one World in a stable read snapshot."""
 
     def __init__(self, conn: Connection[Any], space_id: str) -> None:
         self._conn = conn
         self._space_id = space_id
         self._step: int | None = None
         self._bodies: dict[tuple[str, str, int], Any] = {}
+        self._models: dict[_SnapshotModelKey, BaseModel] = {}
 
     def rows(self, step: int) -> Iterator[dict[str, Any]]:
         # Let PostgreSQL preserve the historical order, including its collation.
@@ -133,6 +140,43 @@ class _SnapshotGraphRows:
         self._step = step
         self._bodies = bodies
 
+    def decoded(self, step: int, graph_schema: str) -> _NativeGraphRows:
+        payload: dict[str, list[tuple[_SnapshotModelKey, Any]]] = {kind: [] for kind in _KEYS}
+        for row in _identity_checked_rows(self.rows(step)):
+            kind = row["kind"]
+            key = graph_schema, kind, row["record_id"], row["start_at"]
+            payload[kind].append((key, row["body"]))
+
+        # Keep the models from the last decoded pin. Reading a raw anchor in
+        # between must not discard them. The schema and kind determine the
+        # model type, and the interval key identifies the body in this snapshot.
+        models: dict[_SnapshotModelKey, BaseModel] = {}
+
+        def validate(
+            model: type[_RowModel], items: list[tuple[_SnapshotModelKey, Any]],
+        ) -> list[_RowModel]:
+            result: list[_RowModel] = []
+            for key, body in items:
+                previous = self._models.get(key)
+                if previous is None:
+                    value = model.model_validate(body)
+                else:
+                    value = cast(_RowModel, previous)
+                models[key] = value
+                result.append(value)
+            return result
+
+        result = _decode_native_graph_rows(payload, graph_schema, validate_rows=validate)
+        self._models = models
+        return result
+
+
+def _identity_checked_rows(rows: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    for row in rows:
+        if row["body"][_KEYS[row["kind"]]] != row["record_id"]:
+            raise PersistenceIntegrityError("stored record identity mismatch")
+        yield row
+
 
 def _export_import(
     conn: Connection[Any], space_id: str, step: int, *, rows: _SnapshotGraphRows | None = None,
@@ -146,11 +190,8 @@ def _export_import(
         """,
         (space_id, step, step),
     )
-    for row in active:
-        kind, body = row["kind"], row["body"]
-        if body[_KEYS[kind]] != row["record_id"]:
-            raise PersistenceIntegrityError("stored record identity mismatch")
-        graph[kind].append(body)
+    for row in _identity_checked_rows(active):
+        graph[row["kind"]].append(row["body"])
     return graph
 
 
@@ -162,9 +203,12 @@ def _record_graph(
     """Use native order and defaults for a record append or its deletion checkpoint."""
     # An original snapshot may have order overrides or omitted model defaults.
     # Its child follows the same native encoder as a snapshot publication.
-    entities, assertions, aliases, evidence = _decode_native_graph_rows(
-        _export_import(conn, target.space_id, step, rows=rows), target.graph_schema,
-    )
+    if rows is not None:
+        entities, assertions, aliases, evidence = rows.decoded(step, target.graph_schema)
+    else:
+        entities, assertions, aliases, evidence = _decode_native_graph_rows(
+            _export_import(conn, target.space_id, step), target.graph_schema,
+        )
     entity_rows = {row.entity_id: row for row in entities}
     assertion_rows = {row.assertion_id: row for row in assertions}
     alias_rows = {row.alias_id: row for row in aliases}
