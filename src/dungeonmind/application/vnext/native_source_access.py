@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
+from math import fsum
 from threading import Lock
 from typing import Any, Generic, TypeVar, cast
 
@@ -818,6 +820,28 @@ def _verified_native_span_text(
         return source.span_bytes.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         raise NativeTextSourceAccessIntegrityError("span is not valid UTF-8") from exc
+
+
+def rank_native_span_matches(
+    matches: Sequence[NativeTextSpanMatch],
+) -> tuple[NativeTextSpanMatch, ...]:
+    """Order already authorized hits from one search scope without opening text.
+
+    Count each term once per source revision, regardless of passage overlap.
+    Distinct term count remains primary. Prefer rarer terms on ties, then
+    preserve input order. This does not authorize reading any returned pin.
+    """
+    sources: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for match in matches:
+        key = (match.pin.source_artifact_id, match.pin.source_revision_id)
+        for term in match.matched_terms:
+            sources[term].add(key)
+
+    def order(match: NativeTextSpanMatch) -> tuple[int, float]:
+        weight = fsum(1 / len(sources[term]) for term in match.matched_terms)
+        return -len(match.matched_terms), -weight
+
+    return tuple(sorted(matches, key=order))
 
 
 def search_admitted_native_spans(

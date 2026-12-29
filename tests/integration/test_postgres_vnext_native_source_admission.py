@@ -22,6 +22,7 @@ from dungeonmind.application.vnext.native_source_access import (
     open_admitted_native_text,
     open_admitted_native_text_batch,
     open_native_text_source_access_context,
+    rank_native_span_matches,
     refresh_native_text_source_access_context,
     refresh_native_text_source_access_scope,
     search_admitted_native_spans,
@@ -336,6 +337,58 @@ def test_open_ordered_native_evidence_spans_batches_only_authorized_ranges(
     fresh = refresh_native_text_source_access_context(repository=repository, context=context)
     reopened = open_admitted_native_evidence_spans(fresh, compare_ids)
     assert reopened.passages == (None, picked[1], picked[2])
+
+
+def test_span_search_breaks_ties_by_authorized_source_frequency(pg):
+    repository = _repository(pg)
+    label = "test.visibility:gm"
+    domain, profile, genesis = _init(repository, visibility_labels=[label])
+    parent = genesis.published_revision_id
+    refs = []
+    for index, lines in enumerate((
+        ("Session 29", "Brin told the group", "Brin met the group"),
+        ("Session 1",),
+    )):
+        body = "\n".join(lines) + "\nUnrelated private context.\n"
+        request = _request(
+            space_id=genesis.space_id, parent_revision_id=parent, body=body,
+            admission_id=f"admit:rank-{index}",
+            visibility=LabelsAnyVisibility(kind="labels_any", labels=[label]) if index else None,
+        )
+        spans = []
+        for n, line in enumerate(lines):
+            raw = line.encode()
+            start = body.encode().index(raw)
+            spans.append(NativeTextEvidenceSpanRequestV1(
+                client_ref=f"line-{n}", evidence_role="support",
+                start_byte=start, end_byte=start + len(raw),
+                expected_slice_sha256=sha256(raw).hexdigest(),
+            ))
+        receipt = publish_native_text_source_evidence(
+            repository=repository, domain_contract=domain, semantic_profile=profile,
+            request=request.model_copy(update={"spans": spans}),
+        )
+        parent = receipt.published_revision_id
+        refs.extend(binding.evidence_ref_id for binding in receipt.bindings)
+
+    def ranked(labels):
+        access = open_native_text_source_access_context(
+            repository=repository, space_id=genesis.space_id, revision_id=parent,
+            domain_contract=domain, audience_labels=labels,
+        )
+        result = search_admitted_native_spans(
+            access, refs, ("session", "29", "brin", "group"),
+        )
+        # The original search contract still breaks ties in caller order.
+        assert result.matches[0].pin.evidence_ref_id == refs[0]
+        ordered = rank_native_span_matches(result.matches)
+        assert set(ordered) == set(result.matches)
+        return [match.pin.evidence_ref_id for match in ordered]
+
+    # A hidden occurrence cannot affect order. Repeated mentions within a
+    # single revision do not make the character less distinctive.
+    assert ranked([]) == refs[:3]
+    assert ranked([label]) == [refs[1], refs[2], refs[0], refs[3]]
 
 
 def test_native_span_search_nominates_source_only_witnesses_without_opening_bodies(
