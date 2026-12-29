@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, NoReturn, Protocol, TypeVar
@@ -281,19 +281,24 @@ def materialize_governed_revision(
     )
 
 
+def _normalize_graph_model(model: BaseModel) -> dict[str, Any]:
+    return model.model_dump(mode="json")
+
+
 def encode_native_graph_payload(
     *,
     entities: Mapping[str, Entity],
     assertions: Mapping[str, Assertion | AssertionV2],
     aliases: Mapping[str, IdentityAlias | IdentityAliasV2],
     evidence: Mapping[str, EvidenceRefV3],
+    _normalize: Callable[[BaseModel], dict[str, Any]] = _normalize_graph_model,
 ) -> dict[str, Any]:
     """Deterministic native-vNext graph payload from contract primitives."""
     return {
-        "entities": [entities[key].model_dump(mode="json") for key in sorted(entities)],
-        "assertions": [assertions[key].model_dump(mode="json") for key in sorted(assertions)],
-        "aliases": [aliases[key].model_dump(mode="json") for key in sorted(aliases)],
-        "evidence": [evidence[key].model_dump(mode="json") for key in sorted(evidence)],
+        "entities": [_normalize(entities[key]) for key in sorted(entities)],
+        "assertions": [_normalize(assertions[key]) for key in sorted(assertions)],
+        "aliases": [_normalize(aliases[key]) for key in sorted(aliases)],
+        "evidence": [_normalize(evidence[key]) for key in sorted(evidence)],
     }
 
 
