@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
+from heapq import merge
 from typing import Any, cast
 
 from psycopg import Connection
@@ -102,6 +103,11 @@ def import_record_history(
 _SnapshotModelKey = tuple[str, str, str, int]
 
 
+def _interval_order(row: dict[str, Any]) -> tuple[str, bool, int, str]:
+    position = row["position_override"]
+    return row["kind"], position is None, position or 0, row["record_id"]
+
+
 class _SnapshotGraphRows:
     """Reuse interval bodies, models and their normalized rows in a stable snapshot."""
 
@@ -112,7 +118,10 @@ class _SnapshotGraphRows:
         self._space_id = space_id
         self.target_step = target_step
         self._step: int | None = None
-        self._bodies: dict[tuple[str, str, int], Any] = {}
+        self._active_rows: list[dict[str, Any]] = []
+        # PostgreSQL's C collation on kind and record_id sorts UTF-8 bytes,
+        # which have the same order as their Python code points.
+        self._merge_intervals = conn.info.parameter_status("server_encoding") == "UTF8"
         self._verified_openings: dict[tuple[str, str, int], Any] = {}
         self._verified_steps: set[int] = set()
         self._models: dict[_SnapshotModelKey, BaseModel] = {}
@@ -130,42 +139,52 @@ class _SnapshotGraphRows:
                 self._verified_steps.add(step)
 
     def rows(self, step: int) -> Iterator[dict[str, Any]]:
-        # Let PostgreSQL preserve the historical order, including its collation.
-        # An interval active at both pins has the same body in this snapshot.
-        bodies: dict[tuple[str, str, int], Any] = {}
+        previous = self._step
+        if step == previous:
+            return iter(self._active_rows)
+
+        retained: Iterable[dict[str, Any]] = ()
+        end_range = "(end_at IS NULL OR end_at > %(step)s)"
+        opening_delta = ""
+        if previous is not None and self._merge_intervals:
+            retained = (
+                row for row in self._active_rows
+                if row["start_at"] <= step and (row["end_at"] is None or row["end_at"] > step)
+            )
+            # Bound entering rows by the existing opening or closing index.
+            if step > previous:
+                opening_delta = "AND start_at > %(previous)s"
+            else:
+                end_range = "end_at > %(step)s AND end_at <= %(previous)s"
+
         verified_steps = list(self._verified_steps) if step == self.target_step else []
-        for row in self._conn.execute(
-            """
-            SELECT kind, record_id, start_at,
-                   CASE WHEN (start_at <= %(previous)s::bigint
-                              AND (end_at IS NULL OR end_at > %(previous)s::bigint))
-                              OR start_at = ANY(%(verified_steps)s::bigint[])
+        entering = self._conn.execute(
+            f"""
+            SELECT kind, record_id, start_at, end_at, position_override,
+                   CASE WHEN start_at = ANY(%(verified_steps)s::bigint[])
                         THEN NULL ELSE body END AS body
             FROM dungeonmind.knowledge_record_versions
             WHERE space_id=%(space)s AND start_at <= %(step)s
-                AND (end_at IS NULL OR end_at > %(step)s)
+                AND {end_range} {opening_delta}
             ORDER BY kind, position_override, record_id
             """,
-            {"space": self._space_id, "step": step, "previous": self._step,
+            {"space": self._space_id, "step": step, "previous": previous,
              "verified_steps": verified_steps},
-        ):
-            key = row["kind"], row["record_id"], row["start_at"]
-            body = row["body"]
-            if body is None:
+        )
+        active = list(merge(retained, entering, key=_interval_order))
+        for row in active:
+            if row["body"] is None:
+                key = row["kind"], row["record_id"], row["start_at"]
                 try:
-                    if key in self._bodies:
-                        body = self._bodies[key]
-                    else:
-                        body = self._verified_openings[key]
+                    row["body"] = self._verified_openings[key]
                 except KeyError as exc:
                     raise PersistenceIntegrityError("missing record interval body") from exc
-            bodies[key] = row["body"] = body
-            yield row
         self._step = step
-        self._bodies = bodies
+        self._active_rows = active
         if step == self.target_step:
             self._verified_openings.clear()
             self._verified_steps.clear()
+        return iter(active)
 
     def decoded(self, step: int, graph_schema: str) -> _NativeGraphRows:
         payload: dict[str, list[tuple[_SnapshotModelKey, Any]]] = {kind: [] for kind in _KEYS}
