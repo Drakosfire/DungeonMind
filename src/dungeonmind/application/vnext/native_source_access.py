@@ -822,7 +822,9 @@ def _verified_native_span_text(
         raise NativeTextSourceAccessIntegrityError("span is not valid UTF-8") from exc
 
 
-def rank_native_span_matches(matches: Sequence[NativeTextSpanMatch]) -> tuple[NativeTextSpanMatch, ...]:
+def rank_native_span_matches(
+    matches: Sequence[NativeTextSpanMatch],
+) -> tuple[NativeTextSpanMatch, ...]:
     """Order already authorized hits from one search scope without opening text.
 
     Count each term once per source revision, regardless of passage overlap.
