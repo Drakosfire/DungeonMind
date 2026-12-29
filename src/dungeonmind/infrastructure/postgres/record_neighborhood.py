@@ -14,6 +14,7 @@ from dungeonmind.application.vnext.admission import (
     ClaimModeFilterPolicy,
     DomainAdmissionPolicy,
     ExcludeByAssertionIdPolicy,
+    project_assertion_evidence,
 )
 from dungeonmind.application.vnext.builder import (
     NATIVE_AUDIENCE_GRAPH_SCHEMA,
@@ -271,7 +272,11 @@ def _admit_rows(
         source_reader=view,
     )
     admitted = context.admit_candidates(tuple(facts.assertions))
-    return tuple(facts.assertions[key] for key in admitted.admitted_assertion_ids)
+    evidence = dict(admitted.independent_evidence)
+    return tuple(
+        project_assertion_evidence(facts.assertions[key], evidence)
+        for key in admitted.admitted_assertion_ids
+    )
 
 
 @dataclass(frozen=True, slots=True)
