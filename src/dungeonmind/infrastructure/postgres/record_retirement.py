@@ -74,9 +74,9 @@ def _graph_at(
             _audit_retired_add(conn, header, step)
             graph = _record_graph(conn, header, step)
         else:
-            graph, _ = _v1_graph(
+            graph = _v1_graph(
                 conn, space, rid, step, retired=True, operations=header.operation_ids
-            )
+            ).payload
         if canonical_sha256(graph) != retired[rid]:
             raise PersistenceIntegrityError("retired record residual drift")
     else:
