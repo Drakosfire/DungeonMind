@@ -251,8 +251,7 @@ def read_retained_record_metadata_if_active(
     Only a retained snapshot delegates to the snapshot reader. The source
     epoch is current. This grants neither fact access nor permission to write.
     """
-    with database.transaction() as conn:
-        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    with database._retained_record_snapshot() as conn:
         if authorize(conn, space_id, revision_id) is not True:
             raise PermissionError("retained record metadata access denied")
         selected = _retained_metadata(conn, space_id, revision_id)
