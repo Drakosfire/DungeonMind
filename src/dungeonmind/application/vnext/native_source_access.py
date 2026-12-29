@@ -43,9 +43,9 @@ from .admission import _contract_visibility_visible
 from .builder import (
     NATIVE_AUDIENCE_GRAPH_SCHEMA,
     _build_graph_overview,
-    _build_graph_overview_from_records,
     _build_parsed_knowledge_revision_from_records,
     _decode_graph_records,
+    _freeze_graph_overview,
     _parsed_identity,
     build_parsed_knowledge_revision,
 )
@@ -409,10 +409,9 @@ def open_native_graph_overview_context(
 
     def load() -> ParsedGraphOverview:
         if isinstance(stored, RecordGraphRead):
-            identity, entities, assertions, aliases, evidence = _record_parts(stored)
-            return _build_graph_overview_from_records(
-                identity, entities=entities, assertions=assertions,
-                aliases=aliases, evidence=evidence,
+            identity, entities, assertions, _, evidence = _record_parts(stored)
+            return _freeze_graph_overview(
+                identity, entities=entities, assertions=assertions, evidence=evidence,
             )
         if load_rows is not None:
             parsed = _parse_verified_overview_rows(stored, load_rows())

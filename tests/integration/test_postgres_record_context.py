@@ -125,12 +125,16 @@ def test_full_and_overview_keep_record_pin_and_export_hash(admitted, prefer_rows
     def no_second_decode(*args, **kwargs):
         pytest.fail("decoded a record-backed graph after PostgreSQL already validated its models")
 
+    def no_second_validation(*args, **kwargs):
+        pytest.fail("overview revalidated records after Graph decoding checked their references")
+
     monkeypatch.setattr(repo, "get_native_read_artifact", no_snapshot)
     monkeypatch.setattr(native_source_access, "decode_native_graph_payload", no_second_decode)
     child = full()
     assert child.parsed.aliases_by_id == oracle.aliases_by_id
     with monkeypatch.context() as guard:
         guard.setattr(builder, "_frozen_dense_index", no_snapshot)
+        guard.setattr(builder, "_validated_records", no_second_validation)
         current = overview()
     assert current.parsed.identity == child.parsed.identity
     for view in (child, current):

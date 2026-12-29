@@ -310,11 +310,11 @@ def _parse_assertion_rows(
 def _build_graph_overview(
     revision: KnowledgeRevision, decoded_content: DecodedKnowledgeContent,
 ) -> ParsedGraphOverview:
-    identity, entities, assertions, aliases, evidence = _decode_records(
+    identity, entities, assertions, _, evidence = _decode_records(
         revision, decoded_content=decoded_content,
     )
-    return _build_graph_overview_from_records(
-        identity, entities=entities, assertions=assertions, aliases=aliases, evidence=evidence,
+    return _freeze_graph_overview(
+        identity, entities=entities, assertions=assertions, evidence=evidence,
     )
 
 
@@ -466,6 +466,19 @@ def _build_graph_overview_from_records(
     entities, assertions, _, evidence = _validated_records(
         entities=entities, assertions=assertions, aliases=aliases, evidence=evidence,
     )
+    return _freeze_graph_overview(
+        identity, entities=entities, assertions=assertions, evidence=evidence,
+    )
+
+
+def _freeze_graph_overview(
+    identity: ParsedKnowledgeRevisionIdentity,
+    *,
+    entities: Mapping[str, ParsedEntity],
+    assertions: Mapping[str, ParsedAssertion],
+    evidence: Mapping[str, ParsedEvidenceRef],
+) -> ParsedGraphOverview:
+    """Freeze maps whose identities and references have already been checked."""
     return ParsedGraphOverview(
         identity=identity, entities_by_id=FrozenDict(entities),
         assertions_by_id=FrozenDict(assertions), evidence_by_id=FrozenDict(evidence),
