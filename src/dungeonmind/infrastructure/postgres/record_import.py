@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
 from heapq import merge
+from operator import itemgetter
 from typing import Any, cast
 
 from psycopg import Connection
@@ -373,7 +374,17 @@ def _v1_graph(
         raise PersistenceIntegrityError("invalid checkpoint parent position")
     if not checkpoint:
         receipt = _profile_link(conn, parent, child, step)
-        graph = _record_graph(conn, child, step, rows=rows)
+        graph: dict[str, Any] | None = None
+        if rows is not None and not retired:
+            # The profile's recorded digest can prove the exact native graph
+            # bytes directly. Older interval bodies can still need defaults.
+            candidate = _export_import(conn, space, step, rows=rows)
+            for kind, records in candidate.items():
+                records.sort(key=itemgetter(_KEYS[kind]))
+            if sha256_text(canonical_json(candidate)) == child.graph_payload_sha256:
+                graph = candidate
+        if graph is None:
+            graph = _record_graph(conn, child, step, rows=rows)
         if not retired:
             from .record_export import _verify_suffix
 
