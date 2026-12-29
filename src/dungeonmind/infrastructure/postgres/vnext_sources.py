@@ -672,10 +672,26 @@ def _read_native_receipt(
     return None if record is None else record["receipt"]
 
 
+NativeSourceReadItem = tuple[SourceArtifactV3, SourceRevisionV2, NativeTextSourceOriginV1 | None]
 NativeSourceReadProjection = Callable[
-    [str, Sequence[tuple[SourceArtifactV3, SourceRevisionV2, NativeTextSourceOriginV1 | None]]],
-    Sequence[SourceArtifactV3],
+    [str, Sequence[NativeSourceReadItem]], Sequence[SourceArtifactV3],
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceLocalReadProjection:
+    """A host policy whose decision for each source is independent of its batch.
+
+    Retained search may evaluate only a subset of the candidate sources. The
+    caller must check current access and source authority before releasing results.
+    """
+
+    project: NativeSourceReadProjection
+
+    def __call__(
+        self, space_id: str, sources: Sequence[NativeSourceReadItem]
+    ) -> Sequence[SourceArtifactV3]:
+        return self.project(space_id, sources)
 
 
 class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository):

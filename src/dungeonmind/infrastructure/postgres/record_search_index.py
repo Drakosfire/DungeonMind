@@ -52,6 +52,27 @@ def _terms(body: dict[str, Any] | ParsedAssertion) -> set[str]:
     return terms
 
 
+def _search_terms(normalized: str) -> set[str]:
+    return {"p" + normalized, "t" + normalized} | {
+        "w" + token for token in tokenize_search_text(normalized)
+    }
+
+
+def _match_candidate_rows(
+    rows: list[dict[str, Any]], terms: set[str],
+) -> tuple[list[dict[str, Any]], dict[str, tuple[str, ...]]]:
+    candidates: list[dict[str, Any]] = []
+    matches: dict[str, list[str]] = {}
+    for row in rows:
+        row_terms = _terms(row["body"])
+        if terms.isdisjoint(row_terms):
+            continue
+        candidates.append(row)
+        for term in row_terms:
+            matches.setdefault(term, []).append(row["record_id"])
+    return candidates, {term: tuple(sorted(ids)) for term, ids in matches.items()}
+
+
 def _search_candidates(
     conn: Connection[Any],
     space: str,
@@ -61,8 +82,7 @@ def _search_candidates(
     assertion_cache: _AssertionRowCache | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, tuple[str, ...]]]:
     """Return exact candidates and their lookup terms. A match grants no access."""
-    terms = {"p" + normalized, "t" + normalized}
-    terms.update("w" + token for token in tokenize_search_text(normalized))
+    terms = _search_terms(normalized)
     params = dict(space=space, event=event)
     policy = conn.execute("SELECT dungeonmind.record_search_policy() AS policy").fetchone()
     wire = assertion_cache is not None
@@ -82,15 +102,7 @@ def _search_candidates(
             + " AND kind='assertions'",
             params,
         )
-    candidates: list[dict[str, Any]] = []
-    matches: dict[str, list[str]] = {}
-    for row in rows:
-        row_terms = _terms(row["body"])
-        if terms.isdisjoint(row_terms):
-            continue
-        candidates.append(row)
-        for term in row_terms:
-            matches.setdefault(term, []).append(row["record_id"])
+    candidates, matches = _match_candidate_rows(rows, terms)
     if not indexed and assertion_cache is not None:
         assertion_cache.load(candidates)
-    return candidates, {term: tuple(sorted(ids)) for term, ids in matches.items()}
+    return candidates, matches

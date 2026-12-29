@@ -19,6 +19,7 @@ from dungeonmind.infrastructure.postgres import (
 from dungeonmind.infrastructure.postgres._selective_fact_cache import SelectiveFactCache
 from dungeonmind.infrastructure.postgres.record_assertion import RecordAssertionProjection
 from dungeonmind.infrastructure.postgres.record_search import read_record_search_if_active
+from dungeonmind.infrastructure.postgres.vnext_sources import SourceLocalReadProjection
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_export import _publish
@@ -33,7 +34,8 @@ pytestmark = pytest.mark.integration
 
 
 def _compare(
-    db, rid, queries, monkeypatch, *, limit=20, excluded=(), descriptors=None, cache=None, **scope
+    db, rid, queries, monkeypatch, *, limit=20, excluded=(), descriptors=None, cache=None,
+    source_local=False, **scope
 ):
     domain, profile = descriptors or _lab_descriptors()
     policy = (
@@ -64,6 +66,10 @@ def _compare(
             assert "record_id=" in sql or "record_search_keys" in sql
         return execute(conn, sql, *args, **kwargs)
 
+    def project_sources(_, rows):
+        return [row[0] for row in rows]
+
+    sources = SourceLocalReadProjection(project_sources) if source_local else project_sources
     results = {}
     for query in queries:
         expected = SearchReadService().search_entities(context, query, limit=limit)
@@ -79,7 +85,7 @@ def _compare(
                 (s, r, q, n) == (SPACE, rid, expected_query, limit)
             ),
             project=lambda pin: RecordAssertionProjection(projection, domain, profile, policy),
-            source_projection=lambda _, rows: [row[0] for row in rows],
+            source_projection=sources,
         )
         with monkeypatch.context() as guard:
             guard.setattr(Cursor, "execute", observe)
@@ -90,7 +96,8 @@ def _compare(
     return results
 
 
-def test_search_before_link_and_after_withdrawal(admitted, edge, monkeypatch):
+@pytest.mark.parametrize("source_local", [False, True])
+def test_search_before_link_and_after_withdrawal(admitted, edge, monkeypatch, source_local):
     db, receipt, make = admitted
     _, _, read, undo = edge
     key = read.keywords["selection"]
@@ -112,13 +119,16 @@ def test_search_before_link_and_after_withdrawal(admitted, edge, monkeypatch):
         " " + key.source_id + " ",
     ]
     cache = SelectiveFactCache()
-    results = _compare(db, rid, queries, monkeypatch, cache=cache)
-    assert _compare(db, rid, queries, monkeypatch, cache=cache) == results
+    replay = partial(
+        _compare, db, rid, queries, monkeypatch, cache=cache, source_local=source_local,
+    )
+    results = replay()
+    assert replay() == results
     assert results["Scout"].hits and results["lab:reports_to"].hits
     assert "exact_id" in results[key.source_id].hits[0].match_kinds
     assert not _compare(db, rid, ["Scout"], monkeypatch, limit=0)["Scout"].hits
     undo()
-    after = _compare(db, rid, queries, monkeypatch, cache=cache)
+    after = replay()
     assert not after["lab:reports_to"].hits and after["Scout"].hits
 
 
@@ -160,6 +170,39 @@ def test_warm_search_skips_assertion_json_decoding(admitted, monkeypatch):
     assert decoded == 1
     assert _compare(*args, cache=cache) == expected
     assert decoded == 1
+
+
+def test_source_local_rank_bound_loads_only_needed_bodies_and_falls_back(admitted, monkeypatch):
+    from dungeonmind.infrastructure.postgres import record_search
+
+    db, receipt, make = admitted
+    rid = receipt.publication_receipt.published_revision_id
+    for i in range(12):
+        rid = _publish(db, make(f"person-{i}", rid)).published_revision_id
+    full = _compare(db, rid, ["Scout"], monkeypatch)["Scout"]
+    assert len(full.hits) == 12
+
+    batches = []
+    facts = record_search._candidate_facts
+
+    def observe(conn, head, rows, **options):
+        batches.append(len(rows))
+        return facts(conn, head, rows, **options)
+
+    monkeypatch.setattr(record_search, "_candidate_facts", observe)
+    read = partial(_compare, db, rid, ["Scout"], monkeypatch, limit=1)
+    assert read(source_local=True)["Scout"].hits == full.hits[:1]
+    assert batches == [9]
+    batches.clear()
+    assert read()["Scout"].hits == full.hits[:1]
+    assert batches == [12]
+
+    batches.clear()
+    excluded = tuple(
+        witness.assertion_id for hit in full.hits[:9] for witness in hit.admitted_match_assertions
+    )
+    assert read(source_local=True, excluded=excluded)["Scout"].hits == full.hits[9:10]
+    assert batches == [9, 12]
 
 
 def test_admission_before_limit(admitted, monkeypatch):
