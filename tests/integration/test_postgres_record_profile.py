@@ -69,7 +69,10 @@ def test_converted_preserves_unsorted_parent_and_replay(converted):
     assert _apply(db, rid) == receipt
 
 
-def test_append_profile_and_followup_admission_preserve_pins(admitted, monkeypatch):
+@pytest.mark.parametrize("matching_profile_rows", [True, False])
+def test_append_profile_and_followup_admission_preserve_pins(
+    admitted, monkeypatch, matching_profile_rows,
+):
     db, _, _ = admitted
     _, rid, _ = _person(admitted)
     before = _rows(db)
@@ -140,7 +143,26 @@ def test_append_profile_and_followup_admission_preserve_pins(admitted, monkeypat
     def unexpected_decode(_stored):
         pytest.fail("export decoded an already verified canonical Graph")
 
+    expected_work = [(8, 8)] if matching_profile_rows else [(7, 7), (8, 1)]
+    expected_metadata = [1] if matching_profile_rows else [1, 0]
+    read_raw = record_import._export_import
+    with db.transaction() as conn:
+        profile_step = conn.execute(
+            "SELECT event_id FROM dungeonmind.knowledge_head_events WHERE target_revision_id=%s",
+            (child,),
+        ).fetchone()["event_id"]
+
+    def noncanonical_profile_rows(conn, space, step, *, rows=None):
+        graph = read_raw(conn, space, step, rows=rows)
+        if rows is not None and step == profile_step:
+            # Simulate an older row projection that does not already encode the
+            # exact canonical profile. The stable snapshot still owns fallback.
+            graph["entities"] = graph["entities"][1:]
+        return graph
+
     with monkeypatch.context() as export:
+        if not matching_profile_rows:
+            export.setattr(record_import, "_export_import", noncanonical_profile_rows)
         export.setattr(StoredKnowledgeRevision, "graph_payload", property(unexpected_decode))
         export.setattr(Connection, "execute", observe_interval_bodies)
         export.setattr(record_import._SnapshotGraphRows, "decoded", observe_model_validation)
@@ -150,18 +172,18 @@ def test_append_profile_and_followup_admission_preserve_pins(admitted, monkeypat
         assert profile[0] == profile[1] > 0
         assert ancestor == (0, 0)
         assert head[0] == head[1] + 1 < 8
-        assert validated == [(7, 7), (8, 1)]
-        assert normalized == [(7, 7), (8, 1)]
-        assert reused_metadata == [1, 0]
+        assert validated == expected_work
+        assert normalized == expected_work
+        assert reused_metadata == expected_metadata
         transferred.clear()
         validated.clear()
         reused_metadata.clear()
         normalized.clear()
         assert _export(db, newer) == verified._payload_json.encode()
         assert transferred == [profile, ancestor, head]
-        assert validated == [(7, 7), (8, 1)]
-        assert normalized == [(7, 7), (8, 1)]
-        assert reused_metadata == [1, 0]
+        assert validated == expected_work
+        assert normalized == expected_work
+        assert reused_metadata == expected_metadata
 
         # The latest source append opens one interval. Its verified body must
         # not be fetched a second time when reading the current Graph.
