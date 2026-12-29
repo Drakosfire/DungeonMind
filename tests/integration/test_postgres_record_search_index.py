@@ -66,11 +66,18 @@ def test_exact_candidates_by_event_and_rebuild(rows, monkeypatch):
         conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
 
         def ids(query, at=event, space=SPACE):
-            return sorted(r["record_id"] for r in search._search_candidates(conn, space, at, query))
+            candidates, _ = search._search_candidates(conn, space, at, query)
+            return sorted(row["record_id"] for row in candidates)
 
         def verify():
             assert ids("strasse", first) == ["c"]
             assert ids("strasse") == ["b", "e"]
+            _, lookup = search._search_candidates(conn, SPACE, event, "strasse")
+            assert lookup == {
+                "wstrasse": ("b", "e"),
+                "p" + NAME: ("b",),
+                "p" + NAME.upper(): ("e",),
+            }
             assert ids("stra") == ["a"]
             assert ids("new or missing") == ["c"]
             assert ids("lab:title") == ["title"]

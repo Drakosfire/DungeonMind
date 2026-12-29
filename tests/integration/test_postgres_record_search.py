@@ -12,7 +12,10 @@ from dungeonmind.application.vnext.native_source_access import (
 )
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.application.vnext.search import SearchReadService
-from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import (
+    PostgresNativeSourceEvidenceRepository,
+    record_search_index,
+)
 from dungeonmind.infrastructure.postgres._selective_fact_cache import SelectiveFactCache
 from dungeonmind.infrastructure.postgres.record_assertion import RecordAssertionProjection
 from dungeonmind.infrastructure.postgres.record_search import read_record_search_if_active
@@ -117,6 +120,22 @@ def test_search_before_link_and_after_withdrawal(admitted, edge, monkeypatch):
     undo()
     after = _compare(db, rid, queries, monkeypatch, cache=cache)
     assert not after["lab:reports_to"].hits and after["Scout"].hits
+
+
+def test_record_search_tokenizes_the_matching_literal_once(admitted, monkeypatch):
+    db, receipt, make = admitted
+    saved = _publish(db, make("person", receipt.publication_receipt.published_revision_id))
+    tokenized = []
+    tokenize = record_search_index.tokenize_search_text
+
+    def count(text):
+        tokenized.append(text)
+        return tokenize(text)
+
+    monkeypatch.setattr(record_search_index, "tokenize_search_text", count)
+    results = _compare(db, saved.published_revision_id, ["Scout"], monkeypatch)
+    assert results["Scout"].hits
+    assert tokenized == ["scout", "Scout"]
 
 
 def test_admission_before_limit(admitted, monkeypatch):
