@@ -15,6 +15,7 @@ from dungeonmind.contracts.vnext.native_source import (
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres import record_source as adapter
+from dungeonmind.infrastructure.postgres.database import PostgresDatabase
 from dungeonmind.infrastructure.postgres.vnext_sources import _PostgresNativeTextSourceView
 from tests.integration.test_postgres_record_append import isolated, seed
 from tests.unit.test_vnext_native_source_admission import _request
@@ -55,12 +56,13 @@ def _counts(db):
         """).fetchone()
 
 
-def test_verified_admission_replays_after_descendant_and_honors_withdrawal(seed):
+def test_verified_admission_replays_after_descendant_and_honors_withdrawal(seed, monkeypatch):
     db, parent, pins = seed
     epoch = _counts(db)["epoch"]
     command = _operation(parent, pins)
     intent = command.prepare(db)
     assert command.read(db, intent) is None
+    assert command.read_from_request(db) is None
     assert command.dispatch(db, intent) is None
     # Recreate the original command to reconcile a lost reply on a fresh connection.
     restored = _operation(parent, pins)
@@ -76,6 +78,18 @@ def test_verified_admission_replays_after_descendant_and_honors_withdrawal(seed)
     assert command.prepare(db) == intent
     command.dispatch(db, intent)
     assert command.read(db, intent) == receipt
+    transactions = 0
+    transaction = PostgresDatabase.transaction
+
+    def count(database):
+        nonlocal transactions
+        transactions += 1
+        return transaction(database)
+
+    with monkeypatch.context() as probe:
+        probe.setattr(PostgresDatabase, "transaction", count)
+        assert restored.read_from_request(db) == receipt
+    assert transactions == 1
     other = _operation(parent, pins, body="New text")
     with pytest.raises(KnowledgePublicationIdempotencyConflictError):
         other.dispatch(db, other.prepare(db))
@@ -91,6 +105,7 @@ def test_verified_admission_replays_after_descendant_and_honors_withdrawal(seed)
         == epoch + 3
     )
     assert command.read(db, intent) is None
+    assert command.read_from_request(db) is None
     assert second.read(db, following) is not None
     assert _counts(db) == dict(epoch=epoch + 3, admissions=2, spans=4, terms=2, records=4, events=3)
 
@@ -106,6 +121,8 @@ def test_denied_or_changed_access_checked_before_receipt_lookup(seed):
         denied.dispatch(db, intent)
     with pytest.raises(PermissionError):
         denied.read(db, intent)
+    with pytest.raises(PermissionError):
+        denied.read_from_request(db)
     assert command.read(db, intent) is None
     command.dispatch(db, intent)
     with pytest.raises(PermissionError):
@@ -170,6 +187,8 @@ def test_source_corruption_prevents_use(seed, statement):
         conn.execute(statement)
     with pytest.raises(PersistenceIntegrityError):
         command.read(db, intent)
+    with pytest.raises(PersistenceIntegrityError):
+        command.read_from_request(db)
 
 
 def test_copy_uses_the_pinned_record_source_and_honors_withdrawal(seed, monkeypatch):
