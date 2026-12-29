@@ -192,3 +192,67 @@ def test_terms_and_tokens_have_different_match_rules(matches, monkeypatch):
     assert [hit.entity.entity_id for hit in results["strasse"].hits] == [ids["second"]]
     assert [hit.entity.entity_id for hit in results["stra"].hits] == [ids["first"]]
     assert len(results["First_Raven"].hits) == 2
+
+
+def test_cached_claim_rechecks_body_and_current_support_role():
+    from types import SimpleNamespace
+
+    from dungeonmind.domain.errors import PersistenceIntegrityError
+    from dungeonmind.infrastructure.postgres.record_neighborhood import _candidate_facts
+    from tests.unit.test_vnext_knowledge_read_context import (
+        INDEPENDENT_EVIDENCE_GROUPS,
+        DomainMetadataEntry,
+        EvidenceRefV3,
+        _assertion_with_metadata,
+        _default_metadata,
+    )
+
+    refs = ["ev:a", "ev:b"]
+    metadata = _default_metadata(
+        evidence_ref_ids=refs,
+        domain_metadata=[
+            DomainMetadataEntry(
+                schema=INDEPENDENT_EVIDENCE_GROUPS,
+                payload=[[key] for key in refs],
+            )
+        ],
+    )
+    body = _assertion_with_metadata("asrt:one", metadata).model_dump(mode="json", by_alias=True)
+    dependencies = {
+        "entities": {key: {"entity_id": key} for key in ("priya", "research-team")},
+        "evidence": {
+            key: EvidenceRefV3(
+                evidence_ref_id=key,
+                source_artifact_id="doc:one",
+                evidence_role="support",
+                can_open_source=False,
+                can_highlight_span=False,
+            ).model_dump(mode="json")
+            for key in refs
+        },
+    }
+
+    def query(sql, args):
+        _, kind, ids = args
+        return SimpleNamespace(
+            fetchall=lambda: [{"record_id": key, "body": dependencies[kind][key]} for key in ids]
+        )
+
+    head = SimpleNamespace(
+        space_id="w", revision_id="r", domain_contract_ref=None, semantic_profile_ref=None
+    )
+    read = partial(
+        _candidate_facts,
+        SimpleNamespace(execute=query),
+        head,
+        [{"record_id": "asrt:one", "body": body}],
+        audience=False,
+        fact_cache=SelectiveFactCache(),
+    )
+    first = read().assertions["asrt:one"]
+    assert read().assertions["asrt:one"] is first
+    body["predicate"] = "organization:leads"
+    assert read().assertions["asrt:one"].predicate == "organization:leads"
+    dependencies["evidence"]["ev:b"]["evidence_role"] = "context"
+    with pytest.raises(PersistenceIntegrityError, match="group without support"):
+        read()
