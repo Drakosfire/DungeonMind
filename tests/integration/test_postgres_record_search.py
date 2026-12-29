@@ -213,6 +213,52 @@ def test_terms_and_tokens_have_different_match_rules(matches, monkeypatch):
     assert len(results["First_Raven"].hits) == 2
 
 
+@pytest.mark.parametrize("audience", [False, True])
+def test_candidate_facts_share_only_exact_metadata(audience):
+    from types import SimpleNamespace
+
+    from dungeonmind.infrastructure.postgres.record_neighborhood import _candidate_facts
+    from tests.unit.test_vnext_knowledge_read_context import (
+        DomainMetadataEntry,
+        _assertion_with_metadata,
+        _default_metadata,
+    )
+
+    def row(assertion_id, payload):
+        metadata = _default_metadata(
+            domain_metadata=[DomainMetadataEntry(schema="lab:number", payload=payload)]
+        )
+        body = _assertion_with_metadata(assertion_id, metadata).model_dump(mode="json")
+        if audience:
+            body["schema_version"] = "dm_assertion_v2"
+            del body["metadata"]["standing"]
+            body["metadata"]["lifecycle"] = "active"
+        return {"record_id": assertion_id, "body": body}
+
+    def query(_sql, params):
+        _, kind, ids = params
+        assert kind == "entities"
+        return SimpleNamespace(
+            fetchall=lambda: [{"record_id": key, "body": {"entity_id": key}} for key in ids]
+        )
+
+    head = SimpleNamespace(
+        space_id="w", revision_id="r", domain_contract_ref=None, semantic_profile_ref=None,
+    )
+    facts = _candidate_facts(
+        SimpleNamespace(execute=query),
+        head,
+        [row("asrt:one", 1), row("asrt:two", 1), row("asrt:float", 1.0)],
+        audience=audience,
+    )
+    first, repeated, distinct = (
+        facts.assertions[key].metadata for key in ("asrt:one", "asrt:two", "asrt:float")
+    )
+    assert first is repeated
+    assert type(first.domain_metadata[0].payload) is int
+    assert type(distinct.domain_metadata[0].payload) is float
+
+
 def test_cached_claim_rechecks_body_and_current_support_role():
     from types import SimpleNamespace
 
