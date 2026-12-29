@@ -450,3 +450,22 @@ Once any semantic record or v2 edit exists, use the ordinary scoped record
 writers. To recover a committed import use the original signed request and
 receipt, verify the original stages and check retained ancestry to the head.
 Do not rerun the stages as new operations.
+
+## Retained Graph discovery
+
+Authorize the ordered request against one space and revision before reading
+each batch. Resolve incoming and subject claims together in the same snapshot.
+Preserve missing keys, duplicates and order. Single-object display expansion
+is separate from discovery. The number of transactions for a group must
+remain independent of the number of IDs.
+
+A parsed assertion can be reused only for an exact body and schema family
+within the same revision and space. Recheck endpoint existence, evidence
+membership, independent support roles, source authority and audience on
+each read. Digest reuse requires the same immutable admitted record. No
+cache may retain grants, source views, visibility results or misses.
+
+Before storage cutover compare ordered claims, evidence pointers, gaps and
+work counts on the same populated revision. Report model-free median and
+p95 against the accepted reader on the same host. Preserve this check when
+changing storage format, even when the public API is unchanged.
