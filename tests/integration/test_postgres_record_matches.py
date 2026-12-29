@@ -15,6 +15,10 @@ from dungeonmind.contracts.vnext.domain import LiteralValue, SemanticProfilePred
 from dungeonmind.contracts.vnext.prospective import ProspectiveKnowledgeContributionV2
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres.record_add import RecordAddCommand
+from dungeonmind.infrastructure.postgres.record_facts import (
+    RecordFactQuery,
+    read_visible_record_facts,
+)
 from dungeonmind.infrastructure.postgres.record_matches import (
     RecordMatchQuery,
     read_visible_record_matches,
@@ -189,3 +193,99 @@ def test_exact_query_and_source_scope(matches):
     after = match()
     assert after.head.source_epoch > original.head.source_epoch
     assert not (after.names or after.terms or after.details)
+
+
+def test_projected_facts_and_scope_witnesses(matches):
+    match, ids, _, _ = matches
+    query = RecordFactQuery(
+        frozenset({"lab:title"}),
+        "lab:class",
+        frozenset(),
+        frozenset({"lab:detail"}),
+        frozenset(),
+        "lab:scope",
+    )
+    options = dict(match.keywords)
+    del options["detail_subjects"]
+    options.update(query=query, authorize=lambda _, q, p: q == query and p == options["request"])
+    read = partial(read_visible_record_facts, *match.args, **options)
+    result = read()
+    assert result.scopes == {"one"}
+    assert len(result.assertions) == 6
+    assert {a.predicate for a in result.assertions} == {"lab:title", "lab:detail"}
+    hidden = read(
+        domain_policy=ExcludeByAssertionIdPolicy("lab.always", frozenset({ids["second_title"]}))
+    )
+    assert {a.subject_entity_id for a in hidden.assertions} == {ids["first"], ids["other"]}
+    with pytest.raises(PermissionError):
+        read(query=replace(query, subjects=frozenset({ids["first"]})))
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        read(
+            request=options["request"].model_copy(update={"revision_id": "stale"}),
+            authorize=lambda *_: True,
+        )
+    query = replace(query, predicates=frozenset(), terms=frozenset({"lab:person"}))
+    terms = read(query=query)
+    assert len(terms.assertions) == 6
+    assert {a.predicate for a in terms.assertions} == {"lab:class", "lab:detail"}
+    query = replace(query, terms=frozenset())
+    scopes_only = read(query=query)
+    assert not scopes_only.assertions and scopes_only.scopes == {"one"}
+    query = replace(query, subjects=frozenset({ids["first"]}))
+    pinned = read(query=query)
+    assert len(pinned.assertions) == 1 and pinned.assertions[0].subject_entity_id == ids["first"]
+    withdrawn = read(
+        query=query,
+        source_projection=lambda _, rows: [
+            r[0].model_copy(update={"status": "retracted"}) for r in rows
+        ],
+    )
+    assert not withdrawn.scopes and not withdrawn.assertions
+
+
+def test_empty_selection_still_checks_contract(matches):
+    from dungeonmind.application.vnext.errors import KnowledgeReadContextIntegrityError
+
+    match, _, _, _ = matches
+    query = RecordFactQuery(
+        frozenset(), "lab:class", frozenset(), frozenset(), frozenset(), "lab:other"
+    )
+    with pytest.raises(KnowledgeReadContextIntegrityError, match="policy identity"):
+        read_visible_record_facts(
+            *match.args,
+            query=query,
+            request=match.keywords["request"],
+            domain_contract=match.keywords["domain_contract"],
+            semantic_profile=match.keywords["semantic_profile"],
+            domain_policy=AlwaysAdmitPolicy("other"),
+            source_projection=match.keywords["source_projection"],
+            authorize=lambda *_: True,
+        )
+
+
+def test_admission_evidence_is_projected_before_returning_facts(matches, monkeypatch):
+    from dungeonmind.application.vnext.read_context import KnowledgeReadContext
+
+    match, ids, _, _ = matches
+    original = KnowledgeReadContext.admit_candidates
+
+    def project(context, candidates):
+        result = original(context, candidates)
+        return replace(result, independent_evidence=((ids["first_title"], ("remaining",)),))
+
+    monkeypatch.setattr(KnowledgeReadContext, "admit_candidates", project)
+    query = RecordFactQuery(
+        frozenset({"lab:title"}), "lab:class", frozenset(), frozenset(), frozenset(), "lab:scope"
+    )
+    facts = read_visible_record_facts(
+        *match.args,
+        query=query,
+        request=match.keywords["request"],
+        domain_contract=match.keywords["domain_contract"],
+        semantic_profile=match.keywords["semantic_profile"],
+        domain_policy=match.keywords["domain_policy"],
+        source_projection=match.keywords["source_projection"],
+        authorize=lambda *_: True,
+    )
+    claim = next(a for a in facts.assertions if a.assertion_id == ids["first_title"])
+    assert claim.metadata.evidence_ref_ids == ("remaining",)

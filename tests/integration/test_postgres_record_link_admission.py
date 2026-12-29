@@ -180,3 +180,43 @@ def test_duplicate_policy_gets_the_admitted_direction_before_insert(admitted, pe
     assert previous.source_id == item.subject.entity_id
     assert previous.target_id == item.value.entity.entity_id
     assert previous.predicate == item.predicate
+
+
+def test_only_admitted_link_expands_both_endpoints(admitted, pending):
+    from dungeonmind.application.vnext.admission import ExcludeByAssertionIdPolicy
+    from dungeonmind.infrastructure.postgres.record_facts import (
+        RecordFactQuery,
+        read_visible_record_facts,
+    )
+
+    db, _, _ = admitted
+    saved = _publish(db, pending)
+    predicate = pending.contribution.items[0].predicate
+
+    def read(policy):
+        return read_visible_record_facts(
+            db,
+            query=RecordFactQuery(
+                frozenset({predicate}),
+                "lab:class",
+                frozenset(),
+                frozenset({"lab:title"}),
+                frozenset(),
+                "lab:scope",
+            ),
+            request=_projection(revision_id=saved.published_revision_id),
+            domain_contract=pending.domain_contract,
+            semantic_profile=pending.semantic_profile,
+            domain_policy=policy,
+            source_projection=pending.link_admission.source_projection,
+            authorize=lambda *_: True,
+        )
+
+    claims = read(AlwaysAdmitPolicy("lab.always")).assertions
+    (link,) = (a for a in claims if a.predicate == predicate)
+    assert {a.subject_entity_id for a in claims if a.predicate == "lab:title"} == {
+        link.subject_entity_id,
+        link.value.entity_id,
+    }
+    hidden = read(ExcludeByAssertionIdPolicy("lab.always", frozenset({link.assertion_id})))
+    assert not hidden.assertions
