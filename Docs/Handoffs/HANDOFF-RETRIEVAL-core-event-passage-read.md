@@ -234,6 +234,15 @@ Unicode words and ranks hits by the number of distinct requested terms found.
 The caller's evidence order breaks ties. Each hit contains matched terms and
 an exact pin for `open_admitted_native_span`.
 
+For a query spanning several batches, retain all eligible matches from the
+same authorized snapshot and restore candidate order before calling
+`dungeonmind.application.vnext.rank_native_span_matches(matches)`. This
+optional refinement keeps distinct term count first. It breaks ties by
+summing the reciprocal number of matching source revisions for each term,
+then preserves input order. Multiple spans in one revision count once per
+term. The result reflects only the supplied hits. It grants no access,
+cannot recover omitted matches and does not change the default search order.
+
 The default read considers at most 128 evidence IDs with a combined logical
 passage width up to 256 KiB and returns up to 32 pins. Choose
 `transfer_waves` from one to four to qualify a wider candidate set under

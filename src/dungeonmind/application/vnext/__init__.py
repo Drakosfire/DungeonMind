@@ -99,6 +99,7 @@ from .native_source_access import (
     open_native_text_source_access_context,
     refresh_native_text_source_access_context,
     refresh_native_text_source_access_scope,
+    rank_native_span_matches,
     search_admitted_native_spans,
 )
 from .native_source_admission import (
@@ -307,6 +308,7 @@ __all__ = [
     "refresh_native_text_source_access_context",
     "refresh_native_text_source_access_scope",
     "resolve_prospective_contribution",
+    "rank_native_span_matches",
     "search_admitted_native_spans",
     "thaw_json_value",
     "transition_knowledge_semantic_profile",
