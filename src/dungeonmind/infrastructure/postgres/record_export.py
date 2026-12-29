@@ -23,7 +23,7 @@ from .record_append import (
     _header,
     _verify_record_receipt_v2,
 )
-from .record_import import _read_imported_revision, _record_graph
+from .record_import import _read_imported_revision, _record_graph, _SnapshotGraphRows
 from .relational_history import _lineage
 
 _HISTORY_BATCH_SIZE = 64
@@ -62,7 +62,10 @@ def _verify_batch_endpoints(
         revision.verify_change(expected_id=receipt_revision_id, opened=opened, closed=closed)
 
 
-def _verify_suffix(conn: Connection[Any], space: str, target: RecordRevision, step: int) -> None:
+def _verify_suffix(
+    conn: Connection[Any], space: str, target: RecordRevision, step: int,
+    *, rows: _SnapshotGraphRows | None = None,
+) -> None:
     # Range membership and the actual publication chain must agree.
     lineage = _lineage(conn, space)
     try:
@@ -121,7 +124,7 @@ def _verify_suffix(conn: Connection[Any], space: str, target: RecordRevision, st
             if not isinstance(parent, RecordRevision):
                 _verify_batch_endpoints(conn, space, revisions)
                 # Authenticate inherited rows once, using their original v1 order.
-                if _read_imported_revision(conn, space, parent.revision_id) is None:
+                if _read_imported_revision(conn, space, parent.revision_id, rows=rows) is None:
                     raise PersistenceIntegrityError("missing imported record ancestor")
                 return
             child, step = parent, parent_step
@@ -145,9 +148,12 @@ def _full_record_read(
     target, step = _header(conn, space, rid)
     if not isinstance(target, RecordRevision):
         raise PersistenceIntegrityError("expected record revision for full read")
-    _verify_suffix(conn, space, target, step)
+    rows = _SnapshotGraphRows(conn, space)
+    _verify_suffix(conn, space, target, step, rows=rows)
     models: list[DecodedKnowledgeContent] = []
-    payload = canonical_json(_record_graph(conn, target, step, keep_models=models.append))
+    payload = canonical_json(
+        _record_graph(conn, target, step, keep_models=models.append, rows=rows)
+    )
     (content,) = models
     digest = sha256_text(payload)
 
@@ -191,5 +197,6 @@ def export_record_graph(
             if original is None:
                 raise PersistenceIntegrityError("missing pinned imported revision")
             return original[0]._payload_json.encode("utf-8")
-        _verify_suffix(conn, space_id, target, step)
-        return canonical_json(_record_graph(conn, target, step)).encode("utf-8")
+        rows = _SnapshotGraphRows(conn, space_id)
+        _verify_suffix(conn, space_id, target, step, rows=rows)
+        return canonical_json(_record_graph(conn, target, step, rows=rows)).encode("utf-8")

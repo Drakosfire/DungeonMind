@@ -7,9 +7,10 @@ import pytest
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres.record_append import _header
 from dungeonmind.infrastructure.postgres.record_export import export_record_graph
 from dungeonmind.infrastructure.postgres.record_head import _registered_header
-from dungeonmind.infrastructure.postgres.record_import import _export_import
+from dungeonmind.infrastructure.postgres.record_import import _export_import, _SnapshotGraphRows
 from dungeonmind.infrastructure.postgres.record_source_audit import audit_record_publication
 from dungeonmind.infrastructure.postgres.record_vocabulary import (
     prepare_vocabulary,
@@ -110,6 +111,13 @@ def test_owner_publication_and_recovery(isolated, monkeypatch):
     recovery = prepare_vocabulary(db, request=undo, **pins)
     restored = publish_vocabulary(db, request=undo, intent=recovery.intent, **pins)
     assert _raw(db, space, restored.published_revision_id) == before
+
+    with db.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        rows = _SnapshotGraphRows(conn, space)
+        for pin in (parent, child, restored.published_revision_id, child, parent, parent):
+            _, step = _header(conn, space, pin)
+            assert _export_import(conn, space, step, rows=rows) == _export_import(conn, space, step)
     assert publish_vocabulary(db, **command) == receipt
     assert export(child) == changed
     assert export(parent) == before
