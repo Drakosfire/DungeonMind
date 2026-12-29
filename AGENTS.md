@@ -66,3 +66,16 @@ Required order:
 Do not invert this. Deleting the open worktree first leaves terminals spawning in a missing directory (`worktree doesn't exist`) and the window stays bound to a path that is gone.
 
 `move_agent_to_root` fetches `origin/<branch>` at the destination. A local-only branch aborts that switch. Push the new branch, or open the new folder in Cursor, **before** removing the old checkout.
+
+## Retrieval performance is a correctness requirement
+
+Keep ordered groups batched through storage. Do not open one transaction per
+entity when a batch reader exists. Reuse verified immutable facts and wire
+digests while checking current permissions, dependencies, withdrawals and
+release authority on every read. Never cache an access decision.
+
+For reader replacements and storage migrations, demonstrate matching evidence
+and performance on the same populated corpus before retiring the previous
+reader. Exercise deterministic work counts in CI. Measure retrieval separately
+with model calls disabled and report median, p95 and change from the accepted
+baseline. Investigate regressions instead of silently resetting the baseline.
