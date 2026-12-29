@@ -883,3 +883,23 @@ def test_publication_does_not_repeat_repository_envelope_hashing(monkeypatch, an
     )
     checked = {call.args[0].revision.revision_id for call in verify.call_args_list}
     assert ancestors | {receipt.publication_receipt.published_revision_id} <= checked
+
+
+@pytest.mark.parametrize("other", [False, True, 0])
+def test_partition_requires_identical_typed_qualifiers(other):
+    from types import SimpleNamespace
+
+    from dungeonmind.application.vnext.frozen_json import FrozenDict
+    from dungeonmind.application.vnext.native_source_access import _partitioned_matches
+    from dungeonmind.application.vnext.records import ParsedDomainMetadataEntry
+
+    evidence = {}
+    scanned = []
+    for name, start, end, qualifier in (("old", 0, 10, False), ("left", 0, 4, False), ("right", 4, 10, other)):
+        metadata = ParsedDomainMetadataEntry("test:qualifier", FrozenDict({"planned": qualifier}))
+        evidence[name] = SimpleNamespace(evidence_role="context", domain_metadata=(metadata,))
+        pin = SimpleNamespace(source_artifact_id="source", source_revision_id="rev", content_sha256="digest",
+                              start_byte=start, end_byte=end, evidence_ref_id=name)
+        scanned.append((pin, SimpleNamespace(matched_terms=("map",) if start == 0 else ())))
+    context = SimpleNamespace(parsed=SimpleNamespace(get_evidence=evidence.get))
+    assert _partitioned_matches(context, scanned) == ({"old"} if other is False else set())
