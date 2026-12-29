@@ -50,7 +50,7 @@ from .builder import (
     build_parsed_knowledge_revision,
 )
 from .errors import KnowledgeReadContextIntegrityError, NativeTextSourceAccessIntegrityError
-from .frozen_json import FrozenDict
+from .frozen_json import FrozenDict, thaw_json_value
 from .materialization import NATIVE_VNEXT_GRAPH_SCHEMA, decode_native_graph_payload
 from .model import ParsedGraphOverview, ParsedKnowledgeRevision
 from .ports import (
@@ -843,6 +843,66 @@ def rank_native_span_matches(
     return tuple(sorted(matches, key=order))
 
 
+def _partitioned_matches(
+    context: NativeTextSourceAccessContext,
+    scanned: Sequence[tuple[NativeTextSpanPin, StoredNativeSpanTerms]],
+) -> set[str]:
+    """Suppress a parent only with a full, equally qualified partition in this scan."""
+    groups: dict[tuple[str, ...], list[NativeTextSpanMatch]] = defaultdict(list)
+    for pin, row in scanned:
+        evidence = context.parsed.get_evidence(pin.evidence_ref_id)
+        if evidence is None:
+            raise NativeTextSourceAccessIntegrityError("missing scanned passage evidence")
+        key = (
+            pin.source_artifact_id,
+            pin.source_revision_id,
+            pin.content_sha256,
+            evidence.evidence_role,
+            canonical_json(
+                [
+                    (entry.schema_term, thaw_json_value(entry.payload))
+                    for entry in evidence.domain_metadata
+                ]
+            ),
+        )
+        groups[key].append(NativeTextSpanMatch(pin, tuple(row.matched_terms)))
+
+    redundant = set()
+    for group in groups.values():
+        # Include zero-hit children in the geometry proof. A partial scan,
+        # a gap or a term split across a boundary cannot erase a match.
+        ordered = sorted(group, key=lambda match: match.pin.start_byte)
+        shortest: dict[int, int] = {}
+        for part in group:
+            start, end = part.pin.start_byte, part.pin.end_byte
+            if start not in shortest or end < shortest[start]:
+                shortest[start] = end
+        for parent in group:
+            start, end = parent.pin.start_byte, parent.pin.end_byte
+            if not parent.matched_terms or shortest[start] >= end:
+                continue
+            # Track every reachable boundary. A short dead end must not hide
+            # another partition. One child must answer the same literal query
+            # even when the consumer is only allowed to choose one hit.
+            # Keep a shared passage when two children each have evidence.
+            unmatched = {start}
+            preserved: set[int] = set()
+            for part in ordered:
+                left, right = part.pin.start_byte, part.pin.end_byte
+                if right > end or (left == start and right == end):
+                    continue
+                if not part.matched_terms:
+                    if left in unmatched:
+                        unmatched.add(right)
+                    if left in preserved:
+                        preserved.add(right)
+                elif left in unmatched and set(part.matched_terms) == set(parent.matched_terms):
+                    preserved.add(right)
+            if end in preserved:
+                redundant.add(parent.pin.evidence_ref_id)
+    return redundant
+
+
 def search_admitted_native_spans(
     context: NativeTextSourceAccessContext,
     evidence_ref_ids: Sequence[str],
@@ -850,12 +910,18 @@ def search_admitted_native_spans(
     *,
     transfer_waves: int = 1,
     max_matches: int = MAX_NATIVE_SPAN_SEARCH_MATCHES,
+    prefer_partitions: bool = False,
 ) -> NativeTextSpanSearch:
     """Return ranked term matches and exact pins without transferring prose to callers.
 
     Candidate work is bounded by the existing one-to-four passage waves in a
     single source snapshot. A caller can keep more matches for its own ordering.
     Incomplete results leave omitted evidence unexplored.
+
+    With prefer_partitions, drop a coarser hit only when authorized children
+    in this batch cover its exact interval with identical role and domain
+    metadata, one child preserves all hits and the other children have none.
+    Historical opens and default search retain every original reference.
     """
     if type(transfer_waves) is not int or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES:
         raise ValueError("invalid native passage transfer wave count")
@@ -874,9 +940,10 @@ def search_admitted_native_spans(
         load=None if load is None else partial(load, terms=requested_terms),
         transfer_waves=transfer_waves,
     )
+    redundant = _partitioned_matches(context, scanned) if prefer_partitions else set()
     matches = [
         NativeTextSpanMatch(pin, tuple(sorted(row.matched_terms)))
-        for pin, row in scanned if row.matched_terms
+        for pin, row in scanned if row.matched_terms and pin.evidence_ref_id not in redundant
     ]
     matches.sort(key=lambda match: -len(match.matched_terms))
     return NativeTextSpanSearch(
