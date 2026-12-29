@@ -15,7 +15,9 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, NoReturn
+from typing import Any, NoReturn, Protocol, TypeVar
+
+from pydantic import BaseModel
 
 from dungeonmind.contracts.semantic_profile import SemanticProfileRef
 from dungeonmind.contracts.vnext.common import (
@@ -312,23 +314,38 @@ def decode_native_graph_payload(
     )
 
 
-def _decode_native_graph_rows(
-    payload: Mapping[str, Any], graph_schema: str,
-) -> tuple[
+_NativeGraphRows = tuple[
     list[Entity], list[Assertion | AssertionV2], list[IdentityAlias | IdentityAliasV2],
     list[EvidenceRefV3],
-]:
+]
+_RowModel = TypeVar("_RowModel", bound=BaseModel)
+
+
+class _NativeRowValidator(Protocol):
+    def __call__(self, model: type[_RowModel], items: list[Any], /) -> list[_RowModel]: ...
+
+
+def _decode_native_graph_rows(
+    payload: Mapping[str, Any], graph_schema: str,
+    *, validate_rows: _NativeRowValidator | None = None,
+) -> _NativeGraphRows:
     if graph_schema == NATIVE_VNEXT_GRAPH_SCHEMA:
         assertion_model, alias_model = Assertion, IdentityAlias
     elif graph_schema == NATIVE_AUDIENCE_GRAPH_SCHEMA:
         assertion_model, alias_model = AssertionV2, IdentityAliasV2
     else:
         _fail("native_payload_schema", graph_schema=graph_schema)
+
+    def decode(model: type[_RowModel], items: list[Any]) -> list[_RowModel]:
+        if validate_rows is not None:
+            return validate_rows(model, items)
+        return [model.model_validate(item) for item in items]
+
     try:
-        entities = [Entity.model_validate(item) for item in payload["entities"]]
-        assertions = [assertion_model.model_validate(item) for item in payload["assertions"]]
-        aliases = [alias_model.model_validate(item) for item in payload["aliases"]]
-        evidence = [EvidenceRefV3.model_validate(item) for item in payload["evidence"]]
+        entities = decode(Entity, payload["entities"])
+        assertions = decode(assertion_model, payload["assertions"])
+        aliases = decode(alias_model, payload["aliases"])
+        evidence = decode(EvidenceRefV3, payload["evidence"])
     except (KeyError, TypeError, ValueError) as exc:
         _fail("native_payload_decode", message=str(exc))
     return entities, assertions, aliases, evidence
