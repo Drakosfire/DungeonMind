@@ -6,10 +6,11 @@ from uuid import uuid4
 import pytest
 from psycopg import errors, sql
 
+from dungeonmind.domain.canonical import canonical_json
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import record_import as records
 from dungeonmind.infrastructure.postgres.record_export import export_record_graph
-from dungeonmind.infrastructure.postgres.relational_history import HistoryRehearsal
+from dungeonmind.infrastructure.postgres.relational_history import HistoryRehearsal, _lineage
 from dungeonmind.infrastructure.postgres.vnext_knowledge import PostgresKnowledgeRevisionRepository
 from tests.integration.test_postgres_relational_history import _publish
 from tests.integration.test_postgres_vnext_deletion import Host
@@ -61,6 +62,35 @@ def test_concurrent_imports_reuse_history_across_gaps_and_preserve_each_space(pg
     assert other_report == HistoryRehearsal(1, 0, 3, 3)
     assert repo.head_events(SPACE) == before
     assert repo.get_revision(SPACE, original.revision.revision_id) == original
+
+
+def test_interval_deltas_preserve_exact_imported_order_in_both_directions(pg):
+    db = pg.database
+    repo = PostgresKnowledgeRevisionRepository(db)
+    graph = genesis_command().graph_payload
+
+    def entity(key):
+        return {"schema_version": "dm_entity_v1", "entity_id": key}
+
+    graph["entities"].extend(entity(key) for key in ("ent:é", "ent:B", "ent:Z"))
+    graph["entities"].sort(key=lambda row: row["entity_id"])
+    _publish(repo, graph)
+    graph["entities"].insert(0, entity("ent:Ω"))
+    graph["entities"].remove(entity("ent:B"))
+    _publish(repo, graph)
+    graph["entities"].append(entity("ent:B"))
+    graph["entities"].sort(key=lambda row: row["entity_id"])
+    _publish(repo, graph)
+    records.import_record_history(db, **_pin(repo))
+
+    with db.transaction() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        (first, _), (middle, _), (latest, _) = _lineage(conn, SPACE)
+        rows = records._SnapshotGraphRows(conn, SPACE)
+        for step in (latest, first, first, middle, latest, middle, first):
+            expected = records._export_import(conn, SPACE, step)
+            incremental = records._export_import(conn, SPACE, step, rows=rows)
+            assert canonical_json(incremental) == canonical_json(expected)
 
 
 def test_error_after_insert_rolls_back_all_intervals_and_retry_succeeds(pg, monkeypatch):

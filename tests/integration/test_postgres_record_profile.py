@@ -144,8 +144,8 @@ def test_append_profile_and_followup_admission_preserve_pins(admitted, monkeypat
         verified = PostgresNativeSourceEvidenceRepository(db)._read_record_graph(SPACE, newer)
         profile, ancestor, head = transferred
         assert profile[0] == profile[1] > 0
-        assert ancestor[0] > ancestor[1] == 0
-        assert head[0] > head[1] > 0
+        assert ancestor == (0, 0)
+        assert head[0] == head[1] + 1 < 8
         assert validated == [(7, 7), (8, 1)]
         assert normalized == [(7, 7), (8, 1)]
         transferred.clear()
