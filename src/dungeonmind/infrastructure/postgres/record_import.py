@@ -20,6 +20,7 @@ from ...application.vnext.materialization import (
 from ...application.vnext.publication import _verified_snapshot_command_digest
 from ...application.vnext.record_revision import RecordRevision
 from ...application.vnext.records import StoredKnowledgeRevision
+from ...contracts.vnext.domain import Assertion, AssertionMetadata, AssertionMetadataV2, AssertionV2
 from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...contracts.vnext.publication import KnowledgePublicationReceipt
 from ...domain.canonical import canonical_json, sha256_text
@@ -203,10 +204,23 @@ class _SnapshotGraphRows:
             model: type[_RowModel], items: list[tuple[_SnapshotModelKey, Any]],
         ) -> list[_RowModel]:
             result: list[_RowModel] = []
+            metadata: dict[str, AssertionMetadata | AssertionMetadataV2] = {}
+            is_assertion = model in (Assertion, AssertionV2)
             for key, body in items:
                 previous = self._models.get(key)
                 if previous is None:
+                    # PostgreSQL supplies built-in JSON values. Their repr preserves
+                    # scalar types and signed zero without re-encoding the record.
+                    raw_metadata = body.get("metadata") if is_assertion else None
+                    metadata_key = repr(raw_metadata) if type(raw_metadata) is dict else None
+                    shared = metadata.get(metadata_key) if metadata_key is not None else None
+                    if shared is not None:
+                        body = {**body, "metadata": shared}
                     value = model.model_validate(body)
+                    if metadata_key is not None and shared is None and isinstance(
+                        value, (Assertion, AssertionV2),
+                    ):
+                        metadata[metadata_key] = value.metadata
                 else:
                     value = cast(_RowModel, previous)
                     model_id = id(value)

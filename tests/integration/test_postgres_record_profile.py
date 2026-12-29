@@ -98,21 +98,25 @@ def test_append_profile_and_followup_admission_preserve_pins(admitted, monkeypat
         return rows
 
     validated = []
+    reused_metadata = []
     decode = record_import._SnapshotGraphRows.decoded
     model_validate = BaseModel.model_validate.__func__
 
     def observe_model_validation(rows, *args):
-        calls = 0
+        calls = shared = 0
 
         def count(model, body, **kwargs):
-            nonlocal calls
+            nonlocal calls, shared
             calls += 1
+            if isinstance(body.get("metadata"), BaseModel):
+                shared += 1
             return model_validate(model, body, **kwargs)
 
         with monkeypatch.context() as models:
             models.setattr(BaseModel, "model_validate", classmethod(count))
             decoded = decode(rows, *args)
         validated.append((sum(map(len, decoded)), calls))
+        reused_metadata.append(shared)
         return decoded
 
     normalized = []
@@ -148,13 +152,16 @@ def test_append_profile_and_followup_admission_preserve_pins(admitted, monkeypat
         assert head[0] == head[1] + 1 < 8
         assert validated == [(7, 7), (8, 1)]
         assert normalized == [(7, 7), (8, 1)]
+        assert reused_metadata == [1, 0]
         transferred.clear()
         validated.clear()
+        reused_metadata.clear()
         normalized.clear()
         assert _export(db, newer) == verified._payload_json.encode()
         assert transferred == [profile, ancestor, head]
         assert validated == [(7, 7), (8, 1)]
         assert normalized == [(7, 7), (8, 1)]
+        assert reused_metadata == [1, 0]
 
         # The latest source append opens one interval. Its verified body must
         # not be fetched a second time when reading the current Graph.
