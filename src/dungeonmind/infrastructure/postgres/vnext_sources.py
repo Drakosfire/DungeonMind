@@ -1932,7 +1932,9 @@ class _PostgresNativeTextSourceView:
         """Nominate from published terms in the same authorized passage scope."""
         with self._database.transaction() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            waves, complete = self._native_passage_waves(conn, keys, allow, transfer_waves)
+            waves, complete = self._native_passage_waves(
+                conn, keys, allow, transfer_waves, terms_only=True,
+            )
             selected = [item for wave in waves for item in wave]
             matched_terms = match_native_span_terms(
                 conn, space_id=self._space_id, terms=terms, candidates=[
@@ -1962,6 +1964,7 @@ class _PostgresNativeTextSourceView:
         ],
         transfer_waves: int,
         *,
+        terms_only: bool = False,
         reserve_transfer: NativeSpanTransferReservation | None = None,
     ) -> tuple[list[list[tuple[tuple[str, str, str], _NativeSpanRecord]]], bool]:
         if (
@@ -1992,9 +1995,13 @@ class _PostgresNativeTextSourceView:
             length = proof.end_byte - proof.start_byte
             pair = (key[0], key[1])
             per_source = source_bytes.get(pair, 0) + length
+            # Index probes return only matched query terms and pins. Applying
+            # cumulative text transfer limits here hides the last passage of
+            # a fully partitioned document. Whole-body pins remain ineligible.
             if (
                 length > MAX_NATIVE_TEXT_PASSAGE_BYTES
-                or per_source >= record.body_size
+                or length >= record.body_size
+                or (not terms_only and per_source >= record.body_size)
             ):
                 complete = False
                 continue

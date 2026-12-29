@@ -604,7 +604,7 @@ def test_native_span_search_bounds_bytes_and_result_count(pg, width):
     assert batch.passages[scanned:] == (None,) * (count - scanned)
 
 
-def test_ordered_native_span_waves_share_proof_and_whole_source_limit(pg, monkeypatch):
+def test_ordered_native_span_waves_preserve_whole_source_limit_on_text_only(pg, monkeypatch):
     from psycopg import Connection
 
     repository = _repository(pg)
@@ -672,16 +672,52 @@ def test_ordered_native_span_waves_share_proof_and_whole_source_limit(pg, monkey
         nominations = search_admitted_native_spans(
             context, ordered, ("witness",), transfer_waves=2, max_matches=len(ordered),
         )
-    assert not nominations.complete
-    assert nominations.scanned_spans == len(ordered) - 1
-    assert nominations.scanned_bytes == (len(ordered) - 1) * width
-    assert tuple(match.pin.evidence_ref_id for match in nominations.matches) == ordered[:-1]
+    assert nominations.complete
+    assert nominations.scanned_spans == len(ordered)
+    assert nominations.scanned_bytes == len(ordered) * width
+    assert tuple(match.pin.evidence_ref_id for match in nominations.matches) == ordered
     assert all(match.matched_terms == ("witness",) for match in nominations.matches)
     assert all(not hasattr(match, "text") for match in nominations.matches)
     assert sum("span_index_matches" in sql for sql in statements) == 1
     assert sum("knowledge_native_span_terms" in sql for sql in statements) == 1
     assert not any("substring(body_bytes" in sql for sql in statements)
     assert not any("sha256(a.body_bytes)" in sql for sql in statements)
+
+
+def test_term_search_finds_last_partition_but_never_the_whole_pin(pg):
+    repository = _repository(pg)
+    domain, profile, genesis = _init(repository)
+    parts = (b"Lanterns. ", b"Indigo.")
+    request = _request(
+        space_id=genesis.space_id, parent_revision_id=genesis.published_revision_id,
+        body=b"".join(parts).decode(),
+    )
+    spans = [
+        NativeTextEvidenceSpanRequestV1(
+            client_ref=f"part-{offset}", evidence_role="support", start_byte=offset,
+            end_byte=offset + len(part), expected_slice_sha256=sha256(part).hexdigest(),
+        )
+        for offset, part in zip((0, len(parts[0])), parts, strict=True)
+    ]
+    receipt = publish_native_text_source_evidence(
+        repository=repository, domain_contract=domain, semantic_profile=profile,
+        request=request.model_copy(update={"spans": [*request.spans, *spans]}),
+    )
+    context = open_native_text_source_access_context(
+        repository=repository, space_id=genesis.space_id,
+        revision_id=receipt.publication_receipt.published_revision_id, domain_contract=domain,
+    )
+    whole, first, last = (item.evidence_ref_id for item in receipt.bindings)
+    for order in ((first, last), (last, first)):
+        hits = search_admitted_native_spans(context, order, ("indigo",))
+        assert hits.complete and hits.scanned_spans == 2
+        match, = hits.matches
+        assert match.pin.evidence_ref_id == last
+        assert open_admitted_native_span(context, match.pin).text == "Indigo."
+        batch = open_admitted_native_evidence_spans(context, order)
+        assert not batch.complete and batch.passages[1] is None
+    rejected = search_admitted_native_spans(context, (whole,), ("indigo",))
+    assert not rejected.complete and not rejected.matches and not rejected.scanned_spans
 
 
 def test_postgres_commits_exact_source_and_replays_after_descendant(pg, monkeypatch):
