@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from heapq import merge
 from operator import itemgetter
 from typing import Any, cast
@@ -337,10 +338,17 @@ def _profile_link(
     return receipt
 
 
+@dataclass(frozen=True, slots=True)
+class _V1Graph:
+    payload: dict[str, Any]
+    profile_receipt: KnowledgePublicationReceipt | None = None
+    canonical_payload: str | None = None
+
+
 def _v1_graph(
     conn: Connection[Any], space: str, rid: str, step: int, *, retired: bool, operations: object,
     rows: _SnapshotGraphRows | None = None,
-) -> tuple[dict[str, Any], KnowledgePublicationReceipt | None]:
+) -> _V1Graph:
     # An imported graph keeps its exact array order even if a later record
     # exists. Later v1 headers require a verified deletion or profile change.
     # Neither an operation name nor a failed fingerprint selects the encoder.
@@ -355,7 +363,7 @@ def _v1_graph(
         (space, step),
     ).fetchone()
     if prior_append is None and not _checkpoint_candidate(operations):
-        return _export_import(conn, space, step, rows=rows), None
+        return _V1Graph(_export_import(conn, space, step, rows=rows))
     child, actual = _publication_header(conn, space, rid, retired=retired)
     if not isinstance(child, KnowledgeRevision) or not child.parent_revision_id or step != actual:
         raise PersistenceIntegrityError("invalid checkpoint position")
@@ -375,14 +383,17 @@ def _v1_graph(
     if not checkpoint:
         receipt = _profile_link(conn, parent, child, step)
         graph: dict[str, Any] | None = None
+        canonical_payload = None
         if rows is not None and not retired:
             # The profile's recorded digest can prove the exact native graph
             # bytes directly. Older interval bodies can still need defaults.
             candidate = _export_import(conn, space, step, rows=rows)
             for kind, records in candidate.items():
                 records.sort(key=itemgetter(_KEYS[kind]))
-            if sha256_text(canonical_json(candidate)) == child.graph_payload_sha256:
+            candidate_json = canonical_json(candidate)
+            if sha256_text(candidate_json) == child.graph_payload_sha256:
                 graph = candidate
+                canonical_payload = candidate_json
         if graph is None:
             graph = _record_graph(conn, child, step, rows=rows)
         if not retired:
@@ -396,12 +407,12 @@ def _v1_graph(
             ):
                 raise PersistenceIntegrityError("record profile parent drift")
             # The caller verifies the command against the reconstructed canonical bytes.
-            return graph, receipt
-        return graph, None
+            return _V1Graph(graph, receipt, canonical_payload)
+        return _V1Graph(graph)
     _verify_checkpoint_decision(conn, parent, child)
     if prior_append is not None:
-        return _record_graph(conn, child, step, rows=rows), None
-    return _export_import(conn, space, step, rows=rows), None
+        return _V1Graph(_record_graph(conn, child, step, rows=rows))
+    return _V1Graph(_export_import(conn, space, step, rows=rows))
 
 
 def _read_imported_revision(
@@ -428,7 +439,7 @@ def _read_imported_revision(
     if row["event_kind"] != "publish" or row["previous_revision_id"] != row["parent_revision_id"]:
         raise PersistenceIntegrityError("invalid imported revision event")
     payload = row["revision_payload"]
-    graph, profile_receipt = _v1_graph(
+    selected = _v1_graph(
         conn,
         space_id,
         revision_id,
@@ -439,7 +450,11 @@ def _read_imported_revision(
     )
     # Preserve original v1 verification, including the full canonical digest
     # and the envelope fingerprint. This is deliberately a full export.
-    stored = _reconstruct({**row, "graph_payload": graph})
+    graph = selected.payload
+    stored = _reconstruct(
+        {**row, "graph_payload": graph}, canonical_payload=selected.canonical_payload
+    )
+    profile_receipt = selected.profile_receipt
     if (
         profile_receipt is not None
         and profile_receipt.command_sha256 != _verified_snapshot_command_digest(stored)

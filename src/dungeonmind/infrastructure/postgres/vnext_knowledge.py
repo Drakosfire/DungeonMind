@@ -1104,7 +1104,9 @@ def _verify_revision_header(
     return revision
 
 
-def _reconstruct(row: dict[str, Any]) -> StoredKnowledgeRevision:
+def _reconstruct(
+    row: dict[str, Any], *, canonical_payload: str | None = None
+) -> StoredKnowledgeRevision:
     try:
         revision = KnowledgeRevision.model_validate(row["revision_payload"])
     except Exception as exc:
@@ -1112,7 +1114,8 @@ def _reconstruct(row: dict[str, Any]) -> StoredKnowledgeRevision:
     payload = row["graph_payload"]
     if not isinstance(payload, dict):
         raise PersistenceIntegrityError("knowledge revision graph_payload is not an object")
-    payload_json = canonical_json(payload)
+    # The imported-profile reader can supply the canonical encoding of these same rows.
+    payload_json = canonical_json(payload) if canonical_payload is None else canonical_payload
     payload_bytes = payload_json.encode("utf-8")
     # These are the two sorted keys of the existing canonical fingerprint
     # object. Stream their canonical values without serializing the graph twice.
