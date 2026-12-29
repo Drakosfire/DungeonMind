@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from psycopg import Connection
@@ -95,16 +95,58 @@ def import_record_history(
         return report
 
 
-def _export_import(conn: Connection[Any], space_id: str, step: int) -> dict[str, list[Any]]:
+class _SnapshotGraphRows:
+    """Reuse interval bodies for one World in a caller-owned stable read snapshot."""
+
+    def __init__(self, conn: Connection[Any], space_id: str) -> None:
+        self._conn = conn
+        self._space_id = space_id
+        self._step: int | None = None
+        self._bodies: dict[tuple[str, str, int], Any] = {}
+
+    def rows(self, step: int) -> Iterator[dict[str, Any]]:
+        # Let PostgreSQL preserve the historical order, including its collation.
+        # An interval active at both pins has the same body in this snapshot.
+        bodies: dict[tuple[str, str, int], Any] = {}
+        for row in self._conn.execute(
+            """
+            SELECT kind, record_id, start_at,
+                   CASE WHEN start_at <= %(previous)s::bigint
+                         AND (end_at IS NULL OR end_at > %(previous)s::bigint)
+                        THEN NULL ELSE body END AS body
+            FROM dungeonmind.knowledge_record_versions
+            WHERE space_id=%(space)s AND start_at <= %(step)s
+                AND (end_at IS NULL OR end_at > %(step)s)
+            ORDER BY kind, position_override, record_id
+            """,
+            {"space": self._space_id, "step": step, "previous": self._step},
+        ):
+            key = row["kind"], row["record_id"], row["start_at"]
+            body = row["body"]
+            if body is None:
+                try:
+                    body = self._bodies[key]
+                except KeyError as exc:
+                    raise PersistenceIntegrityError("missing record interval body") from exc
+            bodies[key] = row["body"] = body
+            yield row
+        self._step = step
+        self._bodies = bodies
+
+
+def _export_import(
+    conn: Connection[Any], space_id: str, step: int, *, rows: _SnapshotGraphRows | None = None,
+) -> dict[str, list[Any]]:
     graph: dict[str, list[Any]] = {kind: [] for kind in _KEYS}
-    for row in conn.execute(
+    active = rows.rows(step) if rows is not None else conn.execute(
         """
         SELECT kind, record_id, body FROM dungeonmind.knowledge_record_versions
         WHERE space_id=%s AND start_at <= %s AND (end_at IS NULL OR end_at > %s)
         ORDER BY kind, position_override, record_id
         """,
         (space_id, step, step),
-    ):
+    )
+    for row in active:
         kind, body = row["kind"], row["body"]
         if body[_KEYS[kind]] != row["record_id"]:
             raise PersistenceIntegrityError("stored record identity mismatch")
@@ -115,12 +157,13 @@ def _export_import(conn: Connection[Any], space_id: str, step: int) -> dict[str,
 def _record_graph(
     conn: Connection[Any], target: KnowledgeRevision | RecordRevision, step: int,
     *, keep_models: Callable[[DecodedKnowledgeContent], None] | None = None,
+    rows: _SnapshotGraphRows | None = None,
 ) -> dict[str, Any]:
     """Use native order and defaults for a record append or its deletion checkpoint."""
     # An original snapshot may have order overrides or omitted model defaults.
     # Its child follows the same native encoder as a snapshot publication.
     entities, assertions, aliases, evidence = _decode_native_graph_rows(
-        _export_import(conn, target.space_id, step), target.graph_schema,
+        _export_import(conn, target.space_id, step, rows=rows), target.graph_schema,
     )
     entity_rows = {row.entity_id: row for row in entities}
     assertion_rows = {row.assertion_id: row for row in assertions}
@@ -174,7 +217,8 @@ def _profile_link(
 
 
 def _v1_graph(
-    conn: Connection[Any], space: str, rid: str, step: int, *, retired: bool, operations: object
+    conn: Connection[Any], space: str, rid: str, step: int, *, retired: bool, operations: object,
+    rows: _SnapshotGraphRows | None = None,
 ) -> tuple[dict[str, Any], KnowledgePublicationReceipt | None]:
     # An imported graph keeps its exact array order even if a later record
     # exists. Later v1 headers require a verified deletion or profile change.
@@ -190,7 +234,7 @@ def _v1_graph(
         (space, step),
     ).fetchone()
     if prior_append is None and not _checkpoint_candidate(operations):
-        return _export_import(conn, space, step), None
+        return _export_import(conn, space, step, rows=rows), None
     child, actual = _publication_header(conn, space, rid, retired=retired)
     if not isinstance(child, KnowledgeRevision) or not child.parent_revision_id or step != actual:
         raise PersistenceIntegrityError("invalid checkpoint position")
@@ -209,15 +253,15 @@ def _v1_graph(
         raise PersistenceIntegrityError("invalid checkpoint parent position")
     if not checkpoint:
         receipt = _profile_link(conn, parent, child, step)
-        graph = _record_graph(conn, child, step)
+        graph = _record_graph(conn, child, step, rows=rows)
         if not retired:
             from .record_export import _verify_suffix
 
             if isinstance(parent, RecordRevision):
-                _verify_suffix(conn, space, parent, previous)
+                _verify_suffix(conn, space, parent, previous, rows=rows)
             elif (
                 parent.graph_payload_sha256 != child.graph_payload_sha256
-                or _read_imported_revision(conn, space, parent.revision_id) is None
+                or _read_imported_revision(conn, space, parent.revision_id, rows=rows) is None
             ):
                 raise PersistenceIntegrityError("record profile parent drift")
             # The caller verifies the command against the reconstructed canonical bytes.
@@ -225,13 +269,14 @@ def _v1_graph(
         return graph, None
     _verify_checkpoint_decision(conn, parent, child)
     if prior_append is not None:
-        return _record_graph(conn, child, step), None
-    return _export_import(conn, space, step), None
+        return _record_graph(conn, child, step, rows=rows), None
+    return _export_import(conn, space, step, rows=rows), None
 
 
 def _read_imported_revision(
     conn: Connection[Any], space_id: str, revision_id: str,
     *, keep_rows: Callable[[dict[str, Any]], None] | None = None,
+    rows: _SnapshotGraphRows | None = None,
 ) -> tuple[StoredKnowledgeRevision, int] | None:
     # Resolve only the pinned publication. A missing event for a retained
     # header indicates damage, not an absent revision.
@@ -259,6 +304,7 @@ def _read_imported_revision(
         row["event_id"],
         retired=False,
         operations=payload.get("operation_ids") if isinstance(payload, dict) else None,
+        rows=rows,
     )
     # Preserve original v1 verification, including the full canonical digest
     # and the envelope fingerprint. This is deliberately a full export.

@@ -3,11 +3,15 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from psycopg import Connection
 
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.application.vnext.records import StoredKnowledgeRevision
 from dungeonmind.domain.errors import PersistenceIntegrityError
-from dungeonmind.infrastructure.postgres import record_import
+from dungeonmind.infrastructure.postgres import (
+    PostgresNativeSourceEvidenceRepository,
+    record_import,
+)
 from dungeonmind.infrastructure.postgres.record_profile import PostgresRecordProfileRepository
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.test_postgres_record_add import admitted
@@ -81,11 +85,31 @@ def test_append_profile_and_followup_admission_preserve_pins(admitted, monkeypat
     intent = source.prepare(db)
     source.dispatch(db, intent)
     newer = source.read(db, intent).publication_receipt.published_revision_id
+    transferred = []
+    execute = Connection.execute
+
+    def observe_interval_bodies(conn, query, *args, **kwargs):
+        cursor = execute(conn, query, *args, **kwargs)
+        if "THEN NULL ELSE body END AS body" not in str(query):
+            return cursor
+        rows = list(cursor)
+        transferred.append((len(rows), sum(row["body"] is not None for row in rows)))
+        return rows
+
     def unexpected_decode(_stored):
         pytest.fail("export decoded an already verified canonical Graph")
 
     with monkeypatch.context() as export:
         export.setattr(StoredKnowledgeRevision, "graph_payload", property(unexpected_decode))
+        export.setattr(Connection, "execute", observe_interval_bodies)
+        verified = PostgresNativeSourceEvidenceRepository(db)._read_record_graph(SPACE, newer)
+        profile, ancestor, head = transferred
+        assert profile[0] == profile[1] > 0
+        assert ancestor[0] > ancestor[1] == 0
+        assert head[0] > head[1] > 0
+        transferred.clear()
+        assert _export(db, newer) == verified._payload_json.encode()
+        assert transferred == [profile, ancestor, head]
         assert _export(db, newer) != original
         assert _export(db, rid) == _export(db, child) == original
     assert _apply(db, rid) == receipt
