@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from itertools import islice
+from itertools import chain, islice
 from typing import Any
 
 from psycopg import Connection
@@ -32,6 +32,7 @@ _HISTORY_BATCH_SIZE = 64
 def _verify_batch_endpoints(
     conn: Connection[Any], space: str, revisions: list[tuple[int, RecordRevision, str]],
     *, reuse_openings: _SnapshotGraphRows | None = None,
+    anchor: tuple[_SnapshotGraphRows, int] | None = None,
 ) -> None:
     # Keep the original per-publication bounds. One extra row is enough to detect drift.
     rows_by_step: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -41,11 +42,11 @@ def _verify_batch_endpoints(
         FROM unnest(%s::bigint[], %s::bigint[], %s::bigint[])
              AS batch(step, opening_limit, closing_limit)
         CROSS JOIN LATERAL (
-            (SELECT true AS opening, kind, record_id, position_override, body, end_at
+            (SELECT true AS opening, kind, record_id, position_override, body, end_at, start_at
              FROM dungeonmind.knowledge_record_versions
              WHERE space_id=%s AND start_at=batch.step LIMIT batch.opening_limit)
             UNION ALL
-            (SELECT false, kind, record_id, position_override, body, end_at
+            (SELECT false, kind, record_id, position_override, body, end_at, start_at
              FROM dungeonmind.knowledge_record_versions
              WHERE space_id=%s AND end_at=batch.step LIMIT batch.closing_limit)
         ) AS endpoint
@@ -64,6 +65,9 @@ def _verify_batch_endpoints(
         revision.verify_change(expected_id=receipt_revision_id, opened=opened, closed=closed)
         if reuse_openings is not None:
             reuse_openings.remember_openings(step, endpoints)
+    if anchor is not None:
+        rows, anchor_step = anchor
+        rows.remember_anchor_closings(anchor_step, chain.from_iterable(rows_by_step.values()))
 
 
 def _history_receipts(
@@ -139,7 +143,10 @@ def _verify_suffix(
             ):
                 raise PersistenceIntegrityError("record append changed parent descriptors or event")
             if not isinstance(parent, RecordRevision):
-                _verify_batch_endpoints(conn, space, revisions, reuse_openings=reuse_openings)
+                _verify_batch_endpoints(
+                    conn, space, revisions, reuse_openings=reuse_openings,
+                    anchor=(rows, parent_step) if rows is not None else None,
+                )
                 # Authenticate inherited rows once, using their original v1 order.
                 if _read_imported_revision(conn, space, parent.revision_id, rows=rows) is None:
                     raise PersistenceIntegrityError("missing imported record ancestor")
