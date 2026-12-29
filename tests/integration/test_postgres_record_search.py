@@ -138,28 +138,62 @@ def test_record_search_tokenizes_the_matching_literal_once(admitted, monkeypatch
     assert tokenized == ["scout", "Scout"]
 
 
-def test_warm_search_skips_assertion_json_decoding(admitted, monkeypatch):
+def test_warm_search_fetches_only_missing_assertion_bodies(admitted, monkeypatch):
     from dungeonmind.infrastructure.postgres import _assertion_rows
 
     db, receipt, make = admitted
     saved = _publish(db, make("person", receipt.publication_receipt.published_revision_id))
     cache = SelectiveFactCache()
-    decoded = 0
-    loads = _assertion_rows.loads
+    bodies_read = []
+    fetch = _assertion_rows._fetch_assertion_rows
 
-    def count(body):
-        nonlocal decoded
-        assert isinstance(body, bytes)
-        decoded += 1
-        return loads(body)
+    def observe(conn, statement, params, *, wire=False):
+        rows = fetch(conn, statement, params, wire=wire)
+        bodies_read.append(tuple(row["record_id"] for row in rows))
+        return rows
 
-    monkeypatch.setattr(_assertion_rows, "loads", count)
-    args = db, saved.published_revision_id, ["Scout"], monkeypatch
-    expected = _compare(*args, cache=cache)
-    assert expected["Scout"].hits
-    assert decoded == 1
-    assert _compare(*args, cache=cache) == expected
-    assert decoded == 1
+    monkeypatch.setattr(_assertion_rows, "_fetch_assertion_rows", observe)
+    rid = saved.published_revision_id
+    scout = _compare(db, rid, ["Scout"], monkeypatch, cache=cache)["Scout"]
+    assert scout.hits
+    scout_id = scout.hits[0].admitted_match_assertions[0].assertion_id
+    assert bodies_read == [(scout_id,)]
+    bodies_read.clear()
+
+    query = "Scout Guide"
+    expected = _compare(db, rid, [query], monkeypatch, cache=cache)
+    guide_id, = (
+        assertion.assertion_id for assertion in expected[query].hits[0].admitted_match_assertions
+        if assertion.assertion_id != scout_id
+    )
+    assert bodies_read == [(guide_id,)]
+    bodies_read.clear()
+    assert _compare(db, rid, [query], monkeypatch, cache=cache) == expected
+    assert bodies_read == []
+
+
+def test_warm_search_rejects_body_that_does_not_match_selected_seal(admitted, monkeypatch):
+    from dungeonmind.domain.errors import PersistenceIntegrityError
+    from dungeonmind.infrastructure.postgres import _assertion_rows
+
+    db, receipt, make = admitted
+    saved = _publish(db, make("person", receipt.publication_receipt.published_revision_id))
+    cache = SelectiveFactCache()
+    rid = saved.published_revision_id
+    assert _compare(db, rid, ["Scout"], monkeypatch, cache=cache)["Scout"].hits
+
+    fetch = _assertion_rows._fetch_assertion_rows
+
+    def changed_body(conn, statement, params, *, wire=False):
+        assert "record_id=ANY" in statement
+        rows = fetch(conn, statement, params, wire=wire)
+        assert len(rows) == 1
+        rows[0]["body"] += b" "
+        return rows
+
+    monkeypatch.setattr(_assertion_rows, "_fetch_assertion_rows", changed_body)
+    with pytest.raises(PersistenceIntegrityError, match="selected assertion body drift"):
+        _compare(db, rid, ["Scout Guide"], monkeypatch, cache=cache)
 
 
 def test_admission_before_limit(admitted, monkeypatch):

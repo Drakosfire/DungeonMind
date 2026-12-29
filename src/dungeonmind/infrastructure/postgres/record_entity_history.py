@@ -4,7 +4,7 @@ from typing import Any
 
 from psycopg import Connection
 
-from ._assertion_rows import _fetch_assertion_rows
+from ._assertion_rows import _AssertionRowCache, _fetch_assertion_rows
 
 _SUBJECT = """
     SELECT record_id,body FROM dungeonmind.knowledge_record_versions
@@ -13,6 +13,12 @@ _SUBJECT = """
 _RELATED = """
     SELECT record_id,body FROM dungeonmind.knowledge_record_versions
     WHERE kind='assertions' AND (body->>'subject_entity_id') COLLATE "C"=ANY(%(ids)s::text[])
+"""
+_RELATED_INCOMING = """
+    SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+    WHERE kind='assertions' AND body#>>'{value,kind}'='entity_ref'
+      AND (body#>>'{value,entity_id}') COLLATE "C"=ANY(%(ids)s::text[])
+      AND (body->>'subject_entity_id') COLLATE "C"<>ALL(%(ids)s::text[])
 """
 _INCOMING = """
     SELECT record_id,body FROM dungeonmind.knowledge_record_versions
@@ -53,10 +59,27 @@ def _entity_candidates(
 
 
 def _related_subjects(
-    conn: Connection[Any], space: str, event: int, ids: tuple[str, ...], *, wire: bool = False
+    conn: Connection[Any], space: str, event: int, ids: tuple[str, ...]
 ) -> list[dict[str, Any]]:
     if not ids:
         return []
     return _fetch_assertion_rows(
-        conn, _RELATED + _INTERVAL, dict(space=space, event=event, ids=list(ids)), wire=wire
+        conn, _RELATED + _INTERVAL, dict(space=space, event=event, ids=list(ids))
     )
+
+
+def _related_claims(
+    conn: Connection[Any],
+    space: str,
+    event: int,
+    ids: tuple[str, ...],
+    assertion_cache: _AssertionRowCache | None,
+) -> list[dict[str, Any]]:
+    if not ids:
+        return []
+    # Internal edges (including self loops) are already in the subject set.
+    statement = _RELATED + _INTERVAL + " UNION ALL " + _RELATED_INCOMING + _INTERVAL
+    params = dict(space=space, event=event, ids=list(ids))
+    if assertion_cache is None:
+        return _fetch_assertion_rows(conn, statement, params)
+    return assertion_cache.select(conn, statement, params)

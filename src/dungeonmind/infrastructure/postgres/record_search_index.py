@@ -63,16 +63,16 @@ def _search_candidates(
     """Return exact candidates and their lookup terms. A match grants no access."""
     terms = {"p" + normalized, "t" + normalized}
     terms.update("w" + token for token in tokenize_search_text(normalized))
-    params = dict(space=space, event=event)
+    params: dict[str, Any] = dict(space=space, event=event)
     policy = conn.execute("SELECT dungeonmind.record_search_policy() AS policy").fetchone()
-    wire = assertion_cache is not None
     indexed = policy["policy"] == _POLICY
     if indexed:
-        rows = _fetch_assertion_rows(
-            conn, _SEARCH, {**params, "keys": _keys(space, terms)}, wire=wire
+        params["keys"] = _keys(space, terms)
+        rows = (
+            _fetch_assertion_rows(conn, _SEARCH, params)
+            if assertion_cache is None
+            else assertion_cache.select(conn, _SEARCH, params)
         )
-        if assertion_cache is not None:
-            assertion_cache.load(rows)
     else:
         # Preserve exact matching across interpreter upgrades until index rebuild.
         rows = _fetch_assertion_rows(
