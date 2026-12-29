@@ -2,8 +2,8 @@ import json
 from dataclasses import replace
 from datetime import timedelta
 
-from psycopg import Connection
 import pytest
+from psycopg import Connection
 
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.domain.errors import PersistenceIntegrityError

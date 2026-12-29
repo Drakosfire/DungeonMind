@@ -171,7 +171,8 @@ class _SnapshotGraphRows:
         for row in endpoints:
             end = row["end_at"]
             if not row["opening"] and end is not None and row["start_at"] <= anchor < end:
-                self._verified_closings[row["kind"], row["record_id"], row["start_at"]] = row["body"]
+                key = row["kind"], row["record_id"], row["start_at"]
+                self._verified_closings[key] = row["body"]
                 self._verified_close_steps.add(end)
 
     def rows(self, step: int) -> Iterator[dict[str, Any]]:
