@@ -876,7 +876,8 @@ def _partitioned_matches(
         shortest: dict[int, int] = {}
         for part in group:
             start, end = part.pin.start_byte, part.pin.end_byte
-            shortest[start] = min(shortest.get(start, end), end)
+            if start not in shortest or end < shortest[start]:
+                shortest[start] = end
         for parent in group:
             start, end = parent.pin.start_byte, parent.pin.end_byte
             if not parent.matched_terms or shortest[start] >= end:
