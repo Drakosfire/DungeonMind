@@ -62,6 +62,7 @@ from .ports import (
     StoredNativeTextSource,
     StoredNativeTextSpan,
 )
+from .provenance import _ArtifactFact, _RevisionFact
 from .record_revision import RecordGraphRead, RecordGraphRequired, RecordRevision
 from .records import (
     ParsedAssertion,
@@ -676,8 +677,8 @@ def _eligible_evidence(
 def _metadata_allowed(
     context: NativeTextSourceAccessContext,
     evidence: ParsedEvidenceRef,
-    artifact: SourceArtifactV3,
-    revision: SourceRevisionV2,
+    artifact: SourceArtifactV3 | _ArtifactFact,
+    revision: SourceRevisionV2 | _RevisionFact,
 ) -> bool:
     """One owner for the shared metadata identity and access decision."""
     if artifact.source_artifact_id != evidence.source_artifact_id:
@@ -690,13 +691,15 @@ def _metadata_allowed(
         raise NativeTextSourceAccessIntegrityError("revision identity mismatch")
     if revision.body_storage != "dm_native_utf8_body_v1":
         raise NativeTextSourceAccessIntegrityError("body storage kind mismatch")
+    schemas = (
+        artifact.annotation_schemas if isinstance(artifact, _ArtifactFact)
+        else (item.schema_term for item in artifact.domain_metadata)
+    )
     return _contract_visibility_visible(
         artifact,
         audience=context.audience_labels,
         declared_labels=context.declared_visibility_labels,
-    ) and all(
-        item.schema_term in context.source_annotation_schemas for item in artifact.domain_metadata
-    )
+    ) and all(schema in context.source_annotation_schemas for schema in schemas)
 
 
 def list_admitted_native_text_sources(
@@ -729,8 +732,8 @@ def list_admitted_native_text_sources(
         complete, sources = True, []
         for (artifact_id, revision_id), evidence in sorted(pairs.items()):
             artifact, revision = (
-                snapshot.provenance.get_artifact(artifact_id),
-                snapshot.provenance.get_revision(revision_id),
+                snapshot.provenance._artifact_facts.get(artifact_id),
+                snapshot.provenance._revision_facts.get(revision_id),
             )
             if artifact is None or revision is None:
                 complete = False
@@ -745,8 +748,8 @@ def list_admitted_native_text_sources(
             if allowed:
                 sources.append(
                     NativeTextSourceMetadata(
-                        source_artifact=artifact.model_copy(deep=True),
-                        source_revision=revision.model_copy(deep=True),
+                        source_artifact=artifact.to_model(),
+                        source_revision=revision.to_model(),
                         evidence_ref_ids=allowed,
                         origin=snapshot.get_origin(artifact_id, revision_id),
                     )

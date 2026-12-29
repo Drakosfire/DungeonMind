@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
-from dungeonmind.domain.canonical import canonical_json, canonical_sha256
+from dungeonmind.domain.canonical import canonical_sha256
 
 from .admission import AlwaysAdmitPolicy, collect_evidence_dependencies, project_assertion_evidence
 from .entity_reads import (
@@ -263,7 +263,7 @@ def _source_support_for_evidence(
     artifacts: list[EntityReadSourceArtifact] = []
     authorizations: list[_SourceAuthorizationIdentity] = []
     for artifact_id in sorted(set(artifact_ids)):
-        artifact = snapshot.get_artifact(artifact_id)
+        artifact = snapshot._artifact_facts.get(artifact_id)
         if artifact is None:
             continue
         artifacts.append(
@@ -278,14 +278,12 @@ def _source_support_for_evidence(
         authorizations.append(
             _SourceAuthorizationIdentity(
                 source_artifact_id=artifact.source_artifact_id,
-                visibility_json=canonical_json(
-                    artifact.visibility.model_dump(mode="json")
-                ),
+                visibility_json=artifact.visibility_json,
             )
         )
     revisions: list[EntityReadSourceRevision] = []
     for revision_id in sorted(set(revision_ids)):
-        revision = snapshot.get_revision(revision_id)
+        revision = snapshot._revision_facts.get(revision_id)
         if revision is None:
             continue
         revisions.append(

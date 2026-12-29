@@ -861,7 +861,7 @@ def test_ordered_assertion_evidence_batch_reuses_one_provenance_snapshot(monkeyp
     assert context.source_reader.snapshot_call_count == before
 
 
-def test_sealed_provenance_getter_copies_once_and_membership_does_not_copy(monkeypatch):
+def test_provenance_rebuilds_detached_wire_models_only_for_public_getters(monkeypatch):
     from dataclasses import replace
 
     context, _ = _lab_context(entities=[Entity(entity_id="A")], assertions=[])
@@ -870,19 +870,19 @@ def test_sealed_provenance_getter_copies_once_and_membership_does_not_copy(monke
     )
     artifact = snapshot.get_artifact("src:lab")
     assert artifact is not None
-    copies = []
-    original = type(artifact).model_copy
+    reads = []
+    original = type(artifact).model_validate_json
 
-    def counted(model, *args, **kwargs):
-        copies.append(model)
-        return original(model, *args, **kwargs)
+    def counted(cls, data, *args, **kwargs):
+        reads.append(data)
+        return original(data, *args, **kwargs)
 
-    monkeypatch.setattr(type(artifact), "model_copy", counted)
+    monkeypatch.setattr(type(artifact), "model_validate_json", classmethod(counted))
     assert "src:lab" in snapshot.artifacts_by_id
-    assert not copies
+    assert not reads
     first = snapshot.get_artifact("src:lab")
-    assert first == artifact and len(copies) == 1
+    assert first == artifact and len(reads) == 1
     second = snapshot.get_artifact("src:lab")
-    assert second == first and second is not first and len(copies) == 2
+    assert second == first and second is not first and len(reads) == 2
     loose = replace(snapshot, artifacts_by_id={"src:lab": artifact})
-    assert loose.get_artifact("src:lab") is not artifact and len(copies) == 3
+    assert loose.get_artifact("src:lab") is not artifact and len(reads) == 3

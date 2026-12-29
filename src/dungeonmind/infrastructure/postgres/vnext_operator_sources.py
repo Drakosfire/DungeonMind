@@ -24,7 +24,9 @@ from dungeonmind.application.vnext.ports import (
 )
 from dungeonmind.application.vnext.provenance import (
     KnowledgeProvenanceSnapshot,
+    _ArtifactFact,
     _build_snapshot_from_loaded,
+    _RevisionFact,
 )
 from dungeonmind.contracts.evidence import SourceStatus
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor
@@ -532,8 +534,12 @@ class _PostgresOperatorSourceView:
         base = self._base.get_native_metadata_snapshot(
             artifact_ids=artifact_ids, revision_ids=revision_ids,
         )
-        artifacts = dict(base.provenance.artifacts_by_id)
-        revisions = dict(base.provenance.revisions_by_id)
+        artifacts: dict[str, SourceArtifactV3 | _ArtifactFact] = dict(
+            base.provenance._artifact_facts
+        )
+        revisions: dict[str, SourceRevisionV2 | _RevisionFact] = dict(
+            base.provenance._revision_facts
+        )
         if artifact_ids or revision_ids:
             with self._database.transaction() as conn:
                 rows = conn.execute(

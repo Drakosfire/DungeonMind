@@ -38,6 +38,7 @@ from dungeonmind.application.vnext.provenance import (
     CoherentInMemoryView,
     InMemoryKnowledgeSourceReader,
     KnowledgeProvenanceSnapshot,
+    _batch_provenance_projector,
     provenance_snapshot_fingerprint,
 )
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
@@ -1301,6 +1302,37 @@ def test_44_provenance_snapshot_deeply_immutable(
         snapshot.artifacts_by_id.extra = "x"  # type: ignore[attr-defined]
 
 
+def test_admission_and_batch_projection_share_immutable_provenance(org_context, monkeypatch):
+    context, reader = org_context
+    artifact_id = "src:ownership-document"
+    revision_id = "srcrev:ownership-document-v1"
+    union = reader.get_provenance_snapshot(
+        artifact_ids=[artifact_id], revision_ids=[revision_id],
+    )
+    artifact = union.get_artifact(artifact_id)
+    assert artifact is not None
+    artifact.foreign_refs.append("caller-owned-reference")
+    assert "caller-owned-reference" not in union.get_artifact(artifact_id).foreign_refs
+
+    def no_model(*args, **kwargs):
+        pytest.fail("Core provenance read materialized or copied a mutable source model")
+
+    for model in (SourceArtifactV3, SourceRevisionV2):
+        monkeypatch.setattr(model, "model_validate_json", classmethod(no_model))
+        monkeypatch.setattr(model, "model_copy", no_model)
+
+    project = _batch_provenance_projector(
+        union, error_type=KnowledgeReadContextIntegrityError,
+    )
+    item = project((artifact_id,), (revision_id,))
+    assert item.fingerprint == union.fingerprint
+    assert item._artifact_facts[artifact_id] is union._artifact_facts[artifact_id]
+    assert item._revision_facts[revision_id] is union._revision_facts[revision_id]
+    assert context.admit_candidates(
+        ["asrt:priya-owns-retrieval-apr"]
+    ).admitted_assertion_ids == ("asrt:priya-owns-retrieval-apr",)
+
+
 def test_coherent_view_does_not_preload_large_store() -> None:
     artifacts = {
         f"src:art-{index:04d}": SourceArtifactV3(
@@ -1593,6 +1625,8 @@ def test_admit_rejects_reader_widened_requested_source_set(
 def test_malicious_policy_cannot_poison_subsequent_candidates(
     org_context: tuple[KnowledgeReadContext, Any],
 ) -> None:
+    snapshots = []
+
     class PoisonPolicy:
         policy_id = "organization.memory.admit.v1"
 
@@ -1600,6 +1634,7 @@ def test_malicious_policy_cannot_poison_subsequent_candidates(
             request = kwargs["request"]
             request.audience_labels.append("organization:leadership")
             provenance = kwargs["provenance"]
+            snapshots.append(provenance)
             artifact = provenance.artifacts_by_id.get("src:ownership-document")
             if artifact is not None:
                 artifact.status = "retracted"  # type: ignore[misc]
@@ -1621,6 +1656,16 @@ def test_malicious_policy_cannot_poison_subsequent_candidates(
         "asrt:marco-owns-retrieval-sep",
         "asrt:priya-owns-retrieval-apr",
     )
+
+    first, second = snapshots
+    assert first is not second
+    assert first.artifacts_by_id is not second.artifacts_by_id
+    fact = first._artifact_facts["src:ownership-document"]
+    assert fact is second._artifact_facts["src:ownership-document"]
+    with pytest.raises(TypeError):
+        first._artifact_facts["src:ownership-document"] = None  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        fact.status = "retracted"  # type: ignore[misc]
 
 
 def test_45_one_admission_operation_one_snapshot(
