@@ -6,7 +6,14 @@ from typing import Any
 
 from psycopg import Connection
 
+from dungeonmind.application.vnext.records import (
+    ParsedAssertion,
+    ParsedLiteralValue,
+    ParsedTermRefValue,
+)
 from dungeonmind.application.vnext.search_normalize import tokenize_search_text
+
+from ._assertion_rows import _AssertionRowCache, _fetch_assertion_rows
 
 _POLICY = f"python-lower-ascii-v1/{unicodedata.unidata_version}"
 _INTERVAL = """
@@ -28,7 +35,14 @@ def _keys(space: str, terms: set[str]) -> list[bytes]:
     return sorted(sha256(prefix + term.encode()).digest() for term in terms)
 
 
-def _terms(body: dict[str, Any]) -> set[str]:
+def _terms(body: dict[str, Any] | ParsedAssertion) -> set[str]:
+    if isinstance(body, ParsedAssertion):
+        terms = {"p" + body.predicate}
+        if isinstance(body.value, ParsedTermRefValue):
+            terms.add("t" + body.value.term)
+        elif isinstance(body.value, ParsedLiteralValue) and isinstance(body.value.value, str):
+            terms.update("w" + token for token in tokenize_search_text(body.value.value))
+        return terms
     terms = {"p" + body["predicate"]}
     value = body["value"]
     if value["kind"] == "term_ref":
@@ -39,23 +53,35 @@ def _terms(body: dict[str, Any]) -> set[str]:
 
 
 def _search_candidates(
-    conn: Connection[Any], space: str, event: int, normalized: str
+    conn: Connection[Any],
+    space: str,
+    event: int,
+    normalized: str,
+    *,
+    assertion_cache: _AssertionRowCache | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, tuple[str, ...]]]:
     """Return exact candidates and their lookup terms. A match grants no access."""
     terms = {"p" + normalized, "t" + normalized}
     terms.update("w" + token for token in tokenize_search_text(normalized))
     params = dict(space=space, event=event)
     policy = conn.execute("SELECT dungeonmind.record_search_policy() AS policy").fetchone()
+    wire = assertion_cache is not None
     if policy["policy"] == _POLICY:
-        rows = conn.execute(_SEARCH, {**params, "keys": _keys(space, terms)})
+        rows = _fetch_assertion_rows(
+            conn, _SEARCH, {**params, "keys": _keys(space, terms)}, wire=wire
+        )
     else:
         # Preserve exact matching across interpreter upgrades until index rebuild.
-        rows = conn.execute(
+        rows = _fetch_assertion_rows(
+            conn,
             "SELECT record_id,body FROM dungeonmind.knowledge_record_versions "
             + _INTERVAL
             + " AND kind='assertions'",
             params,
+            wire=wire,
         )
+    if assertion_cache is not None:
+        assertion_cache.load(rows)
     candidates: list[dict[str, Any]] = []
     matches: dict[str, list[str]] = {}
     for row in rows:

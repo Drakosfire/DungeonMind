@@ -18,6 +18,7 @@ from dungeonmind.contracts.vnext.domain import Entity
 from dungeonmind.contracts.vnext.projection import ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
+from ._assertion_rows import _AssertionRowCache
 from ._selective_fact_cache import SelectiveFactCache
 from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_assertion import RecordAssertionProjection, _retained_selection
@@ -58,14 +59,21 @@ def _search_at(
 ) -> SearchResult:
     raw, normalized = _require_query(query)
     _require_limit(limit)
-    rows, matches = _search_candidates(conn, pin.space_id, event, normalized)
+    audience = isinstance(projection.request, ProjectionRequestV2)
+    assertion_cache = (
+        _AssertionRowCache(fact_cache, (pin.space_id, pin.revision_id), audience=audience)
+        if fact_cache is not None else None
+    )
+    rows, matches = _search_candidates(
+        conn, pin.space_id, event, normalized, assertion_cache=assertion_cache
+    )
     facts = _candidate_facts(
         conn,
         pin,
         rows,
         event=event,
-        audience=isinstance(projection.request, ProjectionRequestV2),
-        fact_cache=fact_cache,
+        audience=audience,
+        assertion_cache=assertion_cache,
     )
     entities = {item.subject_entity_id for item in facts.assertions.values()}
     # Opaque ID lookup is separate from normalizing lexical matches. A NUL

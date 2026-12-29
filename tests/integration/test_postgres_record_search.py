@@ -3,7 +3,7 @@
 from functools import partial
 
 import pytest
-from psycopg import Connection
+from psycopg import Cursor
 
 from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy, ExcludeByAssertionIdPolicy
 from dungeonmind.application.vnext.errors import SearchReadIntegrityError
@@ -56,7 +56,7 @@ def _compare(
         domain_policy=policy,
         source_reader=access.source_view,
     )
-    execute = Connection.execute
+    execute = Cursor.execute
 
     def observe(conn, sql, *args, **kwargs):
         if "knowledge_record_versions" in str(sql):
@@ -82,7 +82,7 @@ def _compare(
             source_projection=lambda _, rows: [row[0] for row in rows],
         )
         with monkeypatch.context() as guard:
-            guard.setattr(Connection, "execute", observe)
+            guard.setattr(Cursor, "execute", observe)
             results[query] = read()
             assert results[query] == expected
             with pytest.raises(PermissionError):
@@ -136,6 +136,30 @@ def test_record_search_tokenizes_the_matching_literal_once(admitted, monkeypatch
     results = _compare(db, saved.published_revision_id, ["Scout"], monkeypatch)
     assert results["Scout"].hits
     assert tokenized == ["scout", "Scout"]
+
+
+def test_warm_search_skips_assertion_json_decoding(admitted, monkeypatch):
+    from dungeonmind.infrastructure.postgres import _assertion_rows
+
+    db, receipt, make = admitted
+    saved = _publish(db, make("person", receipt.publication_receipt.published_revision_id))
+    cache = SelectiveFactCache()
+    decoded = 0
+    loads = _assertion_rows.loads
+
+    def count(body):
+        nonlocal decoded
+        assert isinstance(body, bytes)
+        decoded += 1
+        return loads(body)
+
+    monkeypatch.setattr(_assertion_rows, "loads", count)
+    args = db, saved.published_revision_id, ["Scout"], monkeypatch
+    expected = _compare(*args, cache=cache)
+    assert expected["Scout"].hits
+    assert decoded == 1
+    assert _compare(*args, cache=cache) == expected
+    assert decoded == 1
 
 
 def test_admission_before_limit(admitted, monkeypatch):
@@ -260,9 +284,11 @@ def test_candidate_facts_share_only_exact_metadata(audience):
 
 
 def test_cached_claim_rechecks_body_and_current_support_role():
+    from json import dumps
     from types import SimpleNamespace
 
     from dungeonmind.domain.errors import PersistenceIntegrityError
+    from dungeonmind.infrastructure.postgres._assertion_rows import _AssertionRowCache
     from dungeonmind.infrastructure.postgres.record_neighborhood import _candidate_facts
     from tests.unit.test_vnext_knowledge_read_context import (
         INDEPENDENT_EVIDENCE_GROUPS,
@@ -306,14 +332,16 @@ def test_cached_claim_rechecks_body_and_current_support_role():
     head = SimpleNamespace(
         space_id="w", revision_id="r", domain_contract_ref=None, semantic_profile_ref=None
     )
-    read = partial(
-        _candidate_facts,
-        SimpleNamespace(execute=query),
-        head,
-        [{"record_id": "asrt:one", "body": body}],
-        audience=False,
-        fact_cache=SelectiveFactCache(),
-    )
+    cache = SelectiveFactCache()
+
+    def read():
+        batch = _AssertionRowCache(cache, (head.space_id, head.revision_id), audience=False)
+        rows = [{"record_id": "asrt:one", "body": dumps(body).encode()}]
+        batch.load(rows)
+        return _candidate_facts(
+            SimpleNamespace(execute=query), head, rows, audience=False, assertion_cache=batch
+        )
+
     first = read().assertions["asrt:one"]
     assert read().assertions["asrt:one"] is first
     body["predicate"] = "organization:leads"
