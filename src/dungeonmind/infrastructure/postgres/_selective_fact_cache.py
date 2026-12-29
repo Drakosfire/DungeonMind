@@ -42,6 +42,12 @@ class SelectiveFactCache:
         self._wire_bytes = 0
         self._lock = Lock()
 
+    def _recently_used(self, pin: tuple[str, str], family: str) -> bool:
+        """Hint whether a compact read is likely to reuse assertions."""
+        with self._lock:
+            key = next(reversed(self._entries), None)
+            return key is not None and key[:3] == (*pin, family)
+
     def _read(
         self,
         pin: tuple[str, str],
