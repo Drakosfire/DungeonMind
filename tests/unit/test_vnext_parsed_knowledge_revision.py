@@ -24,6 +24,7 @@ from dungeonmind.application.vnext import (
     ParsedSemanticProfileRef,
     RevisionStructuralIntegrityError,
     build_parsed_knowledge_revision,
+    builder,
     compute_compatibility_key,
     thaw_json_value,
 )
@@ -311,6 +312,41 @@ def test_05_assertions_retrievable_by_exact_id() -> None:
     assert asrt.subject_entity_id == "ent:alice"
     assert asrt.predicate == "corp:owns"
     assert parsed.get_assertion("asrt:missing") is None
+
+
+def test_shared_assertion_metadata_is_parsed_once_per_graph(monkeypatch) -> None:
+    first, second, *_ = _make_sample_assertions()
+    shared = first.model_copy(update={
+        "assertion_id": "asrt:charlie-owns-alpha",
+        "subject_entity_id": "ent:charlie",
+    })
+    assert first.metadata is shared.metadata
+
+    def build():
+        return build_parsed_knowledge_revision(
+            revision=_make_base_revision(),
+            entities=_make_sample_entities(),
+            assertions=[first, shared, second],
+            evidence=_make_sample_evidence(),
+        )
+
+    expected = build()
+    calls = []
+    original = builder._parse_assertion_metadata
+
+    def count(meta, *, assertion_id):
+        calls.append(assertion_id)
+        return original(meta, assertion_id=assertion_id)
+
+    monkeypatch.setattr(builder, "_parse_assertion_metadata", count)
+    parsed = build()
+    assert parsed == expected
+    assert calls == [first.assertion_id, second.assertion_id]
+    assert parsed.assertions_by_id[shared.assertion_id].subject_entity_id == "ent:charlie"
+
+    calls.clear()
+    assert build() == expected
+    assert calls == [first.assertion_id, second.assertion_id]
 
 
 def test_06_aliases_retrievable_by_exact_id() -> None:
