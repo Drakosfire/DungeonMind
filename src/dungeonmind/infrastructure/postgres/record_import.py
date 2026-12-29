@@ -120,6 +120,7 @@ class _SnapshotGraphRows:
         self._conn = conn
         self._space_id = space_id
         self.target_step = target_step
+        self._lineage: list[tuple[int, str]] | None = None
         self._step: int | None = None
         self._active_rows: list[dict[str, Any]] = []
         # PostgreSQL's C collation on kind and record_id sorts UTF-8 bytes,
@@ -129,6 +130,12 @@ class _SnapshotGraphRows:
         self._verified_steps: set[int] = set()
         self._models: dict[_SnapshotModelKey, BaseModel] = {}
         self._normalized: dict[int, dict[str, Any]] = {}
+
+    def publication_lineage(self) -> list[tuple[int, str]]:
+        """Reuse the checked event order across pins in this read snapshot."""
+        if self._lineage is None:
+            self._lineage = _lineage(self._conn, self._space_id)
+        return self._lineage
 
     def remember_openings(
         self, step: int, endpoints: Iterable[dict[str, Any]],

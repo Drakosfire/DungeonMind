@@ -11,6 +11,7 @@ from dungeonmind.application.vnext.records import StoredKnowledgeRevision
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import (
     PostgresNativeSourceEvidenceRepository,
+    record_export,
     record_import,
     vnext_knowledge,
 )
@@ -144,6 +145,14 @@ def test_append_profile_and_followup_admission_preserve_pins(
     def unexpected_decode(_stored):
         pytest.fail("export decoded an already verified canonical Graph")
 
+    lineage_reads = 0
+    read_lineage = record_export._lineage
+
+    def observe_lineage(conn, space):
+        nonlocal lineage_reads
+        lineage_reads += 1
+        return read_lineage(conn, space)
+
     profile_encodings = 0
     serialize = record_import.canonical_json
 
@@ -178,10 +187,13 @@ def test_append_profile_and_followup_admission_preserve_pins(
         export.setattr(Connection, "execute", observe_interval_bodies)
         export.setattr(record_import._SnapshotGraphRows, "decoded", observe_model_validation)
         export.setattr(record_import, "encode_native_graph_payload", observe_normalization)
+        export.setattr(record_export, "_lineage", observe_lineage)
+        export.setattr(record_import, "_lineage", observe_lineage)
         export.setattr(record_import, "canonical_json", observe_profile_json)
         export.setattr(vnext_knowledge, "canonical_json", observe_profile_json)
         verified = PostgresNativeSourceEvidenceRepository(db)._read_record_graph(SPACE, newer)
         assert profile_encodings == 1
+        assert lineage_reads == 1
         profile, ancestor, head = transferred
         assert profile[0] == profile[1] > 0
         assert ancestor == (0, 0)
@@ -194,8 +206,10 @@ def test_append_profile_and_followup_admission_preserve_pins(
         reused_metadata.clear()
         normalized.clear()
         profile_encodings = 0
+        lineage_reads = 0
         assert _export(db, newer) == verified._payload_json.encode()
         assert profile_encodings == 1
+        assert lineage_reads == 1
         assert transferred == [profile, ancestor, head]
         assert validated == expected_work
         assert normalized == expected_work

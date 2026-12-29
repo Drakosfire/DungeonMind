@@ -71,7 +71,7 @@ def _verify_suffix(
     *, rows: _SnapshotGraphRows | None = None,
 ) -> None:
     # Range membership and the actual publication chain must agree.
-    lineage = _lineage(conn, space)
+    lineage = _lineage(conn, space) if rows is None else rows.publication_lineage()
     try:
         target_index = lineage.index((step, target.revision_id))
     except ValueError as exc:
