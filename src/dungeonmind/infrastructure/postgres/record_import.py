@@ -121,6 +121,7 @@ class _SnapshotGraphRows:
         self._space_id = space_id
         self.target_step = target_step
         self._lineage: list[tuple[int, str]] | None = None
+        self._receipts: tuple[int, dict[str, list[dict[str, Any]]]] | None = None
         self._step: int | None = None
         self._active_rows: list[dict[str, Any]] = []
         # PostgreSQL's C collation on kind and record_id sorts UTF-8 bytes,
@@ -136,6 +137,17 @@ class _SnapshotGraphRows:
         if self._lineage is None:
             self._lineage = _lineage(self._conn, self._space_id)
         return self._lineage
+
+    def publication_receipts(
+        self, step: int, load: Callable[[], dict[str, list[dict[str, Any]]]],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Reuse receipt rows within the already loaded prefix of this snapshot."""
+        loaded = self._receipts
+        if loaded is not None and loaded[0] >= step:
+            return loaded[1]
+        receipts = load()
+        self._receipts = step, receipts
+        return receipts
 
     def remember_openings(
         self, step: int, endpoints: Iterable[dict[str, Any]],

@@ -66,6 +66,29 @@ def _verify_batch_endpoints(
             reuse_openings.remember_openings(step, endpoints)
 
 
+def _history_receipts(
+    conn: Connection[Any], space: str, through_step: int | None,
+) -> dict[str, list[dict[str, Any]]]:
+    receipt_query = (
+        _RECORD_RECEIPT_SELECT
+        + "WHERE space_id=%s AND schema_version='dm_knowledge_publication_receipt_v2'"
+    )
+    receipt_params: tuple[str | int, ...] = (space,)
+    if through_step is not None:
+        receipt_query += """
+          AND published_revision_id IN (
+              SELECT target_revision_id FROM dungeonmind.knowledge_head_events
+              WHERE space_id=%s AND event_id<=%s AND event_kind='publish'
+          )
+        """
+        receipt_params += (space, through_step)
+
+    publications: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in conn.execute(receipt_query, receipt_params):
+        publications[row["published_revision_id"]].append(row)
+    return publications
+
+
 def _verify_suffix(
     conn: Connection[Any], space: str, target: RecordRevision, step: int,
     *, rows: _SnapshotGraphRows | None = None,
@@ -77,23 +100,12 @@ def _verify_suffix(
     except ValueError as exc:
         raise PersistenceIntegrityError("record target is outside publication history") from exc
     parents = islice(reversed(lineage), len(lineage) - target_index, None)
-    receipt_query = (
-        _RECORD_RECEIPT_SELECT
-        + "WHERE space_id=%s AND schema_version='dm_knowledge_publication_receipt_v2'"
+    through_step = step if target_index < len(lineage) - 1 else None
+    publications = (
+        _history_receipts(conn, space, through_step)
+        if rows is None
+        else rows.publication_receipts(step, lambda: _history_receipts(conn, space, through_step))
     )
-    receipt_params: tuple[str | int, ...] = (space,)
-    if target_index < len(lineage) - 1:
-        receipt_query += """
-          AND published_revision_id IN (
-              SELECT target_revision_id FROM dungeonmind.knowledge_head_events
-              WHERE space_id=%s AND event_id<=%s AND event_kind='publish'
-          )
-        """
-        receipt_params += (space, step)
-
-    publications: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in conn.execute(receipt_query, receipt_params):
-        publications[row["published_revision_id"]].append(row)
 
     reuse_openings = rows if rows is not None and rows.target_step == step else None
     child = target
@@ -110,7 +122,7 @@ def _verify_suffix(
         for parent_step, parent_id in parent_batch:
             if child.parent_revision_id != parent_id:
                 raise PersistenceIntegrityError("record parent differs from publication history")
-            receipts = publications[child.revision_id]
+            receipts = publications.get(child.revision_id, ())
             if len(receipts) != 1:
                 raise PersistenceIntegrityError("expected one publication for record revision")
             receipt = _verify_record_receipt_v2(receipts[0])
