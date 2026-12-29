@@ -896,7 +896,9 @@ def search_admitted_native_spans(
 
     Candidate work is bounded by the existing one-to-four passage waves in a
     single source snapshot. A caller can keep more matches for its own ordering.
-    Incomplete results leave omitted evidence unexplored. With prefer_partitions,
+    Incomplete results leave omitted evidence unexplored.
+
+    With prefer_partitions,
     drop a coarser hit only when authorized children in this batch cover its
     exact interval with identical role, domain metadata and combined term hits.
     Historical opens and default search retain every original reference.
