@@ -895,11 +895,21 @@ def test_partition_requires_identical_typed_qualifiers(other):
 
     evidence = {}
     scanned = []
-    for name, start, end, qualifier in (("old", 0, 10, False), ("left", 0, 4, False), ("right", 4, 10, other)):
+    for name, start, end, qualifier in (
+        ("old", 0, 10, False),
+        ("left", 0, 4, False),
+        ("right", 4, 10, other),
+    ):
         metadata = ParsedDomainMetadataEntry("test:qualifier", FrozenDict({"planned": qualifier}))
         evidence[name] = SimpleNamespace(evidence_role="context", domain_metadata=(metadata,))
-        pin = SimpleNamespace(source_artifact_id="source", source_revision_id="rev", content_sha256="digest",
-                              start_byte=start, end_byte=end, evidence_ref_id=name)
+        pin = SimpleNamespace(
+            source_artifact_id="source",
+            source_revision_id="rev",
+            content_sha256="digest",
+            start_byte=start,
+            end_byte=end,
+            evidence_ref_id=name,
+        )
         scanned.append((pin, SimpleNamespace(matched_terms=("map",) if start == 0 else ())))
     context = SimpleNamespace(parsed=SimpleNamespace(get_evidence=evidence.get))
     assert _partitioned_matches(context, scanned) == ({"old"} if other is False else set())

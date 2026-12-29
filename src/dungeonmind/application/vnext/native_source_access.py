@@ -854,31 +854,46 @@ def _partitioned_matches(
         evidence = context.parsed.get_evidence(pin.evidence_ref_id)
         if evidence is None:
             raise NativeTextSourceAccessIntegrityError("missing scanned passage evidence")
-        key = (pin.source_artifact_id, pin.source_revision_id, pin.content_sha256,
-               evidence.evidence_role, canonical_json([
-                   (entry.schema_term, thaw_json_value(entry.payload)) for entry in evidence.domain_metadata
-               ]))
+        key = (
+            pin.source_artifact_id,
+            pin.source_revision_id,
+            pin.content_sha256,
+            evidence.evidence_role,
+            canonical_json(
+                [
+                    (entry.schema_term, thaw_json_value(entry.payload))
+                    for entry in evidence.domain_metadata
+                ]
+            ),
+        )
         groups[key].append(NativeTextSpanMatch(pin, tuple(row.matched_terms)))
 
     redundant = set()
     for group in groups.values():
         # Include zero-hit children in the geometry proof. A partial scan,
         # a gap or a term split across a boundary cannot erase a match.
-        shortest: dict[int, NativeTextSpanMatch] = {}
+        ordered = sorted(group, key=lambda match: match.pin.start_byte)
+        shortest: dict[int, int] = {}
         for part in group:
-            start = part.pin.start_byte
-            if start not in shortest or part.pin.end_byte < shortest[start].pin.end_byte:
-                shortest[start] = part
+            start, end = part.pin.start_byte, part.pin.end_byte
+            shortest[start] = min(shortest.get(start, end), end)
         for parent in group:
             start, end = parent.pin.start_byte, parent.pin.end_byte
-            if not parent.matched_terms or shortest[start].pin.end_byte >= end:
+            if not parent.matched_terms or shortest[start] >= end:
                 continue
-            terms: set[str] = set()
-            while start < end and start in shortest:
-                part = shortest[start]
-                terms.update(part.matched_terms)
-                start = part.pin.end_byte
-            if start == end and terms == set(parent.matched_terms):
+            # Track every reachable boundary. A short dead end must not hide
+            # another partition. One child must answer the same literal query
+            # even when the consumer is only allowed to choose one hit.
+            reachable = {start}
+            preserved: set[int] = set()
+            for part in ordered:
+                left, right = part.pin.start_byte, part.pin.end_byte
+                if left not in reachable or right > end or (left == start and right == end):
+                    continue
+                reachable.add(right)
+                if left in preserved or set(part.matched_terms) == set(parent.matched_terms):
+                    preserved.add(right)
+            if end in preserved:
                 redundant.add(parent.pin.evidence_ref_id)
     return redundant
 
@@ -898,9 +913,9 @@ def search_admitted_native_spans(
     single source snapshot. A caller can keep more matches for its own ordering.
     Incomplete results leave omitted evidence unexplored.
 
-    With prefer_partitions,
-    drop a coarser hit only when authorized children in this batch cover its
-    exact interval with identical role, domain metadata and combined term hits.
+    With prefer_partitions, drop a coarser hit only when authorized children
+    in this batch cover its exact interval with identical role and domain
+    metadata and at least one child preserves all its term hits.
     Historical opens and default search retain every original reference.
     """
     if type(transfer_waves) is not int or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES:

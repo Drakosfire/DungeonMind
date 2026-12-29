@@ -639,7 +639,9 @@ def test_postgres_recovery_verifies_immutable_ancestry(pg, corruption):
     exercise_corrupt_recovery_ancestry(repository(pg), corruption)
 
 
-@pytest.mark.parametrize("variant", ["partition", "gap", "different_role", "split_term"])
+@pytest.mark.parametrize(
+    "variant", ["partition", "gap", "different_role", "split_term", "dead_end"]
+)
 def test_search_can_prefer_complete_authorized_subdivision(pg, variant):
     repo = repository(pg)
     domain, profile, _, root = setup_source(repo)
@@ -652,10 +654,16 @@ def test_search_can_prefer_complete_authorized_subdivision(pg, variant):
     parent = add("parent", 2, 11)
     split = 5 if variant == "split_term" else 8
     left = add("left", 2, split)
-    right = add("right", split + int(variant == "gap"), 11,
-                "context" if variant == "different_role" else "support")
+    right = add(
+        "right",
+        split + int(variant == "gap"),
+        11,
+        "context" if variant == "different_role" else "support",
+    )
     context = open_native_text_source_access_context(
-        repository=repo, space_id=root.space_id, revision_id=repo.get_head(root.space_id).head_revision_id,
+        repository=repo,
+        space_id=root.space_id,
+        revision_id=repo.get_head(root.space_id).head_revision_id,
         domain_contract=domain,
     )
 
@@ -668,7 +676,31 @@ def test_search_can_prefer_complete_authorized_subdivision(pg, variant):
     original = hits(refs)
     assert parent in original
     assert hits(refs[:2], prefer_partitions=True) == original
-    assert hits(refs, prefer_partitions=True) == ([left] if variant == "partition" else original)
-    assert open_admitted_native_span(context, search_admitted_native_spans(
-        context, [parent], ("quiet",),
-    ).matches[0].pin).text == "quiet map"
+    if variant == "dead_end":
+        extra = add("short", 2, 4)
+        context = open_native_text_source_access_context(
+            repository=repo,
+            space_id=root.space_id,
+            revision_id=repo.get_head(root.space_id).head_revision_id,
+            domain_contract=domain,
+        )
+        refs = (*refs, extra)
+    assert hits(refs, prefer_partitions=True) == (
+        [left] if variant in ("partition", "dead_end") else original
+    )
+    if variant == "partition":
+        both = search_admitted_native_spans(context, refs, ("quiet", "map"), prefer_partitions=True)
+        assert both.matches[0].pin.evidence_ref_id == parent
+    assert (
+        open_admitted_native_span(
+            context,
+            search_admitted_native_spans(
+                context,
+                [parent],
+                ("quiet",),
+            )
+            .matches[0]
+            .pin,
+        ).text
+        == "quiet map"
+    )
