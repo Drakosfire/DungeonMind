@@ -14,7 +14,10 @@ from dungeonmind.application.vnext.native_source_access import (
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres.record_assertion import RecordAssertionProjection
-from dungeonmind.infrastructure.postgres.record_entity import read_record_entity_if_active
+from dungeonmind.infrastructure.postgres.record_entity import (
+    read_record_entity_claims_if_active,
+    read_record_entity_if_active,
+)
 from tests.integration.conftest import TRUNCATE_SQL
 from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_postgres_record_add import admitted
@@ -50,7 +53,19 @@ def _read(db, rid, entity, *, complete=True, full=False, **scope):
             source_reader=access.source_view,
         )
         reader = EntityReadService()
+        if isinstance(entity, tuple):
+            return reader.get_entity_claims(context, entity)
         return (reader.get_complete_entity if complete else reader.get_entity)(context, entity)
+    if isinstance(entity, tuple):
+        return read_record_entity_claims_if_active(
+            db,
+            space_id=SPACE,
+            revision_id=rid,
+            entity_ids=entity,
+            authorize=lambda _, s, r, keys: (s, r, keys) == (SPACE, rid, entity),
+            project=lambda pin: RecordAssertionProjection(request, domain, profile, policy),
+            source_projection=lambda _, rows: [row[0] for row in rows],
+        )
     return read_record_entity_if_active(
         db,
         space_id=SPACE,
@@ -99,6 +114,8 @@ def test_pinned_entity_before_and_after_link(admitted, complete, monkeypatch):
         source_artifact_id=receipt.source_artifact_id,
         source_revision_id=receipt.source_revision_id,
     )
+    keys = (entity, "ent:missing", entity)
+    assert read(child, keys) == read(child, keys, full=True)
     after = read(child, entity)
     assert after == read(child, entity, full=True) and not after.assertions
 
@@ -113,6 +130,18 @@ def test_converted_alias_loop_and_incoming_endpoint(isolated):
     expected = _read(db, rid, "ent:alice", full=True)
     convert_fixture(db, root.revision)
     actual = _read(db, rid, "ent:alice")
+    keys = ("ent:alice", "ent:missing", "ent:bob", "ent:alice")
+    assert _read(db, rid, keys) == _read(db, rid, keys, full=True)
+    with pytest.raises(PermissionError):
+        read_record_entity_claims_if_active(
+            db,
+            space_id=SPACE,
+            revision_id=rid,
+            entity_ids=keys,
+            authorize=lambda *_: 1,
+            project=lambda *_: pytest.fail("denied"),
+            source_projection=lambda *_: pytest.fail("denied"),
+        )
     assert actual == expected
     assert actual.work.alias_candidates == 1
     assert actual.work.incoming_entity_ref_candidates == 2
@@ -138,3 +167,14 @@ def test_audience_entity_matches_full_reader(isolated, private_source):
     assert read() == read(full=True) and not read().assertions
     visible = read(audience_labels=["lab:hidden"])
     assert visible.assertions and visible == read(full=True, audience_labels=["lab:hidden"])
+
+    for labels in ([], ["lab:hidden"]):
+        batch = partial(
+            _read,
+            isolated,
+            saved.published_revision_id,
+            (entity,),
+            audience=True,
+            **({"audience_labels": labels} if labels else {}),
+        )
+        assert batch() == batch(full=True)

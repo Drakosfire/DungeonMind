@@ -13,6 +13,7 @@ from dungeonmind.application.vnext.native_source_access import (
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.application.vnext.search import SearchReadService
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres._selective_fact_cache import SelectiveFactCache
 from dungeonmind.infrastructure.postgres.record_assertion import RecordAssertionProjection
 from dungeonmind.infrastructure.postgres.record_search import read_record_search_if_active
 from tests.integration.test_postgres_record_add import admitted
@@ -28,7 +29,9 @@ __all__ = ["admitted", "edge", "isolated", "matches"]
 pytestmark = pytest.mark.integration
 
 
-def _compare(db, rid, queries, monkeypatch, *, limit=20, excluded=(), descriptors=None, **scope):
+def _compare(
+    db, rid, queries, monkeypatch, *, limit=20, excluded=(), descriptors=None, cache=None, **scope
+):
     domain, profile = descriptors or _lab_descriptors()
     policy = (
         ExcludeByAssertionIdPolicy("lab.always", frozenset(excluded))
@@ -67,6 +70,7 @@ def _compare(db, rid, queries, monkeypatch, *, limit=20, excluded=(), descriptor
             space_id=SPACE,
             revision_id=rid,
             query=query,
+            fact_cache=cache,
             limit=limit,
             authorize=lambda c, s, r, q, n, expected_query=query: (
                 (s, r, q, n) == (SPACE, rid, expected_query, limit)
@@ -104,12 +108,14 @@ def test_search_before_link_and_after_withdrawal(admitted, edge, monkeypatch):
         key.source_id,
         " " + key.source_id + " ",
     ]
-    results = _compare(db, rid, queries, monkeypatch)
+    cache = SelectiveFactCache()
+    results = _compare(db, rid, queries, monkeypatch, cache=cache)
+    assert _compare(db, rid, queries, monkeypatch, cache=cache) == results
     assert results["Scout"].hits and results["lab:reports_to"].hits
     assert "exact_id" in results[key.source_id].hits[0].match_kinds
     assert not _compare(db, rid, ["Scout"], monkeypatch, limit=0)["Scout"].hits
     undo()
-    after = _compare(db, rid, queries, monkeypatch)
+    after = _compare(db, rid, queries, monkeypatch, cache=cache)
     assert not after["lab:reports_to"].hits and after["Scout"].hits
 
 
@@ -130,8 +136,9 @@ def test_admission_before_limit(admitted, monkeypatch):
 def test_search_with_audience_gate(isolated, monkeypatch, private_source):
     saved = _publish(isolated, _audience_creation(isolated, private_source))
     args = isolated, saved.published_revision_id, ["Scout", "lab:title"], monkeypatch
-    assert not _compare(*args, audience=True)["Scout"].hits
-    assert _compare(*args, audience=True, audience_labels=["lab:hidden"])["Scout"].hits
+    cache = SelectiveFactCache()
+    assert _compare(*args, audience=True, cache=cache, audience_labels=["lab:hidden"])["Scout"].hits
+    assert not _compare(*args, audience=True, cache=cache)["Scout"].hits
 
 
 def test_search_validation_and_snapshot(isolated):
@@ -185,3 +192,67 @@ def test_terms_and_tokens_have_different_match_rules(matches, monkeypatch):
     assert [hit.entity.entity_id for hit in results["strasse"].hits] == [ids["second"]]
     assert [hit.entity.entity_id for hit in results["stra"].hits] == [ids["first"]]
     assert len(results["First_Raven"].hits) == 2
+
+
+def test_cached_claim_rechecks_body_and_current_support_role():
+    from types import SimpleNamespace
+
+    from dungeonmind.domain.errors import PersistenceIntegrityError
+    from dungeonmind.infrastructure.postgres.record_neighborhood import _candidate_facts
+    from tests.unit.test_vnext_knowledge_read_context import (
+        INDEPENDENT_EVIDENCE_GROUPS,
+        DomainMetadataEntry,
+        EvidenceRefV3,
+        _assertion_with_metadata,
+        _default_metadata,
+    )
+
+    refs = ["ev:a", "ev:b"]
+    metadata = _default_metadata(
+        evidence_ref_ids=refs,
+        domain_metadata=[
+            DomainMetadataEntry(
+                schema=INDEPENDENT_EVIDENCE_GROUPS,
+                payload=[[key] for key in refs],
+            )
+        ],
+    )
+    body = _assertion_with_metadata("asrt:one", metadata).model_dump(mode="json", by_alias=True)
+    dependencies = {
+        "entities": {key: {"entity_id": key} for key in ("priya", "research-team")},
+        "evidence": {
+            key: EvidenceRefV3(
+                evidence_ref_id=key,
+                source_artifact_id="doc:one",
+                evidence_role="support",
+                can_open_source=False,
+                can_highlight_span=False,
+            ).model_dump(mode="json")
+            for key in refs
+        },
+    }
+
+    def query(sql, args):
+        _, kind, ids = args
+        return SimpleNamespace(
+            fetchall=lambda: [{"record_id": key, "body": dependencies[kind][key]} for key in ids]
+        )
+
+    head = SimpleNamespace(
+        space_id="w", revision_id="r", domain_contract_ref=None, semantic_profile_ref=None
+    )
+    read = partial(
+        _candidate_facts,
+        SimpleNamespace(execute=query),
+        head,
+        [{"record_id": "asrt:one", "body": body}],
+        audience=False,
+        fact_cache=SelectiveFactCache(),
+    )
+    first = read().assertions["asrt:one"]
+    assert read().assertions["asrt:one"] is first
+    body["predicate"] = "organization:leads"
+    assert read().assertions["asrt:one"].predicate == "organization:leads"
+    dependencies["evidence"]["ev:b"]["evidence_role"] = "context"
+    with pytest.raises(PersistenceIntegrityError, match="group without support"):
+        read()

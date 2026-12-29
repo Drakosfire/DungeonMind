@@ -18,6 +18,7 @@ from dungeonmind.contracts.vnext.domain import Entity
 from dungeonmind.contracts.vnext.projection import ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
+from ._selective_fact_cache import SelectiveFactCache
 from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_assertion import RecordAssertionProjection, _retained_selection
 from .record_head import RecordHead
@@ -53,12 +54,18 @@ def _search_at(
     view: _PostgresNativeTextSourceView,
     query: str,
     limit: int,
+    fact_cache: SelectiveFactCache | None = None,
 ) -> SearchResult:
     raw, normalized = _require_query(query)
     _require_limit(limit)
     rows = _search_candidates(conn, pin.space_id, event, normalized)
     facts = _candidate_facts(
-        conn, pin, rows, event=event, audience=isinstance(projection.request, ProjectionRequestV2)
+        conn,
+        pin,
+        rows,
+        event=event,
+        audience=isinstance(projection.request, ProjectionRequestV2),
+        fact_cache=fact_cache,
     )
     entities = {item.subject_entity_id for item in facts.assertions.values()}
     # Opaque ID lookup is separate from normalizing lexical matches. A NUL
@@ -110,6 +117,7 @@ def read_record_search_if_active(
     authorize: Callable[[Connection[Any], str, str, str, int], bool],
     project: Callable[[RecordHead], RecordAssertionProjection],
     source_projection: NativeSourceReadProjection,
+    fact_cache: SelectiveFactCache | None = None,
 ) -> SearchResult | None:
     """Internal Core results only. An exact ID alone does not authorize display."""
     with _read_snapshot(database) as conn:
@@ -122,4 +130,4 @@ def read_record_search_if_active(
         view = _PostgresNativeTextSourceView(
             _ScopedReadTransactions(conn), space_id, pin.source_epoch, source_projection
         )
-        return _search_at(conn, pin, event, projection, view, query, limit)
+        return _search_at(conn, pin, event, projection, view, query, limit, fact_cache)
