@@ -115,6 +115,24 @@ def test_append_profile_and_followup_admission_preserve_pins(admitted, monkeypat
         validated.append((sum(map(len, decoded)), calls))
         return decoded
 
+    normalized = []
+    encode = record_import.encode_native_graph_payload
+    normalize = record_import._normalize_graph_model
+
+    def observe_normalization(**kwargs):
+        calls = 0
+
+        def count(model):
+            nonlocal calls
+            calls += 1
+            return normalize(model)
+
+        with monkeypatch.context() as encoder:
+            encoder.setattr(record_import, "_normalize_graph_model", count)
+            graph = encode(**kwargs)
+        normalized.append((sum(map(len, graph.values())), calls))
+        return graph
+
     def unexpected_decode(_stored):
         pytest.fail("export decoded an already verified canonical Graph")
 
@@ -122,17 +140,21 @@ def test_append_profile_and_followup_admission_preserve_pins(admitted, monkeypat
         export.setattr(StoredKnowledgeRevision, "graph_payload", property(unexpected_decode))
         export.setattr(Connection, "execute", observe_interval_bodies)
         export.setattr(record_import._SnapshotGraphRows, "decoded", observe_model_validation)
+        export.setattr(record_import, "encode_native_graph_payload", observe_normalization)
         verified = PostgresNativeSourceEvidenceRepository(db)._read_record_graph(SPACE, newer)
         profile, ancestor, head = transferred
         assert profile[0] == profile[1] > 0
         assert ancestor[0] > ancestor[1] == 0
         assert head[0] > head[1] > 0
         assert validated == [(7, 7), (8, 1)]
+        assert normalized == [(7, 7), (8, 1)]
         transferred.clear()
         validated.clear()
+        normalized.clear()
         assert _export(db, newer) == verified._payload_json.encode()
         assert transferred == [profile, ancestor, head]
         assert validated == [(7, 7), (8, 1)]
+        assert normalized == [(7, 7), (8, 1)]
         assert _export(db, newer) != original
         assert _export(db, rid) == _export(db, child) == original
     assert _apply(db, rid) == receipt

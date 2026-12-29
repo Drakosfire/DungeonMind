@@ -12,6 +12,7 @@ from ...application.vnext.builder import DecodedKnowledgeContent
 from ...application.vnext.materialization import (
     _decode_native_graph_rows,
     _NativeGraphRows,
+    _normalize_graph_model,
     _RowModel,
     encode_native_graph_payload,
 )
@@ -102,7 +103,7 @@ _SnapshotModelKey = tuple[str, str, str, int]
 
 
 class _SnapshotGraphRows:
-    """Reuse interval bodies and models for one World in a stable read snapshot."""
+    """Reuse interval bodies, models and their normalized rows in a stable snapshot."""
 
     def __init__(self, conn: Connection[Any], space_id: str) -> None:
         self._conn = conn
@@ -110,6 +111,7 @@ class _SnapshotGraphRows:
         self._step: int | None = None
         self._bodies: dict[tuple[str, str, int], Any] = {}
         self._models: dict[_SnapshotModelKey, BaseModel] = {}
+        self._normalized: dict[int, dict[str, Any]] = {}
 
     def rows(self, step: int) -> Iterator[dict[str, Any]]:
         # Let PostgreSQL preserve the historical order, including its collation.
@@ -151,6 +153,7 @@ class _SnapshotGraphRows:
         # between must not discard them. The schema and kind determine the
         # model type, and the interval key identifies the body in this snapshot.
         models: dict[_SnapshotModelKey, BaseModel] = {}
+        normalized: dict[int, dict[str, Any]] = {}
 
         def validate(
             model: type[_RowModel], items: list[tuple[_SnapshotModelKey, Any]],
@@ -162,13 +165,27 @@ class _SnapshotGraphRows:
                     value = model.model_validate(body)
                 else:
                     value = cast(_RowModel, previous)
+                    model_id = id(value)
+                    if model_id in self._normalized:
+                        normalized[model_id] = self._normalized[model_id]
                 models[key] = value
                 result.append(value)
             return result
 
         result = _decode_native_graph_rows(payload, graph_schema, validate_rows=validate)
         self._models = models
+        self._normalized = normalized
         return result
+
+    def normalize(self, model: BaseModel) -> dict[str, Any]:
+        # The decoded pin keeps the model alive while its normalized row is
+        # cached. Only models reused by exact interval retain their rows.
+        model_id = id(model)
+        row = self._normalized.get(model_id)
+        if row is None:
+            row = _normalize_graph_model(model)
+            self._normalized[model_id] = row
+        return row
 
 
 def _identity_checked_rows(rows: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -221,6 +238,7 @@ def _record_graph(
     return encode_native_graph_payload(
         entities=entity_rows, assertions=assertion_rows,
         aliases=alias_rows, evidence=evidence_rows,
+        _normalize=rows.normalize if rows is not None else _normalize_graph_model,
     )
 
 
