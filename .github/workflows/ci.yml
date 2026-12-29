@@ -68,7 +68,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: [earlier, later]
+        partition: [earlier, middle, later]
     services:
       postgres:
         image: pgvector/pgvector:0.8.6-pg16@sha256:a36250871de0833b8757561c72f2477ef1ddd1101afa4e617fb552e0de514c6b
@@ -132,16 +132,16 @@ jobs:
           PARTITION: ${{ matrix.partition }}
         run: |
           set -euo pipefail
-          # Split the collected suite by whole files to keep their fixtures together.
-          # The cutoff divides the previous hosted run near its elapsed midpoint.
-          cutoff=tests/integration/test_postgres_record_profile.py
+          # Keep whole files together so each shard owns its fixtures.
+          earlier_end=tests/integration/test_postgres_record_extension_audit.py
+          middle_end=tests/integration/test_postgres_reviewed_world_initialization.py
           collected=$(uv run --locked --extra postgres --extra api pytest --collect-only -qm integration)
           mapfile -t tests < <(
-            LC_ALL=C awk -v cutoff="$cutoff" -v partition="$PARTITION" '
+            LC_ALL=C awk -v earlier_end="$earlier_end" -v middle_end="$middle_end" -v partition="$PARTITION" '
               /^tests\/[^:]+: [0-9]+$/ {
                 sub(/:$/, "", $1)
-                if ((partition == "earlier" && $1 <= cutoff) ||
-                    (partition == "later" && $1 > cutoff)) print $1
+                shard = ($1 <= earlier_end ? "earlier" : ($1 <= middle_end ? "middle" : "later"))
+                if (partition == shard) print $1
               }
             ' <<< "$collected"
           )
