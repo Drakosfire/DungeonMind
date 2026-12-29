@@ -27,6 +27,7 @@ from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...contracts.vnext.publication import KnowledgePublicationReceipt
 from ...domain.canonical import canonical_json, sha256_text
 from ...domain.errors import PersistenceIntegrityError
+from ._record_validation import _validate_assertion_row
 from .database import PostgresDatabase
 from .record_append import _publication_header
 from .record_checkpoint import _checkpoint_candidate, _verify_checkpoint_decision
@@ -250,22 +251,13 @@ class _SnapshotGraphRows:
         ) -> list[_RowModel]:
             result: list[_RowModel] = []
             metadata: dict[str, AssertionMetadata | AssertionMetadataV2] = {}
-            is_assertion = model in (Assertion, AssertionV2)
             for key, body in items:
                 previous = self._models.get(key)
                 if previous is None:
-                    # PostgreSQL supplies built-in JSON values. Their repr preserves
-                    # scalar types and signed zero without re-encoding the record.
-                    raw_metadata = body.get("metadata") if is_assertion else None
-                    metadata_key = repr(raw_metadata) if type(raw_metadata) is dict else None
-                    shared = metadata.get(metadata_key) if metadata_key is not None else None
-                    if shared is not None:
-                        body = {**body, "metadata": shared}
-                    value = model.model_validate(body)
-                    if metadata_key is not None and shared is None and isinstance(
-                        value, (Assertion, AssertionV2),
-                    ):
-                        metadata[metadata_key] = value.metadata
+                    if model is Assertion or model is AssertionV2:
+                        value = cast(_RowModel, _validate_assertion_row(model, body, metadata))
+                    else:
+                        value = model.model_validate(body)
                 else:
                     value = cast(_RowModel, previous)
                     model_id = id(value)

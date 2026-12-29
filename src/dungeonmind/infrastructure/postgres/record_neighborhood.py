@@ -29,6 +29,8 @@ from dungeonmind.application.vnext.record_add import AddLookup, RecordAdd, Recor
 from dungeonmind.application.vnext.records import ParsedAssertion, ParsedEntityRefValue
 from dungeonmind.contracts.vnext.domain import (
     Assertion,
+    AssertionMetadata,
+    AssertionMetadataV2,
     AssertionV2,
     DomainContractDescriptor,
     Entity,
@@ -39,6 +41,7 @@ from dungeonmind.contracts.vnext.projection import ProjectionRequest, Projection
 from dungeonmind.contracts.vnext.source import EvidenceRefV3
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
+from ._record_validation import _validate_assertion_row
 from ._selective_fact_cache import SelectiveFactCache
 from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_connected import ConnectedCreation
@@ -140,10 +143,11 @@ def _candidate_facts(
             if isinstance(hit.value, ParsedEntityRefValue):
                 entities.add(hit.value.entity_id)
             refs.update(hit.metadata.evidence_ref_ids)
+    metadata: dict[str, AssertionMetadata | AssertionMetadataV2] = {}
     for row in rows:
         if row["record_id"] in reused:
             continue
-        claim = model.model_validate(row["body"])
+        claim = _validate_assertion_row(model, row["body"], metadata)
         if claim.assertion_id != row["record_id"]:
             raise PersistenceIntegrityError("incident assertion identity drift")
         claims.append(claim)
