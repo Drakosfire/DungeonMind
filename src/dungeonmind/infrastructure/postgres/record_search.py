@@ -24,7 +24,7 @@ from .record_assertion import RecordAssertionProjection, _retained_selection
 from .record_head import RecordHead
 from .record_neighborhood import _candidate_facts, _read_snapshot
 from .record_object import _Facts
-from .record_search_index import _search_candidates, _terms
+from .record_search_index import _search_candidates
 from .vnext_sources import NativeSourceReadProjection, _PostgresNativeTextSourceView
 
 
@@ -58,7 +58,7 @@ def _search_at(
 ) -> SearchResult:
     raw, normalized = _require_query(query)
     _require_limit(limit)
-    rows = _search_candidates(conn, pin.space_id, event, normalized)
+    rows, matches = _search_candidates(conn, pin.space_id, event, normalized)
     facts = _candidate_facts(
         conn,
         pin,
@@ -82,10 +82,6 @@ def _search_at(
                 raise PersistenceIntegrityError("search entity identity drift")
             entities.add(raw)
 
-    matches: dict[str, list[str]] = {}
-    for row in rows:
-        for term in _terms(row["body"]):
-            matches.setdefault(term, []).append(row["record_id"])
     selected = _SearchFacts(
         facts.space_id,
         facts.revision_id,
@@ -94,7 +90,7 @@ def _search_at(
         facts.assertions,
         facts.evidence,
         frozenset(entities),
-        {term: tuple(sorted(keys)) for term, keys in matches.items()},
+        matches,
     )
     context = KnowledgeReadContext(
         parsed=selected,

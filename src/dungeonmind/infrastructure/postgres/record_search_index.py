@@ -40,8 +40,8 @@ def _terms(body: dict[str, Any]) -> set[str]:
 
 def _search_candidates(
     conn: Connection[Any], space: str, event: int, normalized: str
-) -> list[dict[str, Any]]:
-    """Use Core's exact predicate and term semantics plus any lowercase ASCII token."""
+) -> tuple[list[dict[str, Any]], dict[str, tuple[str, ...]]]:
+    """Return exact candidates and their lookup terms. A match grants no access."""
     terms = {"p" + normalized, "t" + normalized}
     terms.update("w" + token for token in tokenize_search_text(normalized))
     params = dict(space=space, event=event)
@@ -56,4 +56,13 @@ def _search_candidates(
             + " AND kind='assertions'",
             params,
         )
-    return [row for row in rows if not terms.isdisjoint(_terms(row["body"]))]
+    candidates: list[dict[str, Any]] = []
+    matches: dict[str, list[str]] = {}
+    for row in rows:
+        row_terms = _terms(row["body"])
+        if terms.isdisjoint(row_terms):
+            continue
+        candidates.append(row)
+        for term in row_terms:
+            matches.setdefault(term, []).append(row["record_id"])
+    return candidates, {term: tuple(sorted(ids)) for term, ids in matches.items()}
