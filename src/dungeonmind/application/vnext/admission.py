@@ -18,7 +18,7 @@ from dungeonmind.contracts.vnext.source import SourceArtifactV3
 from dungeonmind.domain.canonical import canonical_sha256
 
 from .errors import KnowledgeReadContextIntegrityError
-from .provenance import KnowledgeProvenanceSnapshot
+from .provenance import KnowledgeProvenanceSnapshot, _ArtifactFact
 from .records import (
     ParsedAssertion,
     ParsedDomainTemporalScope,
@@ -198,7 +198,7 @@ def visibility_visible(
 
 
 def _contract_visibility_visible(
-    artifact: SourceArtifactV3,
+    artifact: SourceArtifactV3 | _ArtifactFact,
     *,
     audience: frozenset[str],
     declared_labels: frozenset[str],
@@ -457,7 +457,7 @@ def evidence_refs_pass(
                 return "domain_declaration"
 
         artifact_id = evidence.source_artifact_id
-        artifact = provenance.get_artifact(artifact_id)
+        artifact = provenance._artifact_facts.get(artifact_id)
         if artifact_id in provenance.missing_artifact_ids or artifact is None:
             memo[evidence_ref_id] = "source_missing"
             return "source_missing"
@@ -474,14 +474,14 @@ def evidence_refs_pass(
             memo[evidence_ref_id] = "source_inactive"
             return "source_inactive"
 
-        for entry in artifact.domain_metadata:
-            if entry.schema_term not in source_schemas:
+        for schema in artifact.annotation_schemas:
+            if schema not in source_schemas:
                 memo[evidence_ref_id] = "domain_declaration"
                 return "domain_declaration"
 
         if evidence.source_revision_id is not None:
             revision_id = evidence.source_revision_id
-            revision = provenance.get_revision(revision_id)
+            revision = provenance._revision_facts.get(revision_id)
             if revision_id in provenance.missing_revision_ids or revision is None:
                 memo[evidence_ref_id] = "source_revision_invalid"
                 return "source_revision_invalid"

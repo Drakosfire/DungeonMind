@@ -22,7 +22,9 @@ from dungeonmind.application.vnext.ports import (
 )
 from dungeonmind.application.vnext.provenance import (
     KnowledgeProvenanceSnapshot,
+    _ArtifactFact,
     _build_snapshot_from_loaded,
+    _RevisionFact,
 )
 from dungeonmind.contracts.evidence import SourceStatus
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor
@@ -35,7 +37,7 @@ from dungeonmind.contracts.vnext.operator_source import (
     OperatorSourceSelectionV1,
     PreparedOperatorSourceV1,
 )
-from dungeonmind.contracts.vnext.source import SourceRevisionV2
+from dungeonmind.contracts.vnext.source import SourceArtifactV3, SourceRevisionV2
 from dungeonmind.domain.canonical import canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
@@ -379,8 +381,12 @@ class _OperatorSourceView:
         base = self._base.get_native_metadata_snapshot(
             artifact_ids=artifact_ids, revision_ids=revision_ids,
         )
-        artifacts = dict(base.provenance.artifacts_by_id)
-        revisions = dict(base.provenance.revisions_by_id)
+        artifacts: dict[str, SourceArtifactV3 | _ArtifactFact] = dict(
+            base.provenance._artifact_facts
+        )
+        revisions: dict[str, SourceRevisionV2 | _RevisionFact] = dict(
+            base.provenance._revision_facts
+        )
         with self._repo._legacy_sources._lock, self._repo._lock:
             for artifact_id in artifact_ids:
                 item = self._repo._operator_artifacts.get((self._space_id, artifact_id))

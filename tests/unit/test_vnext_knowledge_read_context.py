@@ -38,6 +38,7 @@ from dungeonmind.application.vnext.provenance import (
     CoherentInMemoryView,
     InMemoryKnowledgeSourceReader,
     KnowledgeProvenanceSnapshot,
+    _batch_provenance_projector,
     provenance_snapshot_fingerprint,
 )
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
@@ -1299,6 +1300,37 @@ def test_44_provenance_snapshot_deeply_immutable(
     assert not hasattr(snapshot.artifacts_by_id, "_inner")
     with pytest.raises(TypeError):
         snapshot.artifacts_by_id.extra = "x"  # type: ignore[attr-defined]
+
+
+def test_admission_and_batch_projection_share_immutable_provenance(org_context, monkeypatch):
+    context, reader = org_context
+    artifact_id = "src:ownership-document"
+    revision_id = "srcrev:ownership-document-v1"
+    union = reader.get_provenance_snapshot(
+        artifact_ids=[artifact_id], revision_ids=[revision_id],
+    )
+    artifact = union.get_artifact(artifact_id)
+    assert artifact is not None
+    artifact.foreign_refs.append("caller-owned-reference")
+    assert "caller-owned-reference" not in union.get_artifact(artifact_id).foreign_refs
+
+    def no_model(*args, **kwargs):
+        pytest.fail("Core provenance read materialized or copied a mutable source model")
+
+    for model in (SourceArtifactV3, SourceRevisionV2):
+        monkeypatch.setattr(model, "model_validate_json", classmethod(no_model))
+        monkeypatch.setattr(model, "model_copy", no_model)
+
+    project = _batch_provenance_projector(
+        union, error_type=KnowledgeReadContextIntegrityError,
+    )
+    item = project((artifact_id,), (revision_id,))
+    assert item.fingerprint == union.fingerprint
+    assert item._artifact_facts[artifact_id] is union._artifact_facts[artifact_id]
+    assert item._revision_facts[revision_id] is union._revision_facts[revision_id]
+    assert context.admit_candidates(
+        ["asrt:priya-owns-retrieval-apr"]
+    ).admitted_assertion_ids == ("asrt:priya-owns-retrieval-apr",)
 
 
 def test_coherent_view_does_not_preload_large_store() -> None:

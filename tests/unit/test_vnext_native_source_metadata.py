@@ -13,6 +13,8 @@ from dungeonmind.application.vnext import (
     publish_native_text_source_evidence,
 )
 from dungeonmind.application.vnext.errors import NativeTextSourceAccessIntegrityError
+from dungeonmind.application.vnext.ports import NativeTextSourceSnapshot
+from dungeonmind.application.vnext.provenance import KnowledgeProvenanceSnapshot
 from dungeonmind.contracts.vnext.common import LabelsAnyVisibility
 from dungeonmind.contracts.vnext.native_source import NativeTextSourceOriginV1
 from dungeonmind.domain.errors import PersistenceIntegrityError, PersistenceUnavailableError
@@ -119,14 +121,20 @@ def test_discovery_keeps_revision_membership_after_later_admission():
 
 
 def snapshot_context(context, *, artifact=None, revision=None, failure=None):
-    def snapshot(**kwargs):
+    def snapshot(*, artifact_ids, revision_ids):
         if failure:
             raise failure
-        return SimpleNamespace(
-            provenance=SimpleNamespace(
-                get_artifact=lambda _: artifact, get_revision=lambda _: revision
+        return NativeTextSourceSnapshot(
+            provenance=KnowledgeProvenanceSnapshot(
+                artifacts_by_id={key: artifact for key in artifact_ids if artifact is not None},
+                revisions_by_id={key: revision for key in revision_ids if revision is not None},
+                requested_artifact_ids=tuple(artifact_ids),
+                requested_revision_ids=tuple(revision_ids),
+                missing_artifact_ids=tuple(artifact_ids) if artifact is None else (),
+                missing_revision_ids=tuple(revision_ids) if revision is None else (),
+                fingerprint="",
             ),
-            get_origin=lambda *_: None,
+            _origins={},
         )
 
     return replace(

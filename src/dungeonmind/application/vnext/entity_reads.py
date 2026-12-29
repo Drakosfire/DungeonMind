@@ -321,7 +321,7 @@ def _support_for_evidence_ids(
     for artifact_id in _dedupe_sorted(artifact_ids):
         artifact = None
         for snapshot in snapshots:
-            artifact = snapshot.get_artifact(artifact_id)
+            artifact = snapshot._artifact_facts.get(artifact_id)
             if artifact is not None:
                 break
         if artifact is None:
@@ -338,7 +338,7 @@ def _support_for_evidence_ids(
     for revision_id in _dedupe_sorted(revision_ids):
         revision = None
         for snapshot in snapshots:
-            revision = snapshot.get_revision(revision_id)
+            revision = snapshot._revision_facts.get(revision_id)
             if revision is not None:
                 break
         if revision is None:
