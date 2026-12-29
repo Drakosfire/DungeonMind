@@ -31,6 +31,7 @@ _HISTORY_BATCH_SIZE = 64
 
 def _verify_batch_endpoints(
     conn: Connection[Any], space: str, revisions: list[tuple[int, RecordRevision, str]],
+    *, reuse_openings: _SnapshotGraphRows | None = None,
 ) -> None:
     # Keep the original per-publication bounds. One extra row is enough to detect drift.
     rows_by_step: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -40,11 +41,11 @@ def _verify_batch_endpoints(
         FROM unnest(%s::bigint[], %s::bigint[], %s::bigint[])
              AS batch(step, opening_limit, closing_limit)
         CROSS JOIN LATERAL (
-            (SELECT true AS opening, kind, record_id, position_override, body
+            (SELECT true AS opening, kind, record_id, position_override, body, end_at
              FROM dungeonmind.knowledge_record_versions
              WHERE space_id=%s AND start_at=batch.step LIMIT batch.opening_limit)
             UNION ALL
-            (SELECT false, kind, record_id, position_override, body
+            (SELECT false, kind, record_id, position_override, body, end_at
              FROM dungeonmind.knowledge_record_versions
              WHERE space_id=%s AND end_at=batch.step LIMIT batch.closing_limit)
         ) AS endpoint
@@ -58,8 +59,11 @@ def _verify_batch_endpoints(
     ):
         rows_by_step[row["step"]].append(row)
     for step, revision, receipt_revision_id in revisions:
-        opened, closed = _decode_endpoints(rows_by_step[step])
+        endpoints = rows_by_step[step]
+        opened, closed = _decode_endpoints(endpoints)
         revision.verify_change(expected_id=receipt_revision_id, opened=opened, closed=closed)
+        if reuse_openings is not None:
+            reuse_openings.remember_openings(step, endpoints)
 
 
 def _verify_suffix(
@@ -91,6 +95,7 @@ def _verify_suffix(
     for row in conn.execute(receipt_query, receipt_params):
         publications[row["published_revision_id"]].append(row)
 
+    reuse_openings = rows if rows is not None and rows.target_step == step else None
     child = target
     while parent_batch := list(islice(parents, _HISTORY_BATCH_SIZE)):
         headers = {
@@ -122,13 +127,13 @@ def _verify_suffix(
             ):
                 raise PersistenceIntegrityError("record append changed parent descriptors or event")
             if not isinstance(parent, RecordRevision):
-                _verify_batch_endpoints(conn, space, revisions)
+                _verify_batch_endpoints(conn, space, revisions, reuse_openings=reuse_openings)
                 # Authenticate inherited rows once, using their original v1 order.
                 if _read_imported_revision(conn, space, parent.revision_id, rows=rows) is None:
                     raise PersistenceIntegrityError("missing imported record ancestor")
                 return
             child, step = parent, parent_step
-        _verify_batch_endpoints(conn, space, revisions)
+        _verify_batch_endpoints(conn, space, revisions, reuse_openings=reuse_openings)
     raise PersistenceIntegrityError("missing imported record ancestor")
 
 
@@ -148,7 +153,7 @@ def _full_record_read(
     target, step = _header(conn, space, rid)
     if not isinstance(target, RecordRevision):
         raise PersistenceIntegrityError("expected record revision for full read")
-    rows = _SnapshotGraphRows(conn, space)
+    rows = _SnapshotGraphRows(conn, space, target_step=step)
     _verify_suffix(conn, space, target, step, rows=rows)
     models: list[DecodedKnowledgeContent] = []
     payload = canonical_json(
@@ -197,6 +202,6 @@ def export_record_graph(
             if original is None:
                 raise PersistenceIntegrityError("missing pinned imported revision")
             return original[0]._payload_json.encode("utf-8")
-        rows = _SnapshotGraphRows(conn, space_id)
+        rows = _SnapshotGraphRows(conn, space_id, target_step=step)
         _verify_suffix(conn, space_id, target, step, rows=rows)
         return canonical_json(_record_graph(conn, target, step, rows=rows)).encode("utf-8")

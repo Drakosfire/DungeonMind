@@ -105,42 +105,67 @@ _SnapshotModelKey = tuple[str, str, str, int]
 class _SnapshotGraphRows:
     """Reuse interval bodies, models and their normalized rows in a stable snapshot."""
 
-    def __init__(self, conn: Connection[Any], space_id: str) -> None:
+    def __init__(
+        self, conn: Connection[Any], space_id: str, *, target_step: int | None = None,
+    ) -> None:
         self._conn = conn
         self._space_id = space_id
+        self.target_step = target_step
         self._step: int | None = None
         self._bodies: dict[tuple[str, str, int], Any] = {}
+        self._verified_openings: dict[tuple[str, str, int], Any] = {}
+        self._verified_steps: set[int] = set()
         self._models: dict[_SnapshotModelKey, BaseModel] = {}
         self._normalized: dict[int, dict[str, Any]] = {}
+
+    def remember_openings(
+        self, step: int, endpoints: Iterable[dict[str, Any]],
+    ) -> None:
+        if self.target_step is None:
+            return
+        # Retain only verified openings still active at the selected pin.
+        for row in endpoints:
+            if row["opening"] and (row["end_at"] is None or row["end_at"] > self.target_step):
+                self._verified_openings[row["kind"], row["record_id"], step] = row["body"]
+                self._verified_steps.add(step)
 
     def rows(self, step: int) -> Iterator[dict[str, Any]]:
         # Let PostgreSQL preserve the historical order, including its collation.
         # An interval active at both pins has the same body in this snapshot.
         bodies: dict[tuple[str, str, int], Any] = {}
+        verified_steps = list(self._verified_steps) if step == self.target_step else []
         for row in self._conn.execute(
             """
             SELECT kind, record_id, start_at,
-                   CASE WHEN start_at <= %(previous)s::bigint
-                         AND (end_at IS NULL OR end_at > %(previous)s::bigint)
+                   CASE WHEN (start_at <= %(previous)s::bigint
+                              AND (end_at IS NULL OR end_at > %(previous)s::bigint))
+                              OR start_at = ANY(%(verified_steps)s::bigint[])
                         THEN NULL ELSE body END AS body
             FROM dungeonmind.knowledge_record_versions
             WHERE space_id=%(space)s AND start_at <= %(step)s
                 AND (end_at IS NULL OR end_at > %(step)s)
             ORDER BY kind, position_override, record_id
             """,
-            {"space": self._space_id, "step": step, "previous": self._step},
+            {"space": self._space_id, "step": step, "previous": self._step,
+             "verified_steps": verified_steps},
         ):
             key = row["kind"], row["record_id"], row["start_at"]
             body = row["body"]
             if body is None:
                 try:
-                    body = self._bodies[key]
+                    if key in self._bodies:
+                        body = self._bodies[key]
+                    else:
+                        body = self._verified_openings[key]
                 except KeyError as exc:
                     raise PersistenceIntegrityError("missing record interval body") from exc
             bodies[key] = row["body"] = body
             yield row
         self._step = step
         self._bodies = bodies
+        if step == self.target_step:
+            self._verified_openings.clear()
+            self._verified_steps.clear()
 
     def decoded(self, step: int, graph_schema: str) -> _NativeGraphRows:
         payload: dict[str, list[tuple[_SnapshotModelKey, Any]]] = {kind: [] for kind in _KEYS}

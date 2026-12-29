@@ -115,6 +115,15 @@ def test_owner_publication_and_recovery(isolated, monkeypatch):
     recovery = prepare_vocabulary(db, request=undo, **pins)
     restored = publish_vocabulary(db, request=undo, intent=recovery.intent, **pins)
     assert _raw(db, space, restored.published_revision_id) == before
+    restored_graph = export(restored.published_revision_id)
+    restored_assertions = {row["assertion_id"]: row for row in restored_graph["assertions"]}
+    original_assertions = {row["assertion_id"]: row for row in before["assertions"]}
+    for record_id in ("a", "b"):
+        restored_row = restored_assertions[record_id]
+        original_row = original_assertions[record_id]
+        assert restored_row["value"] == original_row["value"]
+        assert restored_row["predicate"] == original_row["predicate"]
+        assert restored_row["subject_entity_id"] == original_row["subject_entity_id"]
 
     with db.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
