@@ -242,6 +242,9 @@ def _parse_assertion_rows(
 ) -> dict[str, ParsedAssertion]:
     """Validate assertion rows against the supplied entity and evidence dependencies."""
     assertions_dict: dict[str, ParsedAssertion] = {}
+    # A decoded graph can share one validated metadata model across many rows.
+    # The input rows keep those models alive for the duration of this build.
+    parsed_by_metadata_id: dict[int, ParsedAssertionMetadata] = {}
     for a in raw_assertions:
         aid = str(a.assertion_id)
         if isinstance(a, AssertionV2) != audience_schema:
@@ -287,7 +290,11 @@ def _parse_assertion_rows(
                     f"Assertion {aid!r} references missing evidence {ev_str!r}"
                 )
 
-        parsed_metadata = _parse_assertion_metadata(meta, assertion_id=aid)
+        metadata_id = id(meta)
+        parsed_metadata = parsed_by_metadata_id.get(metadata_id)
+        if parsed_metadata is None:
+            parsed_metadata = _parse_assertion_metadata(meta, assertion_id=aid)
+            parsed_by_metadata_id[metadata_id] = parsed_metadata
         if parsed_metadata.evidence_groups is not None and any(
             not any(evidence_dict[ref].evidence_role == "support" for ref in group)
             for group in parsed_metadata.evidence_groups
