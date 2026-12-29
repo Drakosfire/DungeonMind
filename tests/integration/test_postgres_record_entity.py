@@ -13,6 +13,7 @@ from dungeonmind.application.vnext.native_source_access import (
 )
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres._selective_fact_cache import SelectiveFactCache
 from dungeonmind.infrastructure.postgres.record_assertion import RecordAssertionProjection
 from dungeonmind.infrastructure.postgres.record_entity import (
     read_record_entity_claims_if_active,
@@ -33,7 +34,7 @@ __all__ = ["admitted", "isolated"]
 pytestmark = pytest.mark.integration
 
 
-def _read(db, rid, entity, *, complete=True, full=False, **scope):
+def _read(db, rid, entity, *, complete=True, full=False, cache=None, **scope):
     request = _projection(revision_id=rid, **scope)
     domain, profile = _lab_descriptors()
     policy = AlwaysAdmitPolicy("lab.always")
@@ -62,6 +63,7 @@ def _read(db, rid, entity, *, complete=True, full=False, **scope):
             space_id=SPACE,
             revision_id=rid,
             entity_ids=entity,
+            fact_cache=cache,
             authorize=lambda _, s, r, keys: (s, r, keys) == (SPACE, rid, entity),
             project=lambda pin: RecordAssertionProjection(request, domain, profile, policy),
             source_projection=lambda _, rows: [row[0] for row in rows],
@@ -109,13 +111,15 @@ def test_pinned_entity_before_and_after_link(admitted, complete, monkeypatch):
             assert read(pin, key) == expected
     assert read(child, entity).assertions
     assert not read(source, entity).found
+    keys = (entity, "ent:missing", entity)
+    cache = SelectiveFactCache()
+    assert read(child, keys, cache=cache) == read(child, keys, full=True)
     PostgresNativeSourceEvidenceRepository(db).withdraw_native_source(
         space_id=SPACE,
         source_artifact_id=receipt.source_artifact_id,
         source_revision_id=receipt.source_revision_id,
     )
-    keys = (entity, "ent:missing", entity)
-    assert read(child, keys) == read(child, keys, full=True)
+    assert read(child, keys, cache=cache) == read(child, keys, full=True)
     after = read(child, entity)
     assert after == read(child, entity, full=True) and not after.assertions
 

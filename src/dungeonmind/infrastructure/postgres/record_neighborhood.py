@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
-from hashlib import sha256
 from typing import Any
 
 from psycopg import Connection
@@ -41,8 +39,8 @@ from dungeonmind.contracts.vnext.projection import ProjectionRequest, Projection
 from dungeonmind.contracts.vnext.source import EvidenceRefV3
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
+from ._assertion_rows import _AssertionRowCache
 from ._record_validation import _validate_assertion_row
-from ._selective_fact_cache import SelectiveFactCache
 from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_connected import ConnectedCreation
 from .record_head import RecordHead, _read_record_head
@@ -114,40 +112,24 @@ def _candidate_facts(
     audience: bool,
     event: int | None = None,
     extra_evidence: frozenset[str] = frozenset(),
-    fact_cache: SelectiveFactCache | None = None,
+    assertion_cache: _AssertionRowCache | None = None,
 ) -> _Facts:
     model = AssertionV2 if audience else Assertion
     claims = []
     entities = set()
     refs = set(extra_evidence)
-    pin = (head.space_id, head.revision_id)
-    family = "record-assertion-v2" if audience else "record-assertion-v1"
-    seals: dict[str, str] = {}
-    sizes: dict[str, int] = {}
     reused: dict[str, ParsedAssertion] = {}
-    if fact_cache is not None:
-        # Seal the actual returned body, never just the ID or publication.
-        for row in rows:
-            key = row["record_id"]
-            if key in seals:
-                raise PersistenceIntegrityError("duplicate assertion record")
-            wire = json.dumps(row["body"], ensure_ascii=False, allow_nan=False).encode()
-            seals[key] = sha256(wire).hexdigest()
-            sizes[key] = len(wire)
-        hits = fact_cache._read(pin, family, tuple(seals), seals)
-        for key, hit in hits.items():
-            if not isinstance(hit, ParsedAssertion) or hit.assertion_id != key:
-                raise PersistenceIntegrityError("cached assertion identity drift")
-            reused[key] = hit
-            entities.add(hit.subject_entity_id)
-            if isinstance(hit.value, ParsedEntityRefValue):
-                entities.add(hit.value.entity_id)
-            refs.update(hit.metadata.evidence_ref_ids)
     metadata: dict[str, AssertionMetadata | AssertionMetadataV2] = {}
     for row in rows:
-        if row["record_id"] in reused:
+        key, body = row["record_id"], row["body"]
+        if isinstance(body, ParsedAssertion):
+            reused[key] = body
+            entities.add(body.subject_entity_id)
+            if isinstance(body.value, ParsedEntityRefValue):
+                entities.add(body.value.entity_id)
+            refs.update(body.metadata.evidence_ref_ids)
             continue
-        claim = _validate_assertion_row(model, row["body"], metadata)
+        claim = _validate_assertion_row(model, body, metadata)
         if claim.assertion_id != row["record_id"]:
             raise PersistenceIntegrityError("incident assertion identity drift")
         claims.append(claim)
@@ -192,10 +174,8 @@ def _candidate_facts(
             if not any(evidence[ref].evidence_role == "support" for ref in group):
                 raise PersistenceIntegrityError("independent group without support evidence")
     parsed = _parse_assertion_rows(claims, present, evidence, audience_schema=audience)
-    if fact_cache is not None:
-        fact_cache._remember(
-            pin, family, {key: (fact, sizes[key]) for key, fact in parsed.items()}, seals
-        )
+    if assertion_cache is not None:
+        assertion_cache.remember(parsed)
         parsed.update(reused)
         parsed = {row["record_id"]: parsed[row["record_id"]] for row in rows}
     return _Facts(

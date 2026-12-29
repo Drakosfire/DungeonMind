@@ -4,6 +4,8 @@ from typing import Any
 
 from psycopg import Connection
 
+from ._assertion_rows import _fetch_assertion_rows
+
 _SUBJECT = """
     SELECT record_id,body FROM dungeonmind.knowledge_record_versions
     WHERE kind='assertions' AND (body->>'subject_entity_id') COLLATE "C"=%(entity)s
@@ -51,10 +53,10 @@ def _entity_candidates(
 
 
 def _related_subjects(
-    conn: Connection[Any], space: str, event: int, ids: tuple[str, ...]
+    conn: Connection[Any], space: str, event: int, ids: tuple[str, ...], *, wire: bool = False
 ) -> list[dict[str, Any]]:
     if not ids:
         return []
-    return conn.execute(
-        _RELATED + _INTERVAL, dict(space=space, event=event, ids=list(ids))
-    ).fetchall()
+    return _fetch_assertion_rows(
+        conn, _RELATED + _INTERVAL, dict(space=space, event=event, ids=list(ids)), wire=wire
+    )

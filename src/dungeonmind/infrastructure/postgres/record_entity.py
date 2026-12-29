@@ -30,6 +30,7 @@ from dungeonmind.contracts.vnext.knowledge import IdentityAlias, IdentityAliasV2
 from dungeonmind.contracts.vnext.projection import ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
+from ._assertion_rows import _AssertionRowCache, _fetch_assertion_rows
 from ._selective_fact_cache import SelectiveFactCache
 from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_assertion import RecordAssertionProjection, _retained_selection
@@ -303,10 +304,16 @@ def read_record_entity_claims_if_active(
             return None
         _, event, pin, projection = selection
         keys = tuple(dict.fromkeys(entity_ids))
-        rows = _related_subjects(conn, space_id, event, keys)
+        audience = isinstance(projection.request, ProjectionRequestV2)
+        assertion_cache = (
+            _AssertionRowCache(fact_cache, (space_id, revision_id), audience=audience)
+            if fact_cache is not None else None
+        )
+        rows = _related_subjects(conn, space_id, event, keys, wire=assertion_cache is not None)
         # Internal edges (including self loops) are already in the subject set.
         rows.extend(
-            conn.execute(
+            _fetch_assertion_rows(
+                conn,
                 """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
                WHERE kind='assertions' AND body#>>'{value,kind}'='entity_ref'
                  AND (body#>>'{value,entity_id}') COLLATE "C"=ANY(%(ids)s::text[])
@@ -314,15 +321,18 @@ def read_record_entity_claims_if_active(
                  AND space_id=%(space)s AND start_at<=%(event)s
                  AND (end_at IS NULL OR end_at>%(event)s)""",
                 dict(space=space_id, event=event, ids=list(keys)),
-            ).fetchall()
+                wire=assertion_cache is not None,
+            )
         )
+        if assertion_cache is not None:
+            assertion_cache.load(rows)
         facts = _candidate_facts(
             conn,
             pin,
             rows,
-            audience=isinstance(projection.request, ProjectionRequestV2),
+            audience=audience,
             event=event,
-            fact_cache=fact_cache,
+            assertion_cache=assertion_cache,
         )
         # Include isolated entities and distinguish them from missing IDs.
         found = set()
