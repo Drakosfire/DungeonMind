@@ -41,6 +41,7 @@ from .record_append import (
     RecordAppend,
     RecordTransition,
     _header,
+    _verify_transition,
     commit_record_append,
     read_record_append,
 )
@@ -359,14 +360,29 @@ class RecordSourceCommand:
         )
         return RecordAppend(child, rows, lambda c, r: _store_source(c, append.request, r))
 
+    def _prepare(
+        self, conn: Connection[Any], request: NativeTextSourceAdmissionV1,
+    ) -> RecordPublicationIntent:
+        self._check(conn, request)
+        parent, _ = _header(conn, request.space_id, request.expected_parent_revision_id)
+        plan = self._plan(request, parent)
+        return RecordPublicationIntent.from_plan(request.admission_id, plan.revision)
+
     def prepare(self, database: PostgresDatabase) -> RecordPublicationIntent:
         with database.transaction() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            return self._prepare(conn, self.request.model_copy(deep=True))
+
+    def read_from_request(
+        self, database: PostgresDatabase,
+    ) -> NativeSourceAdmissionReceiptV2 | None:
+        """Rebuild the original source pin and verify its receipt in one read snapshot."""
+        with database.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             request = self.request.model_copy(deep=True)
-            self._check(conn, request)
-            parent, _ = _header(conn, request.space_id, request.expected_parent_revision_id)
-            plan = self._plan(request, parent)
-            return RecordPublicationIntent.from_plan(request.admission_id, plan.revision)
+            intent = self._prepare(conn, request)
+            transition = _verify_transition(conn, intent)
+            return None if transition is None else _read_source(conn, intent, request, transition)
 
     def dispatch(self, database: PostgresDatabase, intent: RecordPublicationIntent) -> None:
         request = self._pinned_request(intent)
