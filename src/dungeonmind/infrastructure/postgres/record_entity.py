@@ -10,6 +10,7 @@ from psycopg import Connection
 from dungeonmind.application.vnext.builder import _parse_alias
 from dungeonmind.application.vnext.entity_reads import (
     CompleteEntityLookupResult,
+    EntityClaimsResult,
     EntityLookupResult,
     EntityReadService,
 )
@@ -29,6 +30,7 @@ from dungeonmind.contracts.vnext.knowledge import IdentityAlias, IdentityAliasV2
 from dungeonmind.contracts.vnext.projection import ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
+from ._selective_fact_cache import SelectiveFactCache
 from .database import PostgresDatabase, _ScopedReadTransactions
 from .record_assertion import RecordAssertionProjection, _retained_selection
 from .record_entity_history import _entity_candidates, _related_subjects
@@ -275,3 +277,67 @@ def open_record_object_if_active(
             ),
             subject=subject,
         )
+
+
+def read_record_entity_claims_if_active(
+    database: PostgresDatabase,
+    *,
+    space_id: str,
+    revision_id: str,
+    entity_ids: tuple[str, ...],
+    authorize: Callable[[Connection[Any], str, str, tuple[str, ...]], bool],
+    project: Callable[[RecordHead], RecordAssertionProjection],
+    source_projection: NativeSourceReadProjection,
+    fact_cache: SelectiveFactCache | None = None,
+) -> tuple[EntityClaimsResult, ...] | None:
+    """Read own and incoming claims in request order under one retained snapshot.
+
+    This is the claims-only projection. Alias and neighbor displays still use
+    read_record_entity_if_active. No admission survives the snapshot.
+    """
+    with _read_snapshot(database) as conn:
+        if authorize(conn, space_id, revision_id, entity_ids) is not True:
+            raise PermissionError("record claims access denied")
+        selection = _retained_selection(conn, space_id, revision_id, project, source_projection)
+        if selection is None:
+            return None
+        _, event, pin, projection = selection
+        keys = tuple(dict.fromkeys(entity_ids))
+        rows = _related_subjects(conn, space_id, event, keys)
+        # Internal edges (including self loops) are already in the subject set.
+        rows.extend(
+            conn.execute(
+                """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+               WHERE kind='assertions' AND body#>>'{value,kind}'='entity_ref'
+                 AND (body#>>'{value,entity_id}') COLLATE "C"=ANY(%(ids)s::text[])
+                 AND (body->>'subject_entity_id') COLLATE "C"<>ALL(%(ids)s::text[])
+                 AND space_id=%(space)s AND start_at<=%(event)s
+                 AND (end_at IS NULL OR end_at>%(event)s)""",
+                dict(space=space_id, event=event, ids=list(keys)),
+            ).fetchall()
+        )
+        facts = _candidate_facts(
+            conn,
+            pin,
+            rows,
+            audience=isinstance(projection.request, ProjectionRequestV2),
+            event=event,
+            fact_cache=fact_cache,
+        )
+        # Include isolated entities and distinguish them from missing IDs.
+        found = set()
+        for row in conn.execute(
+            """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+               WHERE space_id=%s AND kind='entities' AND record_id=ANY(%s::text[])
+                 AND start_at<=%s AND (end_at IS NULL OR end_at>%s)""",
+            (space_id, list(keys), event, event),
+        ):
+            key = row["record_id"]
+            if Entity.model_validate(row["body"]).entity_id != key or key in found:
+                raise PersistenceIntegrityError("entity identity drift")
+            found.add(key)
+        view = _PostgresNativeTextSourceView(
+            _ScopedReadTransactions(conn), space_id, pin.source_epoch, source_projection
+        )
+        context = _context(_with_entities(facts, frozenset(found)), projection, view)
+        return EntityReadService().get_entity_claims(context, entity_ids)
