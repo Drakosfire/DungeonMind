@@ -4,29 +4,31 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
-from dataclasses import dataclass, field
-from typing import Generic, Literal, TypeVar
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
+from typing import Generic, Literal, NamedTuple, TypeVar
 
 from dungeonmind.contracts.vnext.source import SourceArtifactV3, SourceRevisionV2
 from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
-from .builder import _parse_visibility
 from .errors import KnowledgeReadContextIntegrityError
-from .frozen_json import FrozenDict
-from .records import ParsedVisibility
 
 _ModelT = TypeVar("_ModelT", SourceArtifactV3, SourceRevisionV2)
 
 
-@dataclass(frozen=True, slots=True)
-class _ArtifactFact:
+class _SourceVisibilityFact(NamedTuple):
+    kind: Literal["public", "labels_any", "labels_all"]
+    labels: tuple[str, ...]
+
+
+class _ArtifactFact(NamedTuple):
     source_artifact_id: str
     source_classification: str
     current_revision_id: str | None
     authority: Literal["primary", "derived", "reference"]
     status: Literal["active", "superseded", "retracted"]
-    visibility: ParsedVisibility
+    visibility: _SourceVisibilityFact
     annotation_schemas: tuple[str, ...]
     visibility_json: str
     wire_json: str
@@ -34,10 +36,13 @@ class _ArtifactFact:
     @classmethod
     def from_model(cls, model: SourceArtifactV3) -> _ArtifactFact:
         payload = model.model_dump(mode="json")
+        visibility = model.visibility
         return cls(
             model.source_artifact_id, model.source_classification, model.current_revision_id,
             model.authority, model.status,
-            _parse_visibility(model.visibility, record=model.source_artifact_id),
+            _SourceVisibilityFact(
+                visibility.kind, () if visibility.kind == "public" else tuple(visibility.labels),
+            ),
             tuple(entry.schema_term for entry in model.domain_metadata),
             canonical_json(payload["visibility"]), canonical_json(payload),
         )
@@ -46,8 +51,7 @@ class _ArtifactFact:
         return SourceArtifactV3.model_validate_json(self.wire_json)
 
 
-@dataclass(frozen=True, slots=True)
-class _RevisionFact:
+class _RevisionFact(NamedTuple):
     source_revision_id: str
     source_artifact_id: str
     content_sha256: str
@@ -68,11 +72,15 @@ class _RevisionFact:
 _FactT = TypeVar("_FactT", _ArtifactFact, _RevisionFact)
 
 
+def _seal_facts(facts: Mapping[str, _FactT]) -> Mapping[str, _FactT]:
+    return MappingProxyType(dict(sorted(facts.items())))
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class _ProvenanceWireMap(Mapping[str, _ModelT], Generic[_ModelT, _FactT]):
     """Expose detached wire models to policy and public callers."""
 
-    facts: FrozenDict[str, _FactT]
+    facts: Mapping[str, _FactT]
     to_model: Callable[[_FactT], _ModelT]
 
     def __getitem__(self, key: str) -> _ModelT:
@@ -221,24 +229,32 @@ class KnowledgeProvenanceSnapshot:
     missing_revision_ids: tuple[str, ...]
     fingerprint: str
 
-    _artifact_facts: FrozenDict[str, _ArtifactFact] = field(init=False, repr=False, compare=False)
-    _revision_facts: FrozenDict[str, _RevisionFact] = field(init=False, repr=False, compare=False)
+    _artifact_facts: Mapping[str, _ArtifactFact] = field(init=False, repr=False, compare=False)
+    _revision_facts: Mapping[str, _RevisionFact] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         artifacts = self.artifacts_by_id
         if type(artifacts) is not _ProvenanceWireMap:
-            artifacts = _ProvenanceWireMap(FrozenDict({
+            artifacts = _ProvenanceWireMap(_seal_facts({
                 key: _ArtifactFact.from_model(value) for key, value in artifacts.items()
             }), _ArtifactFact.to_model)
         revisions = self.revisions_by_id
         if type(revisions) is not _ProvenanceWireMap:
-            revisions = _ProvenanceWireMap(FrozenDict({
+            revisions = _ProvenanceWireMap(_seal_facts({
                 key: _RevisionFact.from_model(value) for key, value in revisions.items()
             }), _RevisionFact.to_model)
         object.__setattr__(self, "artifacts_by_id", artifacts)
         object.__setattr__(self, "revisions_by_id", revisions)
         object.__setattr__(self, "_artifact_facts", artifacts.facts)
         object.__setattr__(self, "_revision_facts", revisions.facts)
+
+    def _for_custom_policy(self) -> KnowledgeProvenanceSnapshot:
+        # Detach the snapshot and wire wrappers. Tuple facts and their read-only maps can be shared.
+        return replace(
+            self,
+            artifacts_by_id=_ProvenanceWireMap(self._artifact_facts, _ArtifactFact.to_model),
+            revisions_by_id=_ProvenanceWireMap(self._revision_facts, _RevisionFact.to_model),
+        )
 
     def get_artifact(self, artifact_id: str) -> SourceArtifactV3 | None:
         return self.artifacts_by_id.get(artifact_id)
@@ -367,11 +383,11 @@ def _build_snapshot_from_loaded(
     missing_artifacts: tuple[str, ...],
     missing_revisions: tuple[str, ...],
 ) -> KnowledgeProvenanceSnapshot:
-    frozen_artifacts = FrozenDict({
+    frozen_artifacts = _seal_facts({
         key: value if isinstance(value, _ArtifactFact) else _ArtifactFact.from_model(value)
         for key, value in loaded_artifacts.items()
     })
-    frozen_revisions = FrozenDict({
+    frozen_revisions = _seal_facts({
         key: value if isinstance(value, _RevisionFact) else _RevisionFact.from_model(value)
         for key, value in loaded_revisions.items()
     })

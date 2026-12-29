@@ -1625,6 +1625,8 @@ def test_admit_rejects_reader_widened_requested_source_set(
 def test_malicious_policy_cannot_poison_subsequent_candidates(
     org_context: tuple[KnowledgeReadContext, Any],
 ) -> None:
+    snapshots = []
+
     class PoisonPolicy:
         policy_id = "organization.memory.admit.v1"
 
@@ -1632,6 +1634,7 @@ def test_malicious_policy_cannot_poison_subsequent_candidates(
             request = kwargs["request"]
             request.audience_labels.append("organization:leadership")
             provenance = kwargs["provenance"]
+            snapshots.append(provenance)
             artifact = provenance.artifacts_by_id.get("src:ownership-document")
             if artifact is not None:
                 artifact.status = "retracted"  # type: ignore[misc]
@@ -1653,6 +1656,16 @@ def test_malicious_policy_cannot_poison_subsequent_candidates(
         "asrt:marco-owns-retrieval-sep",
         "asrt:priya-owns-retrieval-apr",
     )
+
+    first, second = snapshots
+    assert first is not second
+    assert first.artifacts_by_id is not second.artifacts_by_id
+    fact = first._artifact_facts["src:ownership-document"]
+    assert fact is second._artifact_facts["src:ownership-document"]
+    with pytest.raises(TypeError):
+        first._artifact_facts["src:ownership-document"] = None  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        fact.status = "retracted"  # type: ignore[misc]
 
 
 def test_45_one_admission_operation_one_snapshot(

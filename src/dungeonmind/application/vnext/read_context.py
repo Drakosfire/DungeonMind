@@ -302,7 +302,7 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
                     request=request.model_copy(deep=True),
                     domain_contract=domain_contract.model_copy(deep=True),
                     semantic_profile=semantic_profile.model_copy(deep=True),
-                    provenance=provenance,
+                    provenance=provenance._for_custom_policy(),
                 ):
                     reason = "domain_policy"
 
