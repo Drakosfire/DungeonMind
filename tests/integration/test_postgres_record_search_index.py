@@ -7,6 +7,8 @@ from psycopg import sql
 
 from dungeonmind.domain.canonical import sha256_text
 from dungeonmind.infrastructure.postgres import record_search_index as search
+from dungeonmind.infrastructure.postgres._assertion_rows import _AssertionRowCache
+from dungeonmind.infrastructure.postgres._selective_fact_cache import SelectiveFactCache
 from tests.integration.test_postgres_graph_storage import _migration
 from tests.integration.test_postgres_record_literal import NAME, rows
 from tests.integration.test_postgres_record_versions import OTHER, _insert, _position
@@ -101,6 +103,19 @@ def test_exact_candidates_by_event_and_rebuild(rows, monkeypatch):
         assert ids("new") == ["c"]
         monkeypatch.setattr(search, "_POLICY", "different")
         verify()
+
+        cache = _AssertionRowCache(SelectiveFactCache(), (SPACE, "retained"), audience=False)
+        load = cache.load
+
+        def matching_rows_only(candidates):
+            assert [row["record_id"] for row in candidates] == ["c"]
+            load(candidates)
+
+        monkeypatch.setattr(cache, "load", matching_rows_only)
+        candidates, _ = search._search_candidates(
+            conn, SPACE, event, "new", assertion_cache=cache
+        )
+        assert [row["record_id"] for row in candidates] == ["c"]
 
 
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])

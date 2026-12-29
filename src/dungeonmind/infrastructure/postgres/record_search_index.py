@@ -66,10 +66,13 @@ def _search_candidates(
     params = dict(space=space, event=event)
     policy = conn.execute("SELECT dungeonmind.record_search_policy() AS policy").fetchone()
     wire = assertion_cache is not None
-    if policy["policy"] == _POLICY:
+    indexed = policy["policy"] == _POLICY
+    if indexed:
         rows = _fetch_assertion_rows(
             conn, _SEARCH, {**params, "keys": _keys(space, terms)}, wire=wire
         )
+        if assertion_cache is not None:
+            assertion_cache.load(rows)
     else:
         # Preserve exact matching across interpreter upgrades until index rebuild.
         rows = _fetch_assertion_rows(
@@ -78,10 +81,7 @@ def _search_candidates(
             + _INTERVAL
             + " AND kind='assertions'",
             params,
-            wire=wire,
         )
-    if assertion_cache is not None:
-        assertion_cache.load(rows)
     candidates: list[dict[str, Any]] = []
     matches: dict[str, list[str]] = {}
     for row in rows:
@@ -91,4 +91,6 @@ def _search_candidates(
         candidates.append(row)
         for term in row_terms:
             matches.setdefault(term, []).append(row["record_id"])
+    if not indexed and assertion_cache is not None:
+        assertion_cache.load(candidates)
     return candidates, {term: tuple(sorted(ids)) for term, ids in matches.items()}

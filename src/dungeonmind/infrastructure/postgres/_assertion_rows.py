@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from hashlib import sha256
-from json import loads
+from json import dumps, loads
 from typing import Any
 
 from psycopg import Connection
@@ -43,14 +43,20 @@ class _AssertionRowCache:
             key, body = row["record_id"], row["body"]
             if key in self._seals:
                 raise PersistenceIntegrityError("duplicate assertion record")
-            self._seals[key] = sha256(body).hexdigest()
-            self._sizes[key] = len(body)
+            # The search policy fallback must examine decoded terms before
+            # selecting which rows to seal. Its matches already have a body.
+            wire = body if isinstance(body, bytes) else dumps(
+                body, ensure_ascii=False, allow_nan=False
+            ).encode()
+            self._seals[key] = sha256(wire).hexdigest()
+            self._sizes[key] = len(wire)
         hits = self._cache._read(self._pin, self._family, tuple(self._seals), self._seals)
         for row in rows:
             key = row["record_id"]
             hit = hits.get(key)
             if hit is None:
-                row["body"] = loads(row["body"])
+                if isinstance(row["body"], bytes):
+                    row["body"] = loads(row["body"])
             elif not isinstance(hit, ParsedAssertion) or hit.assertion_id != key:
                 raise PersistenceIntegrityError("cached assertion identity drift")
             else:
