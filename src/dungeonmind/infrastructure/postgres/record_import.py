@@ -12,11 +12,12 @@ from ...application.vnext.materialization import (
     _decode_native_graph_rows,
     encode_native_graph_payload,
 )
+from ...application.vnext.publication import _verified_snapshot_command_digest
 from ...application.vnext.record_revision import RecordRevision
 from ...application.vnext.records import StoredKnowledgeRevision
 from ...contracts.vnext.knowledge import KnowledgeRevision
 from ...contracts.vnext.publication import KnowledgePublicationReceipt
-from ...domain.canonical import canonical_json, canonical_sha256, sha256_text
+from ...domain.canonical import canonical_json, sha256_text
 from ...domain.errors import PersistenceIntegrityError
 from .database import PostgresDatabase
 from .record_append import _publication_header
@@ -174,7 +175,7 @@ def _profile_link(
 
 def _v1_graph(
     conn: Connection[Any], space: str, rid: str, step: int, *, retired: bool, operations: object
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], KnowledgePublicationReceipt | None]:
     # An imported graph keeps its exact array order even if a later record
     # exists. Later v1 headers require a verified deletion or profile change.
     # Neither an operation name nor a failed fingerprint selects the encoder.
@@ -189,7 +190,7 @@ def _v1_graph(
         (space, step),
     ).fetchone()
     if prior_append is None and not _checkpoint_candidate(operations):
-        return _export_import(conn, space, step)
+        return _export_import(conn, space, step), None
     child, actual = _publication_header(conn, space, rid, retired=retired)
     if not isinstance(child, KnowledgeRevision) or not child.parent_revision_id or step != actual:
         raise PersistenceIntegrityError("invalid checkpoint position")
@@ -210,7 +211,6 @@ def _v1_graph(
         receipt = _profile_link(conn, parent, child, step)
         graph = _record_graph(conn, child, step)
         if not retired:
-            from ...application.vnext.publication import _command_from_stored
             from .record_export import _verify_suffix
 
             if isinstance(parent, RecordRevision):
@@ -220,14 +220,13 @@ def _v1_graph(
                 or _read_imported_revision(conn, space, parent.revision_id) is None
             ):
                 raise PersistenceIntegrityError("record profile parent drift")
-            command = _command_from_stored(StoredKnowledgeRevision.seal(child, graph))
-            if receipt.command_sha256 != canonical_sha256(command.model_dump(mode="json")):
-                raise PersistenceIntegrityError("record profile command drift")
-        return graph
+            # The caller verifies the command against the reconstructed canonical bytes.
+            return graph, receipt
+        return graph, None
     _verify_checkpoint_decision(conn, parent, child)
     if prior_append is not None:
-        return _record_graph(conn, child, step)
-    return _export_import(conn, space, step)
+        return _record_graph(conn, child, step), None
+    return _export_import(conn, space, step), None
 
 
 def _read_imported_revision(
@@ -253,7 +252,7 @@ def _read_imported_revision(
     if row["event_kind"] != "publish" or row["previous_revision_id"] != row["parent_revision_id"]:
         raise PersistenceIntegrityError("invalid imported revision event")
     payload = row["revision_payload"]
-    graph = _v1_graph(
+    graph, profile_receipt = _v1_graph(
         conn,
         space_id,
         revision_id,
@@ -264,6 +263,11 @@ def _read_imported_revision(
     # Preserve original v1 verification, including the full canonical digest
     # and the envelope fingerprint. This is deliberately a full export.
     stored = _reconstruct({**row, "graph_payload": graph})
+    if (
+        profile_receipt is not None
+        and profile_receipt.command_sha256 != _verified_snapshot_command_digest(stored)
+    ):
+        raise PersistenceIntegrityError("record profile command drift")
     if keep_rows is not None:
         keep_rows(graph)
     return stored, sum(map(len, graph.values()))

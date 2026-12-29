@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from dungeonmind.application.vnext import transition_knowledge_semantic_profile
+from dungeonmind.application.vnext.authority import revision_from_command
 from dungeonmind.application.vnext.builder import build_parsed_knowledge_revision
 from dungeonmind.application.vnext.errors import (
     KnowledgeProfileTransitionIntegrityError,
@@ -15,7 +16,11 @@ from dungeonmind.application.vnext.errors import (
     KnowledgeStaleParentRevisionError,
 )
 from dungeonmind.application.vnext.materialization import decode_native_graph_payload
-from dungeonmind.application.vnext.publication import publish_governed_materialization
+from dungeonmind.application.vnext.publication import (
+    _verified_snapshot_command_digest,
+    publish_governed_materialization,
+)
+from dungeonmind.application.vnext.records import StoredKnowledgeRevision
 from dungeonmind.contracts.vnext.domain import (
     SemanticProfileDescriptorV2,
     SemanticProfileDescriptorV3,
@@ -32,6 +37,23 @@ from tests.unit.test_vnext_governed_materialization import (
     _lab_descriptors,
     _literal,
 )
+
+
+@pytest.mark.parametrize("parent", [None, "rev:parent"])
+def test_verified_snapshot_command_digest_matches_original_command(parent):
+    # Exercise JSON escaping and distinct canonical number representations.
+    payload = {"graph_payload": {"é": ['line\n"quote"', 3, 3.0, -0.0, None, True]}}
+    command = genesis_command(
+        payload=payload,
+        origin=_origin(),
+        parent_revision_id=parent,
+        expected_parent_revision_id=parent,
+        created_at=NOW + timedelta(microseconds=42),
+    )
+    stored = StoredKnowledgeRevision.seal(revision_from_command(command), command.graph_payload)
+    assert _verified_snapshot_command_digest(stored) == canonical_sha256(
+        command.model_dump(mode="json")
+    )
 
 
 def fixture(repository=None, *, current_override=None, payload=None, audience=False):

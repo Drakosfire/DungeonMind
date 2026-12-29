@@ -5,7 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
+from dungeonmind.application.vnext.records import StoredKnowledgeRevision
 from dungeonmind.domain.errors import PersistenceIntegrityError
+from dungeonmind.infrastructure.postgres import record_import
 from dungeonmind.infrastructure.postgres.record_profile import PostgresRecordProfileRepository
 from dungeonmind.infrastructure.postgres.record_source import RecordSourceCommand
 from tests.integration.test_postgres_record_add import admitted
@@ -62,7 +64,7 @@ def test_converted_preserves_unsorted_parent_and_replay(converted):
     assert _apply(db, rid) == receipt
 
 
-def test_append_profile_and_followup_admission_preserve_pins(admitted):
+def test_append_profile_and_followup_admission_preserve_pins(admitted, monkeypatch):
     db, _, _ = admitted
     _, rid, _ = _person(admitted)
     before = _rows(db)
@@ -79,8 +81,13 @@ def test_append_profile_and_followup_admission_preserve_pins(admitted):
     intent = source.prepare(db)
     source.dispatch(db, intent)
     newer = source.read(db, intent).publication_receipt.published_revision_id
-    assert _export(db, newer) != original
-    assert _export(db, rid) == _export(db, child) == original
+    def unexpected_decode(_stored):
+        pytest.fail("export decoded an already verified canonical Graph")
+
+    with monkeypatch.context() as export:
+        export.setattr(StoredKnowledgeRevision, "graph_payload", property(unexpected_decode))
+        assert _export(db, newer) != original
+        assert _export(db, rid) == _export(db, child) == original
     assert _apply(db, rid) == receipt
     with pytest.raises(KnowledgeStaleParentRevisionError):
         _apply(db, rid, "other")
@@ -123,6 +130,21 @@ def test_missing_receipt_invalidates_profile_link(admitted):
             "DELETE FROM dungeonmind.knowledge_publication_receipts WHERE publication_id='apply'"
         )
     with pytest.raises(PersistenceIntegrityError, match="profile receipt"):
+        _export(db, child)
+
+
+def test_profile_export_rechecks_command_after_reconstructing_graph(admitted, monkeypatch):
+    db, receipt, _ = admitted
+    parent = receipt.publication_receipt.published_revision_id
+    child = _apply(db, parent).published_revision_id
+    read_receipt = record_import._profile_link
+
+    def mismatched_command(*args):
+        valid = read_receipt(*args)
+        return valid.model_copy(update={"command_sha256": "0" * 64})
+
+    monkeypatch.setattr(record_import, "_profile_link", mismatched_command)
+    with pytest.raises(PersistenceIntegrityError, match="profile command drift"):
         _export(db, child)
 
 

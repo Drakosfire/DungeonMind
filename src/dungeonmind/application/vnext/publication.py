@@ -12,9 +12,12 @@ failure.
 
 from __future__ import annotations
 
+from hashlib import sha256
+from typing import Any
+
 from dungeonmind.contracts.vnext.knowledge import KnowledgeRevision, PublishKnowledgeRevisionCommand
 from dungeonmind.contracts.vnext.publication import KnowledgePublicationReceipt
-from dungeonmind.domain.canonical import canonical_sha256
+from dungeonmind.domain.canonical import canonical_json, canonical_sha256
 from dungeonmind.domain.errors import ImmutableRevisionConflictError, PersistenceIntegrityError
 
 from .authority import revision_from_command
@@ -117,19 +120,45 @@ def _publish_validated_command(
 
 
 def _command_from_stored(stored: StoredKnowledgeRevision) -> PublishKnowledgeRevisionCommand:
-    revision = stored.revision
+    return _command_from_revision_payload(stored.revision, stored.graph_payload)
+
+
+def _command_from_revision_payload(
+    revision: KnowledgeRevision, graph_payload: dict[str, Any],
+) -> PublishKnowledgeRevisionCommand:
     return PublishKnowledgeRevisionCommand(
         space_id=revision.space_id,
         parent_revision_id=revision.parent_revision_id,
         expected_parent_revision_id=revision.parent_revision_id,
         operation_ids=list(revision.operation_ids),
         graph_schema=revision.graph_schema,
-        graph_payload=stored.graph_payload,
+        graph_payload=graph_payload,
         domain_contract_ref=revision.domain_contract_ref,
         semantic_profile_ref=revision.semantic_profile_ref,
         migration_origin_ref=revision.migration_origin_ref,
         created_at=revision.created_at,
     )
+
+
+def _verified_snapshot_command_digest(stored: StoredKnowledgeRevision) -> str:
+    """Hash a verified stored snapshot's original command without decoding the Graph."""
+    command = _command_from_revision_payload(stored.revision, {})
+    fields = {
+        key: canonical_json(value) for key, value in command.model_dump(mode="json").items()
+        if key != "graph_payload"
+    }
+    # The already verified graph bytes have their canonical value representation.
+    # Use the same lexicographic field order and separators as canonical_json.
+    fields["graph_payload"] = stored._payload_json
+    fingerprint = sha256(b"{")
+    for index, (key, value) in enumerate(sorted(fields.items())):
+        if index:
+            fingerprint.update(b",")
+        fingerprint.update(canonical_json(key).encode("utf-8"))
+        fingerprint.update(b":")
+        fingerprint.update(value.encode("utf-8"))
+    fingerprint.update(b"}")
+    return fingerprint.hexdigest()
 
 
 def _verify_receipt(

@@ -190,6 +190,6 @@ def export_record_graph(
             original = _read_imported_revision(conn, space_id, revision_id)
             if original is None:
                 raise PersistenceIntegrityError("missing pinned imported revision")
-            return canonical_json(original[0].graph_payload).encode("utf-8")
+            return original[0]._payload_json.encode("utf-8")
         _verify_suffix(conn, space_id, target, step)
         return canonical_json(_record_graph(conn, target, step)).encode("utf-8")
