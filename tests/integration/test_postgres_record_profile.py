@@ -155,6 +155,14 @@ def test_append_profile_and_followup_admission_preserve_pins(admitted, monkeypat
         assert transferred == [profile, ancestor, head]
         assert validated == [(7, 7), (8, 1)]
         assert normalized == [(7, 7), (8, 1)]
+
+        # The latest source append opens one interval. Its verified body must
+        # not be fetched a second time when reading the current Graph.
+        transferred.clear()
+        with monkeypatch.context() as baseline:
+            baseline.setattr(record_import._SnapshotGraphRows, "remember_openings", lambda *_: None)
+            assert _export(db, newer) == verified._payload_json.encode()
+        assert transferred == [profile, ancestor, (head[0], head[1] + 1)]
         assert _export(db, newer) != original
         assert _export(db, rid) == _export(db, child) == original
     assert _apply(db, rid) == receipt
