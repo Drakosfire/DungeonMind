@@ -19,6 +19,7 @@ from dungeonmind.infrastructure.postgres.record_entity import (
     read_record_entity_claims_if_active,
     read_record_entity_if_active,
 )
+from dungeonmind.infrastructure.postgres.record_head import read_retained_record_metadata_if_active
 from tests.integration.conftest import TRUNCATE_SQL
 from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_postgres_record_add import admitted
@@ -122,6 +123,63 @@ def test_pinned_entity_before_and_after_link(admitted, complete, monkeypatch):
     assert read(child, keys, cache=cache) == read(child, keys, full=True)
     after = read(child, entity)
     assert after == read(child, entity, full=True) and not after.assertions
+
+
+def test_retained_reads_share_transport_and_reacquire_source_authority(admitted):
+    db, receipt, _ = admitted
+    _, rid, ids = _person(admitted)
+    domain, profile = _lab_descriptors()
+    request = _projection(revision_id=rid)
+    policy = AlwaysAdmitPolicy("lab.always")
+    connections = []
+    allowed = True
+
+    def authorize(conn, space, revision, *_selection):
+        connections.append(conn)
+        read_only = conn.execute("SHOW transaction_read_only").fetchone()
+        assert read_only["transaction_read_only"] == "on"
+        assert conn.execute("SHOW transaction_isolation").fetchone()[
+            "transaction_isolation"
+        ] == "repeatable read"
+        return allowed and (space, revision) == (SPACE, rid)
+
+    head = partial(
+        read_retained_record_metadata_if_active,
+        db,
+        space_id=SPACE,
+        revision_id=rid,
+        authorize=authorize,
+    )
+    claims = partial(
+        read_record_entity_claims_if_active,
+        db,
+        space_id=SPACE,
+        revision_id=rid,
+        entity_ids=(ids["entity-op"],),
+        authorize=authorize,
+        project=lambda _: RecordAssertionProjection(request, domain, profile, policy),
+        source_projection=lambda _, rows: [row[0] for row in rows],
+        fact_cache=SelectiveFactCache(),
+    )
+    with db.reuse_record_read_connection():
+        before = head()
+        assert before is not None and claims()[0].assertions
+        PostgresNativeSourceEvidenceRepository(db).withdraw_native_source(
+            space_id=SPACE,
+            source_artifact_id=receipt.source_artifact_id,
+            source_revision_id=receipt.source_revision_id,
+        )
+        after = head()
+        assert after is not None and after.source_epoch > before.source_epoch
+        assert not claims()[0].assertions
+        allowed = False
+        with pytest.raises(PermissionError):
+            claims()
+        assert len(connections) == 5 and all(conn is connections[0] for conn in connections)
+    assert connections[0].closed
+    allowed = True
+    assert head() == after
+    assert connections[-1] is not connections[0]
 
 
 def test_converted_alias_loop_and_incoming_endpoint(isolated):

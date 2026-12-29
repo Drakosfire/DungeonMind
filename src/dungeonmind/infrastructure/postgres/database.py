@@ -108,6 +108,9 @@ class PostgresDatabase:
         self._read_session: ContextVar[_ScopedReadTransactions | None] = ContextVar(
             "postgres_read_session", default=None
         )
+        self._record_read_session: ContextVar[_ScopedReadTransactions | None] = ContextVar(
+            "postgres_record_read_session", default=None
+        )
 
     def connect(self) -> Connection[Any]:
         try:
@@ -166,6 +169,30 @@ class PostgresDatabase:
                 yield
             finally:
                 self._read_session.reset(token)
+
+    @contextmanager
+    def reuse_record_read_connection(self) -> Iterator[None]:
+        """Use one connection for a synchronous sequence of retained Graph reads."""
+        session = self._record_read_session.get()
+        if session is not None:
+            session._check_owner()
+            yield
+            return
+        with self._new_read_scope() as session:
+            token = self._record_read_session.set(session)
+            try:
+                yield
+            finally:
+                self._record_read_session.reset(token)
+
+    @contextmanager
+    def _retained_record_snapshot(self) -> Iterator[Connection[Any]]:
+        """Acquire a fresh read-only snapshot and keep normal write transport separate."""
+        session = self._record_read_session.get()
+        transaction = self.transaction if session is None else session.transaction
+        with transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            yield conn
 
     @contextmanager
     def read_scope(self) -> Iterator[ReadTransactions]:

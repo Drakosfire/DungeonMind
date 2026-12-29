@@ -193,8 +193,7 @@ _Projection = ProjectionRequest | ProjectionRequestV2
 
 @contextmanager
 def _read_snapshot(database: PostgresDatabase) -> Iterator[Connection[Any]]:
-    with database.transaction() as conn:
-        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    with database._retained_record_snapshot() as conn:
         yield conn
 
 
