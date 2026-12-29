@@ -885,14 +885,19 @@ def _partitioned_matches(
             # Track every reachable boundary. A short dead end must not hide
             # another partition. One child must answer the same literal query
             # even when the consumer is only allowed to choose one hit.
-            reachable = {start}
+            # Keep a shared passage when two children each have evidence.
+            unmatched = {start}
             preserved: set[int] = set()
             for part in ordered:
                 left, right = part.pin.start_byte, part.pin.end_byte
-                if left not in reachable or right > end or (left == start and right == end):
+                if right > end or (left == start and right == end):
                     continue
-                reachable.add(right)
-                if left in preserved or set(part.matched_terms) == set(parent.matched_terms):
+                if not part.matched_terms:
+                    if left in unmatched:
+                        unmatched.add(right)
+                    if left in preserved:
+                        preserved.add(right)
+                elif left in unmatched and set(part.matched_terms) == set(parent.matched_terms):
                     preserved.add(right)
             if end in preserved:
                 redundant.add(parent.pin.evidence_ref_id)
@@ -916,7 +921,7 @@ def search_admitted_native_spans(
 
     With prefer_partitions, drop a coarser hit only when authorized children
     in this batch cover its exact interval with identical role and domain
-    metadata and at least one child preserves all its term hits.
+    metadata, one child preserves all hits and the other children have none.
     Historical opens and default search retain every original reference.
     """
     if type(transfer_waves) is not int or not 1 <= transfer_waves <= MAX_NATIVE_TEXT_PASSAGE_WAVES:

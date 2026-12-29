@@ -913,3 +913,6 @@ def test_partition_requires_identical_typed_qualifiers(other):
         scanned.append((pin, SimpleNamespace(matched_terms=("map",) if start == 0 else ())))
     context = SimpleNamespace(parsed=SimpleNamespace(get_evidence=evidence.get))
     assert _partitioned_matches(context, scanned) == ({"old"} if other is False else set())
+    # Two separate mentions can require their joint passage on a single read.
+    scanned[-1][1].matched_terms = ("map",)
+    assert not _partitioned_matches(context, scanned)
