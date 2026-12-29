@@ -129,6 +129,9 @@ class _SnapshotGraphRows:
         self._merge_intervals = conn.info.parameter_status("server_encoding") == "UTF8"
         self._verified_openings: dict[tuple[str, str, int], Any] = {}
         self._verified_steps: set[int] = set()
+        self._closing_anchor: int | None = None
+        self._verified_closings: dict[tuple[str, str, int], Any] = {}
+        self._verified_close_steps: set[int] = set()
         self._models: dict[_SnapshotModelKey, BaseModel] = {}
         self._normalized: dict[int, dict[str, Any]] = {}
 
@@ -160,6 +163,17 @@ class _SnapshotGraphRows:
                 self._verified_openings[row["kind"], row["record_id"], step] = row["body"]
                 self._verified_steps.add(step)
 
+    def remember_anchor_closings(self, anchor: int, endpoints: Iterable[dict[str, Any]]) -> None:
+        # The final verified batch can supply old bodies needed by its imported parent.
+        self._closing_anchor = anchor
+        self._verified_closings.clear()
+        self._verified_close_steps.clear()
+        for row in endpoints:
+            end = row["end_at"]
+            if not row["opening"] and end is not None and row["start_at"] <= anchor < end:
+                self._verified_closings[row["kind"], row["record_id"], row["start_at"]] = row["body"]
+                self._verified_close_steps.add(end)
+
     def rows(self, step: int) -> Iterator[dict[str, Any]]:
         previous = self._step
         if step == previous:
@@ -180,10 +194,12 @@ class _SnapshotGraphRows:
                 end_range = "end_at > %(step)s AND end_at <= %(previous)s"
 
         verified_steps = list(self._verified_steps) if step == self.target_step else []
+        closing_steps = list(self._verified_close_steps) if step == self._closing_anchor else []
         entering = self._conn.execute(
             f"""
             SELECT kind, record_id, start_at, end_at, position_override,
                    CASE WHEN start_at = ANY(%(verified_steps)s::bigint[])
+                              OR end_at = ANY(%(closing_steps)s::bigint[])
                         THEN NULL ELSE body END AS body
             FROM dungeonmind.knowledge_record_versions
             WHERE space_id=%(space)s AND start_at <= %(step)s
@@ -191,14 +207,17 @@ class _SnapshotGraphRows:
             ORDER BY kind, position_override, record_id
             """,
             {"space": self._space_id, "step": step, "previous": previous,
-             "verified_steps": verified_steps},
+             "verified_steps": verified_steps, "closing_steps": closing_steps},
         )
         active = list(merge(retained, entering, key=_interval_order))
         for row in active:
             if row["body"] is None:
                 key = row["kind"], row["record_id"], row["start_at"]
                 try:
-                    row["body"] = self._verified_openings[key]
+                    if step == self.target_step:
+                        row["body"] = self._verified_openings[key]
+                    else:
+                        row["body"] = self._verified_closings[key]
                 except KeyError as exc:
                     raise PersistenceIntegrityError("missing record interval body") from exc
         self._step = step
@@ -206,6 +225,10 @@ class _SnapshotGraphRows:
         if step == self.target_step:
             self._verified_openings.clear()
             self._verified_steps.clear()
+        if step == self._closing_anchor:
+            self._verified_closings.clear()
+            self._verified_close_steps.clear()
+            self._closing_anchor = None
         return iter(active)
 
     def decoded(self, step: int, graph_schema: str) -> _NativeGraphRows:

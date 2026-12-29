@@ -2,6 +2,7 @@ import json
 from dataclasses import replace
 from datetime import timedelta
 
+from psycopg import Connection
 import pytest
 
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
@@ -105,7 +106,28 @@ def test_owner_publication_and_recovery(isolated, monkeypatch):
         return json.loads(export_record_graph(db, space_id=space, revision_id=rid))
 
     assert export(parent) == before
-    changed = export(child)
+    transferred = []
+    execute = Connection.execute
+
+    def observe_import(conn, query, *args, **kwargs):
+        cursor = execute(conn, query, *args, **kwargs)
+        if "ORDER BY kind, position_override, record_id" not in str(query):
+            return cursor
+        rows = cursor.fetchall()
+        transferred.append((len(rows), sum(row["body"] is not None for row in rows)))
+        return iter(rows)
+
+    with monkeypatch.context() as reads:
+        reads.setattr(Connection, "execute", observe_import)
+        changed = export(child)
+        anchor, head = transferred
+        parent_count = sum(map(len, before.values()))
+        assert anchor == (parent_count, parent_count - len(plan.replacements))
+        assert head == (len(plan.replacements), 0)
+        transferred.clear()
+        reads.setattr(_SnapshotGraphRows, "remember_anchor_closings", lambda *_: None)
+        assert export(child) == changed
+        assert transferred == [(parent_count, parent_count), head]
     rows = {a["assertion_id"]: a for a in changed["assertions"]}
     assert rows["a"]["value"]["term"] == "lab:clerk"
     assert rows["b"]["subject_entity_id"] == "ent:bob"
