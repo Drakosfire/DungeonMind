@@ -16,6 +16,9 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres import record_source as adapter
 from dungeonmind.infrastructure.postgres.database import PostgresDatabase
+from dungeonmind.infrastructure.postgres.record_source_release import (
+    record_source_release_is_current,
+)
 from dungeonmind.infrastructure.postgres.vnext_sources import _PostgresNativeTextSourceView
 from tests.integration.test_postgres_record_append import isolated, seed
 from tests.unit.test_vnext_native_source_admission import _request
@@ -256,3 +259,29 @@ def test_copy_uses_the_pinned_record_source_and_honors_withdrawal(seed, monkeypa
     )
     with pytest.raises(NativeWorldCopyError, match="unavailable"):
         copy_native_world(**request, operation_id="copy:withdrawn-record")
+
+
+
+def test_release_proves_unrelated_source_admission_and_withdrawal(seed):
+    db, parent, pins = seed
+    epoch = _counts(db)["epoch"]
+    command = _operation(parent, pins)
+    intent = command.prepare(db)
+    command.dispatch(db, intent)
+    receipt = command.read(db, intent)
+    assert receipt.source_authority_epoch == epoch + 1
+    other_world = "world:unchanged"
+
+    def release(world, observed=epoch):
+        return record_source_release_is_current(db, space_id=world, acquired_epoch=observed)
+
+    assert release(other_world)
+    assert not release(parent.space_id)
+    repository = PostgresNativeSourceEvidenceRepository(db)
+    repository.withdraw_native_source(
+        space_id=parent.space_id, source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    assert release(other_world)
+    assert release(other_world, epoch + 1)
+    assert not release(parent.space_id, epoch + 1)
