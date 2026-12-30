@@ -376,3 +376,108 @@ def test_reuse_governed_passage_with_original_after_conversion(isolated):
     with pytest.raises(PermissionError):
         command.read(db, intent)
     assert command.read_withdrawn_commit(db, source_receipt=root).result == result
+
+
+def _two_documents(db, root, edit):
+    from dungeonmind.infrastructure.postgres.record_append import _header
+    from tests.integration.test_postgres_record_source import _operation
+
+    single = _group(db, root, edit)
+    pin = single.source.selection
+    with db.transaction() as conn:
+        parent, _ = _header(conn, pin.space_id, pin.revision_id)
+    body = "Map — wharfs"
+    admission = _operation(
+        parent,
+        dict(domain_contract=edit.domain_contract, semantic_profile=edit.semantic_profile),
+        key="source:other",
+        body=body,
+    )
+    admission.request.origin.object_id = "other"
+    prepared = admission.prepare(db)
+    admission.dispatch(db, prepared)
+    other = admission.read(db, prepared)
+    pin = replace(
+        pin,
+        revision_id=other.publication_receipt.published_revision_id,
+        source_epoch=other.source_authority_epoch,
+    )
+    sibling = RecordAdmissionSelection(
+        pin.space_id,
+        pin.revision_id,
+        pin.source_epoch,
+        other.publication_receipt.publication_id,
+        other.bindings[0].evidence_ref_id,
+        other.source_artifact_id,
+        other.source_revision_id,
+        sha256(body.encode()).hexdigest(),
+    )
+    companion = frozenset({sibling.evidence_ref_id})
+    keys = single.source.evidence_ref_ids | companion
+    grants = ((pin, single.source.evidence_ref_ids), (sibling, companion))
+    source = RecordDocumentUse(pin, keys, lambda _, p, k: (p, k) in grants, companions=(grants[1],))
+    single.contribution.items[1].metadata.evidence_ref_ids = sorted(keys)
+    return replace(
+        single,
+        source=source,
+        source_intent=source.prepare(db),
+        publication=replace(single.publication, expected_parent_revision_id=pin.revision_id),
+    )
+
+
+def test_companion_document_proves_complete_edit_and_retry(selected):
+    db, repo, root, edit = selected
+    command = _two_documents(db, root, edit)
+    source = command.source
+    ((second, other),) = source.companions
+    keys = source.evidence_ref_ids
+    prepared = _read(db, command, evidence_ref_ids=keys)
+    assert {ref.evidence_ref_id for ref in prepared.dependencies.evidence} == keys
+    with pytest.raises(PermissionError):
+        _read(db, command, evidence_ref_ids=keys - other)
+    intent = command.prepare(db)
+    denied = replace(source, authorize=lambda _, p, k: p == source.selection)
+    with pytest.raises(PermissionError):
+        replace(command, source=denied).dispatch(db, intent)
+    command.dispatch(db, intent)
+    result = command.read(db, intent)
+    assert result is not None
+    command.dispatch(db, intent)
+    assert command.read(db, intent) == result
+    with pytest.raises(KnowledgeStaleParentRevisionError):
+        source.prepare(db)
+    repo.withdraw_native_source(
+        space_id=second.space_id,
+        source_artifact_id=second.source_artifact_id,
+        source_revision_id=second.source_revision_id,
+    )
+    with pytest.raises(PermissionError):
+        command.dispatch(db, intent)
+    with pytest.raises(PermissionError):
+        replace(
+            command, source=replace(source, authorize_recovery=lambda *_: True)
+        ).read_withdrawn_commit(db, source_receipt=root)
+
+
+def test_document_partition_never_expands_a_grant(selected):
+    db, _, root, edit = selected
+    source = replace(_two_documents(db, root, edit).source, authorize=lambda *_: True)
+    ((second, keys),) = source.companions
+    for invalid in (
+        replace(second, space_id="space:elsewhere"),
+        replace(second, revision_id="rev:other"),
+        replace(second, source_epoch=second.source_epoch + 1),
+        replace(second, source_artifact_id=source.selection.source_artifact_id),
+        replace(second, admission_id=source.selection.admission_id),
+    ):
+        with pytest.raises(PermissionError):
+            replace(source, companions=((invalid, keys),)).prepare(db)
+    for part in (frozenset(), source.evidence_ref_ids, frozenset({"unknown"})):
+        with pytest.raises(PermissionError):
+            replace(source, companions=((second, part),)).prepare(db)
+    with pytest.raises(PermissionError):
+        replace(source, companions=source.companions * 2).prepare(db)
+    with pytest.raises(PersistenceIntegrityError):
+        replace(
+            source, companions=((second, frozenset({source.selection.evidence_ref_id})),)
+        ).prepare(db)
