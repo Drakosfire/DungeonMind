@@ -16,6 +16,9 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import record_extension as adapter
 from dungeonmind.infrastructure.postgres.record_append import _header
 from dungeonmind.infrastructure.postgres.record_import import _record_graph
+from dungeonmind.infrastructure.postgres.record_source_release import (
+    record_source_release_is_current,
+)
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_extension_view import _setup
 from tests.integration.test_postgres_record_source import _counts
@@ -195,3 +198,30 @@ def test_changed_epoch_without_new_parent_and_missing_companion(selected):
         )
     with pytest.raises(PersistenceIntegrityError, match="missing record extension receipt"):
         fresh.read(db, saved)
+
+
+
+def test_release_refuses_selected_world_change_and_proves_unrelated_extension(selected):
+    db, _, command = selected
+    epoch = _counts(db)["epoch"]
+    actual_world = command.request.space_id
+    other_world = "world:unchanged"
+
+    def release(world, observed=epoch):
+        return record_source_release_is_current(db, space_id=world, acquired_epoch=observed)
+
+    assert release(actual_world)
+    assert not release(actual_world, epoch + 1)
+    intent = command.prepare(db)
+    command.dispatch(db, intent)
+    receipt = command.read(db, intent)
+    assert receipt.source_authority_epoch == epoch + 1
+    assert release(other_world)
+    assert not release(actual_world)
+
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE dungeonmind.knowledge_native_source_authority "
+            "SET epoch=epoch+1 WHERE singleton_id=1"
+        )
+    assert not release(other_world)
