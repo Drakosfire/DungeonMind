@@ -1,5 +1,7 @@
 """Compare exact entity reads with the retained full native reader."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from functools import partial
 from types import SimpleNamespace
 
@@ -12,6 +14,7 @@ from dungeonmind.application.vnext.native_source_access import (
     open_native_text_source_access_context,
 )
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
+from dungeonmind.domain.errors import PersistenceUnavailableError
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
 from dungeonmind.infrastructure.postgres._selective_fact_cache import SelectiveFactCache
 from dungeonmind.infrastructure.postgres.record_assertion import RecordAssertionProjection
@@ -125,7 +128,7 @@ def test_pinned_entity_before_and_after_link(admitted, complete, monkeypatch):
     assert after == read(child, entity, full=True) and not after.assertions
 
 
-def test_retained_reads_share_transport_and_reacquire_source_authority(admitted):
+def test_retained_reads_share_transport_and_reacquire_source_authority(admitted, monkeypatch):
     db, receipt, _ = admitted
     _, rid, ids = _person(admitted)
     domain, profile = _lab_descriptors()
@@ -161,25 +164,63 @@ def test_retained_reads_share_transport_and_reacquire_source_authority(admitted)
         source_projection=lambda _, rows: [row[0] for row in rows],
         fact_cache=SelectiveFactCache(),
     )
+    opened = []
+    connect = db.connect
+
+    def track():
+        conn = connect()
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(db, "connect", track)
+    repo = PostgresNativeSourceEvidenceRepository(db)
     with db.reuse_record_read_connection():
+        assert repo.get_head(SPACE).head_revision_id == rid
+        view = repo.open_native_source_view(SPACE)
         before = head()
         assert before is not None and claims()[0].assertions
-        PostgresNativeSourceEvidenceRepository(db).withdraw_native_source(
+        assert view.epoch == before.source_epoch
+        assert opened == [connections[0]]
+        repo.withdraw_native_source(
             space_id=SPACE,
             source_artifact_id=receipt.source_artifact_id,
             source_revision_id=receipt.source_revision_id,
         )
+        assert len(opened) > 1 and all(conn.closed for conn in opened[1:])
+        after_write = len(opened)
         after = head()
         assert after is not None and after.source_epoch > before.source_epoch
+        assert repo.open_native_source_view(SPACE).epoch == after.source_epoch
         assert not claims()[0].assertions
         allowed = False
         with pytest.raises(PermissionError):
             claims()
+        assert repo.get_head(SPACE).head_revision_id == rid
+        assert len(opened) == after_write
         assert len(connections) == 5 and all(conn is connections[0] for conn in connections)
     assert connections[0].closed
     allowed = True
     assert head() == after
     assert connections[-1] is not connections[0]
+
+
+def test_head_checks_see_new_publications_and_respect_read_scope_owner(admitted):
+    db, receipt, _ = admitted
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    with db.reuse_record_read_connection():
+        initial = receipt.publication_receipt.published_revision_id
+        assert repo.get_head(SPACE).head_revision_id == initial
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(copy_context().run, repo.get_head, SPACE)
+            with pytest.raises(PersistenceUnavailableError, match="another thread"):
+                future.result()
+        with db._retained_record_snapshot() as snapshot:
+            # A nested check cannot commit or replace the caller's snapshot.
+            before = snapshot.execute("SELECT transaction_timestamp() AS ts").fetchone()
+            _, rid, _ = _person(admitted)
+            assert repo.get_head(SPACE).head_revision_id == rid
+            assert snapshot.execute("SELECT transaction_timestamp() AS ts").fetchone() == before
+        assert repo.get_head(SPACE).head_revision_id == rid
 
 
 def test_converted_alias_loop_and_incoming_endpoint(isolated):

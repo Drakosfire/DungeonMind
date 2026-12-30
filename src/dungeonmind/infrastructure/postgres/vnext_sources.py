@@ -80,7 +80,7 @@ from ...application.vnext.errors import (
 )
 from ...application.vnext.record_revision import record_revision_id
 from ...application.vnext.records import StoredKnowledgeRevision
-from .database import SCHEMA, PostgresDatabase, ReadTransactions, jsonb
+from .database import SCHEMA, PostgresDatabase, ReadTransactions, authority_read_transaction, jsonb
 from .vnext_knowledge import (
     PostgresKnowledgeRevisionRepository,
     VerifiedKnowledgeRevisionCache,
@@ -1411,7 +1411,7 @@ class PostgresNativeSourceEvidenceRepository(PostgresKnowledgeRevisionRepository
         self, space_id: str, *, transactions: ReadTransactions | None = None
     ) -> _PostgresNativeTextSourceView:
         transactions = self._database if transactions is None else transactions
-        with transactions.transaction() as conn:
+        with authority_read_transaction(transactions) as conn:
             row = conn.execute(
                 sql.SQL(
                     "SELECT epoch FROM {}.knowledge_native_source_authority WHERE singleton_id = 1"
