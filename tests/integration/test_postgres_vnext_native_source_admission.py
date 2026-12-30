@@ -1482,7 +1482,7 @@ def test_native_metadata_snapshot_batches_text_admission_and_span_reads(
             )
             assert set(snapshot.provenance.artifacts_by_id) == set(artifacts)
             assert set(snapshot.provenance.revisions_by_id) == set(revisions)
-            assert len(statements) == 4
+            assert len(statements) == 3
 
     keys = [
         (receipt.source_artifact_id, receipt.source_revision_id, proof.span_id)
@@ -1523,6 +1523,51 @@ def test_native_metadata_snapshot_batches_text_admission_and_span_reads(
         )
     with pytest.raises(PersistenceIntegrityError, match="span index drift"):
         view.get_native_text_sources(keys)
+
+
+def test_native_metadata_snapshot_preserves_legacy_mirror_normalization(pg):
+    repository = _repository(pg)
+    domain, profile, genesis = _init(repository)
+    receipt = publish_native_text_source_evidence(
+        repository=repository,
+        request=_request(
+            space_id=genesis.space_id, parent_revision_id=genesis.published_revision_id,
+        ),
+        domain_contract=domain,
+        semantic_profile=profile,
+    )
+    view = repository.open_native_source_view(genesis.space_id)
+    selectors = dict(
+        artifact_ids=[receipt.source_artifact_id], revision_ids=[receipt.source_revision_id],
+    )
+    with pg.database.transaction() as conn:
+        conn.execute(
+            """
+            UPDATE dungeonmind.knowledge_native_source_admissions AS a
+            SET span_proofs = (
+                SELECT jsonb_agg(item.proof - 'schema_version' ORDER BY item.ordinality)
+                FROM jsonb_array_elements(a.span_proofs) WITH ORDINALITY AS item(proof, ordinality)
+            )
+            WHERE (space_id, admission_id) = (%s, %s)
+            """,
+            (genesis.space_id, receipt.admission_id),
+        )
+    snapshot = view.get_native_metadata_snapshot(**selectors)
+    assert snapshot.provenance.get_revision(receipt.source_revision_id) is not None
+
+    with pg.database.transaction() as conn:
+        conn.execute(
+            """
+            UPDATE dungeonmind.knowledge_native_source_spans
+            SET proof = proof - 'schema_version'
+            WHERE (space_id, admission_id) = (%s, %s)
+            """,
+            (genesis.space_id, receipt.admission_id),
+        )
+    # The raw sides now agree, but the original mirror reads the normalized
+    # typed proof, whose required wire representation includes schema_version.
+    with pytest.raises(PersistenceIntegrityError, match="span index drift"):
+        view.get_native_metadata_snapshot(**selectors)
 
 
 @pytest.mark.parametrize("audience_can_open", [True, False])

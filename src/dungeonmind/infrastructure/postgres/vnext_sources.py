@@ -665,6 +665,39 @@ def _verified_native_metadata(
         )
 
 
+def _catalog_proof_wire_matches(row: dict[str, Any]) -> bool:
+    # Exact JSONB equality is enough only for inputs already in the wire
+    # shape produced by model serialization. Keep legacy normalization in
+    # the original verifier, including missing defaults and coerced numbers.
+    return row["span_index_matches"] is True and all(
+        type(proof) is dict
+        and proof.get("schema_version") == "dm_native_utf8_span_v1"
+        and type(proof.get("start_byte")) is int
+        and type(proof.get("end_byte")) is int
+        and all(
+            type(proof.get(field)) is str
+            for field in ("span_id", "evidence_ref_id", "source_revision_id", "slice_sha256")
+        )
+        for proof in row["span_proofs"]
+    )
+
+
+def _verify_native_catalog_rows(
+    conn: Connection[Any], space_id: str, rows: Sequence[dict[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    matched = tuple(_catalog_proof_wire_matches(row) for row in rows)
+    fallback = _verified_native_metadata(
+        conn, space_id, [row for row, exact in zip(rows, matched, strict=True) if not exact],
+    )
+    for row, exact in zip(rows, matched, strict=True):
+        if exact:
+            yield _verify_native_record(
+                row, None, space_id, row["admission_id"], include_body=False,
+            )
+        else:
+            yield next(fallback)
+
+
 def _read_native_receipt(
     conn: Connection[Any], space_id: str, admission_id: str
 ) -> NativeSourceAdmissionReceiptV1 | None:
@@ -1632,8 +1665,27 @@ class _PostgresNativeTextSourceView:
                                command_sha256, source_authority_epoch,
                                source_artifact_id, source_revision_id, published_revision_id,
                                source_artifact, source_revision, origin, span_proofs,
-                               receipt_payload, record_fingerprint
-                        FROM {}.knowledge_native_source_admissions
+                               receipt_payload, record_fingerprint,
+                               CASE WHEN jsonb_typeof(a.span_proofs) = 'array' THEN NOT EXISTS (
+                                   SELECT 1
+                                   FROM (
+                                       SELECT s.span_id COLLATE "C" AS span_id,
+                                              s.evidence_ref_id COLLATE "C" AS evidence_ref_id,
+                                              s.proof::text COLLATE "C" AS wire
+                                       FROM dungeonmind.knowledge_native_source_spans AS s
+                                       WHERE s.space_id = a.space_id
+                                         AND s.admission_id = a.admission_id
+                                   ) AS stored
+                                   FULL JOIN (
+                                       SELECT (item.proof->>'span_id') COLLATE "C" AS span_id,
+                                              (item.proof->>'evidence_ref_id') COLLATE "C"
+                                                  AS evidence_ref_id,
+                                              item.proof::text COLLATE "C" AS wire
+                                       FROM jsonb_array_elements(a.span_proofs) AS item(proof)
+                                   ) AS embedded USING (span_id, evidence_ref_id, wire)
+                                   WHERE stored.span_id IS NULL OR embedded.span_id IS NULL
+                               ) ELSE false END AS span_index_matches
+                        FROM {}.knowledge_native_source_admissions AS a
                         WHERE space_id = %s AND source_authority_epoch <= %s
                           AND (source_artifact_id = ANY(%s) OR source_revision_id = ANY(%s))
                         """
@@ -1645,7 +1697,7 @@ class _PostgresNativeTextSourceView:
                         list(requested_revisions),
                     ),
                 ).fetchall()
-                records = tuple(_verified_native_metadata(conn, self._space_id, rows))
+                records = tuple(_verify_native_catalog_rows(conn, self._space_id, rows))
                 _check_view_publications(conn, self._space_id, records)
                 projected = self._project_artifacts(records, ())
                 for record in records:
