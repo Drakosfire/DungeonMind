@@ -1,5 +1,9 @@
 """Conservative attribution of native-source epoch changes at record release."""
 
+from typing import Any
+
+from psycopg import Connection
+
 from .database import PostgresDatabase
 from .record_neighborhood import _read_snapshot
 
@@ -75,7 +79,16 @@ def record_source_release_is_current(
     if not space_id.strip() or not 0 <= acquired_epoch <= _MAX_BIGINT:
         return False
     with _read_snapshot(database) as conn:
-        row = conn.execute(
-            _RELEASE_EPOCHS_SQL, (acquired_epoch, _MAX_RELEASE_EPOCHS, space_id),
-        ).fetchone()
+        return _source_epoch_current_on_snapshot(
+            conn, space_id=space_id, acquired_epoch=acquired_epoch,
+        )
+
+
+def _source_epoch_current_on_snapshot(
+    conn: Connection[Any], *, space_id: str, acquired_epoch: int,
+) -> bool:
+    """Evaluate the proof for a validated pin on the caller's read snapshot."""
+    row = conn.execute(
+        _RELEASE_EPOCHS_SQL, (acquired_epoch, _MAX_RELEASE_EPOCHS, space_id),
+    ).fetchone()
     return row is not None and row["current"] is True
