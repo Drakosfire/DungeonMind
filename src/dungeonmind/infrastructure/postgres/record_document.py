@@ -42,12 +42,18 @@ _Receipt = NativeSourceAdmissionReceiptV1 | NativeSourceAdmissionReceiptV2
 
 @dataclass(frozen=True, slots=True)
 class RecordDocumentUse:
-    """The host must admit the document and all selected evidence independently."""
+    """Authorize each admission with only its own evidence, at a shared parent.
+
+    evidence_ref_ids is the exact union. Companions partition it, leaving
+    at least one passage for selection. The host must approve the complete
+    edit as well as each individual (selection, evidence) pair.
+    """
 
     selection: RecordAdmissionSelection
     evidence_ref_ids: frozenset[str]
     authorize: _Check
     authorize_recovery: _Check | None = None
+    companions: tuple[tuple[RecordAdmissionSelection, frozenset[str]], ...] = ()
 
     def prepare(self, database: PostgresDatabase) -> DocumentPassageIntent:
         with database.transaction() as conn:
@@ -62,6 +68,73 @@ class RecordDocumentUse:
         publication_id: str | None = None,
         require_head: bool = False,
     ) -> DocumentPassageIntent:
+        if type(self.companions) is not tuple:
+            raise PermissionError("invalid document partition")
+        if not self.companions:
+            return self._document(conn, withdrawn, publication_id, require_head)[0]
+        # Recovery from a single withdrawn receipt cannot prove a document set.
+        if withdrawn is not None:
+            raise PermissionError("incomplete document set recovery")
+        primary = self._primary_keys()
+        hashes: dict[str, str] = {}
+        admissions = {}
+        first = None
+        for pin, keys in ((self.selection, primary), *self.companions):
+            part = replace(self, selection=pin, evidence_ref_ids=keys, companions=())
+            proof, selected = part._document(conn, None, publication_id, require_head)
+            if first is None:
+                first = proof
+            elif proof.parent_envelope_sha256 != first.parent_envelope_sha256:
+                raise PersistenceIntegrityError("document parents differ")
+            if selected.keys() != keys:
+                raise PersistenceIntegrityError("document evidence differs from selection")
+            admissions[proof.admission_id] = (proof.admission_sha256, proof.evidence_sha256)
+            hashes.update(selected)
+        assert first is not None
+        return replace(
+            first,
+            admission_sha256=canonical_sha256(admissions),
+            evidence_sha256=canonical_sha256(hashes),
+        )
+
+    def _primary_keys(self) -> frozenset[str]:
+        root, remaining = self.selection, self.evidence_ref_ids
+        if (
+            type(root) is not RecordAdmissionSelection
+            or type(remaining) is not frozenset
+            or not len(self.companions) < len(remaining) <= MAX_NATIVE_TEXT_SPANS
+        ):
+            raise PermissionError("invalid document partition")
+        admissions = {root.admission_id}
+        artifacts = {root.source_artifact_id}
+        for pair in self.companions:
+            if type(pair) is not tuple or len(pair) != 2:
+                raise PermissionError("invalid document pair")
+            pin, keys = pair
+            if (
+                type(pin) is not RecordAdmissionSelection
+                or pin.space_id != root.space_id
+                or pin.revision_id != root.revision_id
+                or pin.source_epoch != root.source_epoch
+                or pin.admission_id in admissions
+                or pin.source_artifact_id in artifacts
+                or type(keys) is not frozenset
+                or not keys
+                or not keys < remaining
+            ):
+                raise PermissionError("invalid companion document")
+            admissions.add(pin.admission_id)
+            artifacts.add(pin.source_artifact_id)
+            remaining = remaining - keys
+        return remaining
+
+    def _document(
+        self,
+        conn: Connection[Any],
+        withdrawn: _Receipt | None,
+        publication_id: str | None,
+        require_head: bool,
+    ) -> tuple[DocumentPassageIntent, dict[str, str]]:
         pin, keys = self.selection, self.evidence_ref_ids
         check = self.authorize if withdrawn is None else self.authorize_recovery
         if (
@@ -157,7 +230,7 @@ class RecordDocumentUse:
                 expected_parent_revision_id=pin.revision_id,
                 actual_head_revision_id=current_id,
             )
-        return intent
+        return intent, hashes
 
 
 def _extension_hashes(
