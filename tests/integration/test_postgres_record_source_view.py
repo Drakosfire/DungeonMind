@@ -169,7 +169,7 @@ def test_mixed_views_batch_publications_and_keep_exact_origins(mixed, monkeypatc
             assert set(metadata.provenance.artifacts_by_id) == {
                 r.source_artifact_id for r in selection
             }
-            assert len(calls) == 5 and all("body_bytes" not in sql for sql in calls)
+            assert len(calls) == 4 and all("body_bytes" not in sql for sql in calls)
             assert sum("knowledge_publication_receipts" in sql for sql in calls) == 1
             for receipt in selection:
                 assert metadata.get_origin(*_key(receipt)[:2]) == receipt.origin
