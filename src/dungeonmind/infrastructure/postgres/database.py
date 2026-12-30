@@ -172,7 +172,11 @@ class PostgresDatabase:
 
     @contextmanager
     def reuse_record_read_connection(self) -> Iterator[None]:
-        """Use one connection for a synchronous sequence of retained Graph reads."""
+        """Share transport across retained reads and current head/epoch checks.
+
+        Each check opens a fresh transaction. Writes and source views that
+        outlive the scope continue to use their original transaction provider.
+        """
         session = self._record_read_session.get()
         if session is not None:
             session._check_owner()
@@ -209,6 +213,19 @@ class PostgresDatabase:
             yield borrowed
         finally:
             borrowed.close()
+
+
+def authority_read_transaction(
+    database: ReadTransactions,
+) -> AbstractContextManager[Connection[Any]]:
+    """Borrow only for a single head or epoch SELECT, never for later view reads."""
+    if isinstance(database, PostgresDatabase):
+        session = database._record_read_session.get()
+        if session is not None:
+            session._check_owner()
+            if not session._active:
+                return session.transaction()
+    return database.transaction()
 
 
 def jsonb(value: Any) -> Jsonb:

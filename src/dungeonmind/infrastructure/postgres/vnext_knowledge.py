@@ -47,7 +47,7 @@ from ...contracts.vnext.space_provisioning import KnowledgeSpaceProvisioningRece
 from ...domain.canonical import canonical_json, canonical_sha256
 from ...domain.errors import PersistenceIntegrityError
 from ._revision_verification_cache import VerifiedKnowledgeRevisionCache, _SourceKey
-from .database import SCHEMA, PostgresDatabase, jsonb
+from .database import SCHEMA, PostgresDatabase, authority_read_transaction, jsonb
 from .serialization import _normalize
 from .vnext_read_artifacts import _insert_artifact, _read_artifact
 
@@ -90,7 +90,7 @@ class PostgresKnowledgeRevisionRepository:
         self._after_space_provisioning_commit = after_space_provisioning_commit
 
     def get_head(self, space_id: str) -> KnowledgeHead | None:
-        with self._database.transaction() as conn:
+        with authority_read_transaction(self._database) as conn:
             return _read_head(conn, space_id)
 
     def _revision_read(self) -> AbstractContextManager[Connection[Any]]:
