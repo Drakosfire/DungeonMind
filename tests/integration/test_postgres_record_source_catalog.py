@@ -1,12 +1,14 @@
 """The corpus follows retained evidence membership and current source authority."""
 
 import re
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from psycopg import Connection
 
+from dungeonmind.application.vnext import initialize_empty_knowledge_space
 from dungeonmind.application.vnext.errors import KnowledgeReadContextIntegrityError
 from dungeonmind.application.vnext.native_source_access import (
     list_admitted_native_text_sources as catalog,
@@ -30,18 +32,19 @@ from dungeonmind.infrastructure.postgres.record_source_catalog import (
 )
 from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_postgres_record_add import admitted
-from tests.integration.test_postgres_record_append import _snapshot_seed, isolated
+from tests.integration.test_postgres_record_append import _snapshot_seed, isolated, seed
 from tests.integration.test_postgres_record_checkpoint_history import _person
 from tests.integration.test_postgres_record_deletion_confirm import _fence
 from tests.integration.test_postgres_record_export import _publish
 from tests.integration.test_postgres_record_object import _audience_creation
+from tests.integration.test_postgres_record_source import _operation
 from tests.integration.test_postgres_record_source_view import mixed
 from tests.integration.test_postgres_vnext_deletion import Host
 from tests.unit.test_vnext_cas_publication import SPACE
 from tests.unit.test_vnext_governed_materialization import _lab_descriptors
 from tests.unit.test_vnext_native_source_admission import _domain
 
-__all__ = ["admitted", "isolated", "mixed"]
+__all__ = ["admitted", "isolated", "mixed", "seed"]
 pytestmark = pytest.mark.integration
 
 
@@ -266,6 +269,75 @@ def test_withdrawal_during_open_and_refresh_of_retained_membership(mixed, monkey
     assert read(current, ref).status == "unavailable"
     assert catalog(current) == catalog(_active(repo, **pin))
     assert len(catalog(current).sources) == 2
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("change", ["other_world", "selected_withdrawal", "unattributed"])
+def test_refresh_proves_source_epoch_changes_after_open(seed, monkeypatch, scoped, change):
+    db, parent, pins = seed
+    repo = PostgresNativeSourceEvidenceRepository(db)
+    writer = PostgresNativeSourceEvidenceRepository(db)
+
+    def publish(target):
+        command = _operation(target, pins)
+        intent = command.prepare(db)
+        command.dispatch(db, intent)
+        receipt = command.read(db, intent)
+        assert receipt is not None
+        return receipt
+
+    source = publish(parent)
+    revision_id = source.publication_receipt.published_revision_id
+    previous = _active(repo, **_pin(parent.space_id, revision_id, _domain()))
+    ref = source.bindings[0].evidence_ref_id
+    expected = read(previous, ref)
+    assert expected.status == "available"
+
+    if change == "other_world":
+        neighbor = initialize_empty_knowledge_space(
+            repository=writer, space_id="world:source-refresh-neighbor",
+            initialization_id="source-refresh:neighbor", created_at=parent.created_at, **pins,
+        )
+        stored = writer.get_revision(neighbor.space_id, neighbor.published_revision_id)
+        assert stored is not None
+        neighbor_revision = stored.revision
+        convert_fixture(db, neighbor_revision)
+    original_open = repo._open_native_source_view
+
+    def open_then_change(*args, **kwargs):
+        view = original_open(*args, **kwargs)
+        if change == "other_world":
+            publish(neighbor_revision)
+        elif change == "selected_withdrawal":
+            writer.withdraw_native_source(
+                space_id=parent.space_id, source_artifact_id=source.source_artifact_id,
+                source_revision_id=source.source_revision_id,
+            )
+        else:
+            with db.transaction() as conn:
+                conn.execute(
+                    "UPDATE dungeonmind.knowledge_native_source_authority "
+                    "SET epoch=epoch+1 WHERE singleton_id=1"
+                )
+        return view
+
+    def selected_scope():
+        if scoped:
+            return refresh_native_text_source_access_scope(repository=repo, context=previous)
+        return nullcontext(refresh(repository=repo, context=previous))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "_open_native_source_view", open_then_change)
+        if change == "other_world":
+            with selected_scope() as selected:
+                assert selected.source_view.epoch == previous.source_view.epoch
+                assert read(selected, ref) == expected
+        else:
+            with pytest.raises(PermissionError, match="authority changed"), selected_scope():
+                pytest.fail("Unproved source scope refreshed")
+
+    if change == "selected_withdrawal":
+        assert read(refresh(repository=repo, context=previous), ref).status == "unavailable"
 
 
 def test_retired_pin_never_delegates(admitted):

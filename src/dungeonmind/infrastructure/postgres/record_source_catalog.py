@@ -30,6 +30,7 @@ from dungeonmind.domain.errors import PersistenceIntegrityError
 from .database import _ScopedReadTransactions
 from .record_head import _retained_metadata
 from .record_neighborhood import _read_snapshot
+from .record_source_release import _source_epoch_current_on_snapshot
 from .vnext_sources import (
     PostgresNativeSourceEvidenceRepository,
     _NativeSpanRecord,
@@ -99,7 +100,16 @@ def open_record_source_catalog_if_active(
             if authorize(conn, space_id, revision_id) is not True:
                 raise PermissionError("record source catalog access denied")
             current = _retained_metadata(conn, space_id, revision_id)
-            if current is None or current[1] != event or current[2].source_epoch != epoch:
+            if current is None or current[1] != event:
+                raise PermissionError("record source catalog authority changed")
+            # The view stays pinned. Only prove intervening changes belonged
+            # to other Worlds on this same authorized snapshot.
+            current_epoch = current[2].source_epoch
+            if current_epoch != epoch and (
+                current_epoch < epoch or not _source_epoch_current_on_snapshot(
+                    conn, space_id=space_id, acquired_epoch=epoch,
+                )
+            ):
                 raise PermissionError("record source catalog authority changed")
 
     membership = _RecordSourceMembership(identity, revalidate, evidence)
