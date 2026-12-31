@@ -8,6 +8,7 @@ from ...application.vnext.profile_transition import Profile
 from ...application.vnext.record_publication import RecordPublicationIntent
 from ...application.vnext.record_revision import RecordRevision
 from ...application.vnext.record_vocabulary import (
+    LifecycleEdit,
     TermEdit,
     VocabularyPlan,
     VocabularyRequest,
@@ -87,13 +88,22 @@ def _audit_vocabulary(
     if (
         not transition.closed
         or transition.closed.keys() != transition.opened.keys()
-        or rev.operation_ids != ("vocabulary:v1:" + rev.command_sha256,)
+        or rev.operation_ids
+        not in (
+            ("vocabulary:v1:" + rev.command_sha256,),
+            ("lifecycle:v1:" + rev.command_sha256,),
+        )
     ):
         raise PersistenceIntegrityError("unsupported record replacement")
     edits = _surviving_pairs(conn, rev, transition.event_id)
     if len(edits) != rev.closed:
         raise PersistenceIntegrityError("incomplete vocabulary pairs")
     request = VocabularyRequest(
+        schema_version=(
+            "dm_record_lifecycle_v1"
+            if rev.operation_ids[0].startswith("lifecycle:")
+            else "dm_record_vocabulary_v1"
+        ),
         space_id=rev.space_id,
         parent_revision_id=rev.parent_revision_id,
         publication_id=transition.receipt.publication_id,
@@ -105,8 +115,10 @@ def _audit_vocabulary(
     return transition.receipt
 
 
-def _surviving_pairs(conn: Connection[Any], rev: RecordRevision, step: int) -> list[TermEdit]:
-    edits = []
+def _surviving_pairs(
+    conn: Connection[Any], rev: RecordRevision, step: int
+) -> list[TermEdit | LifecycleEdit]:
+    edits: list[TermEdit | LifecycleEdit] = []
     for row in conn.execute(
         """
         SELECT a.record_id,a.body AS old,b.body AS new
@@ -120,14 +132,21 @@ def _surviving_pairs(conn: Connection[Any], rev: RecordRevision, step: int) -> l
         (rev.space_id, step),
     ):
         old, new = row["old"], row["new"]
-        term = old["value"]["kind"] == "term_ref"
-        edit = TermEdit(
-            assertion_id=row["record_id"],
-            before_sha256=canonical_sha256(old),
-            field="term" if term else "relationship",
-            replacement=new["value"]["term"] if term else new["predicate"],
-            reverse=old["subject_entity_id"] != new["subject_entity_id"],
-        )
+        if rev.operation_ids[0].startswith("lifecycle:"):
+            edit: LifecycleEdit | TermEdit = LifecycleEdit(
+                assertion_id=row["record_id"],
+                before_sha256=canonical_sha256(old),
+                replacement=new["metadata"]["lifecycle"],
+            )
+        else:
+            term = old["value"]["kind"] == "term_ref"
+            edit = TermEdit(
+                assertion_id=row["record_id"],
+                before_sha256=canonical_sha256(old),
+                field="term" if term else "relationship",
+                replacement=new["value"]["term"] if term else new["predicate"],
+                reverse=old["subject_entity_id"] != new["subject_entity_id"],
+            )
         _replace(old, edit, None)
         if old != new:
             raise PersistenceIntegrityError("vocabulary pair changed additional facts")
@@ -149,7 +168,11 @@ def _audit_retired_vocabulary(
     opened, closed = _endpoints(conn, child.space_id, step, child.opened, child.closed)
     if (
         child.opened != child.closed
-        or child.operation_ids != ("vocabulary:v1:" + child.command_sha256,)
+        or child.operation_ids
+        not in (
+            ("vocabulary:v1:" + child.command_sha256,),
+            ("lifecycle:v1:" + child.command_sha256,),
+        )
         or len(opened) > child.opened
         or opened.keys() != closed.keys()
         or any(kind != "assertions" for kind, _ in opened)

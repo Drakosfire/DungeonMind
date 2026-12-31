@@ -61,3 +61,20 @@ entity and World removal in test_postgres_record_vocabulary_retirement.py.
 
 Run the PostgreSQL tests in `tests/integration/test_postgres_record_vocabulary.py`
 against a dedicated loopback test service with the recovery schema.
+
+## Owner-reviewed lifecycle change on 0056
+
+A lifecycle publication uses the same owner-only preparation, locked commit,
+verified receipt and recovery functions. Supply a VocabularyRequest with
+schema_version dm_record_lifecycle_v1 and only LifecycleEdit entries. Each
+entry names the exact assertion ID, its current canonical body hash and the
+opposite explicit lifecycle. The operation changes only metadata.lifecycle
+on audience-schema assertions. It cannot remove evidence, modify a claim,
+alter a term or grant access. Historical record bodies remain readable.
+
+Before committing, review the complete disposition list, freeze writers,
+check all affected feature dependencies and retain the verified inverse.
+Verify current application projections exclude retracted assertions while
+historical reads still return original bodies. Recovery is a new publication
+against the exact child. A schema downgrade is refused once lifecycle history
+exists. Use forward recovery thereafter. Do not grant UPDATE to the runtime.

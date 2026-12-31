@@ -88,8 +88,9 @@ def _graph_at(
                 raise DeletionRefused("external_authority")
             # _check_links and _source_proofs authenticate every intact
             # record change (including both sides of any vocabulary edit).
-            if header.closed and header.operation_ids != (
-                "vocabulary:v1:" + header.command_sha256,
+            if header.closed and header.operation_ids not in (
+                ("vocabulary:v1:" + header.command_sha256,),
+                ("lifecycle:v1:" + header.command_sha256,),
             ):
                 raise DeletionRefused("unsupported_dependency")
             return _record_graph(conn, header, step), True

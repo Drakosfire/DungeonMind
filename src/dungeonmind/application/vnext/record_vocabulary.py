@@ -33,16 +33,28 @@ class TermEdit(DungeonMindModel):
     reverse: StrictBool = False
 
 
+class LifecycleEdit(DungeonMindModel):
+    assertion_id: NonBlankId
+    before_sha256: Sha256Hex
+    field: Literal["lifecycle"] = "lifecycle"
+    replacement: Literal["active", "retracted"]
+
+
 class VocabularyRequest(DungeonMindModel):
-    schema_version: Literal["dm_record_vocabulary_v1"] = "dm_record_vocabulary_v1"
+    schema_version: Literal["dm_record_vocabulary_v1", "dm_record_lifecycle_v1"] = (
+        "dm_record_vocabulary_v1"
+    )
     space_id: NonBlankId
     parent_revision_id: NonBlankId
     publication_id: NonBlankId
     created_at: AwareDatetime
-    edits: tuple[TermEdit, ...] = Field(min_length=1)
+    edits: tuple[TermEdit | LifecycleEdit, ...] = Field(min_length=1)
 
     @model_validator(mode="after")
     def ordered(self) -> Self:
+        lifecycle = self.schema_version == "dm_record_lifecycle_v1"
+        if any(isinstance(edit, LifecycleEdit) != lifecycle for edit in self.edits):
+            raise ValueError("edit does not match maintenance operation")
         ids = [edit.assertion_id for edit in self.edits]
         if ids != sorted(set(ids)):
             raise ValueError("expected unique edits in assertion ID order")
@@ -54,7 +66,7 @@ class Replacement:
     assertion_id: str
     position: int | None
     body_json: str
-    inverse: TermEdit
+    inverse: TermEdit | LifecycleEdit
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +80,11 @@ class VocabularyPlan:
         if publication_id == self.intent.publication_id:
             raise ValueError("recovery requires a new publication ID")
         return VocabularyRequest(
+            schema_version=(
+                "dm_record_lifecycle_v1"
+                if isinstance(self.replacements[0].inverse, LifecycleEdit)
+                else "dm_record_vocabulary_v1"
+            ),
             space_id=self.revision.space_id,
             parent_revision_id=self.revision.revision_id,
             publication_id=publication_id,
@@ -76,9 +93,27 @@ class VocabularyPlan:
         )
 
 
-def _replace(row: dict[str, Any], edit: TermEdit, position: int | None) -> Replacement:
+def _replace(
+    row: dict[str, Any], edit: TermEdit | LifecycleEdit, position: int | None
+) -> Replacement:
     if canonical_sha256(row) != edit.before_sha256 or row["assertion_id"] != edit.assertion_id:
         raise PersistenceIntegrityError("stale vocabulary witness")
+    if isinstance(edit, LifecycleEdit):
+        previous_state = row["metadata"].get("lifecycle")
+        if previous_state not in ("active", "retracted") or previous_state == edit.replacement:
+            raise PersistenceIntegrityError("expected a different explicit lifecycle")
+        row["metadata"] = {**row["metadata"], "lifecycle": edit.replacement}
+        body = canonical_json(row)
+        return Replacement(
+            edit.assertion_id,
+            position,
+            body,
+            LifecycleEdit(
+                assertion_id=edit.assertion_id,
+                before_sha256=sha256_text(body),
+                replacement=previous_state,
+            ),
+        )
     value = row["value"]
     if edit.field == "term" and value["kind"] == "term_ref" and not edit.reverse:
         previous = value["term"]
@@ -160,7 +195,14 @@ def plan_vocabulary(
     revision = RecordRevision(
         space_id=parent.space_id,
         parent_revision_id=parent.revision_id,
-        operation_ids=("vocabulary:v1:" + digest,),
+        operation_ids=(
+            (
+                "lifecycle:v1:"
+                if request.schema_version == "dm_record_lifecycle_v1"
+                else "vocabulary:v1:"
+            )
+            + digest,
+        ),
         created_at=request.created_at,
         graph_schema=schema,
         domain_contract_ref=ref,
