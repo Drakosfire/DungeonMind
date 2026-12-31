@@ -186,3 +186,38 @@ def test_refuse_undeclared_relationship_and_dangling_support():
     args["graph"]["evidence"] = []
     with pytest.raises(PersistenceIntegrityError):
         plan_vocabulary(**args)
+
+
+def test_lifecycle_requires_explicit_current_state_and_exact_witness():
+    from dungeonmind.application.vnext.record_vocabulary import LifecycleEdit
+
+    for audience in (True, False):
+        args = example(audience)
+        req = args["request"]
+        row = next(a for a in args["graph"]["assertions"] if a["assertion_id"] == "a")
+        edit = LifecycleEdit(
+            assertion_id="a", before_sha256=canonical_sha256(row), replacement="retracted"
+        )
+        with pytest.raises(ValueError, match="maintenance operation"):
+            VocabularyRequest(**{**req.model_dump(), "edits": (edit,)})
+        payload = dict(req.model_dump(), schema_version="dm_record_lifecycle_v1")
+        with pytest.raises(ValueError, match="maintenance operation"):
+            VocabularyRequest(**payload)
+        for invalid in (
+            edit.model_copy(update={"replacement": "active"}),
+            edit.model_copy(update={"before_sha256": "0" * 64}),
+        ):
+            args["request"] = VocabularyRequest(**{**payload, "edits": (invalid,)})
+            with pytest.raises(PersistenceIntegrityError):
+                plan_vocabulary(**args)
+        args["request"] = VocabularyRequest(**{**payload, "edits": (edit,)})
+        if not audience:
+            with pytest.raises(PersistenceIntegrityError, match="explicit lifecycle"):
+                plan_vocabulary(**args)
+        else:
+            plan = plan_vocabulary(**args)
+            assert json.loads(plan.replacements[0].body_json) == {
+                **row,
+                "metadata": {**row["metadata"], "lifecycle": "retracted"},
+            }
+            assert row["metadata"]["lifecycle"] == "active"
