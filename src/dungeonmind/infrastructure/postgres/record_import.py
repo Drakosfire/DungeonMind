@@ -135,6 +135,7 @@ class _SnapshotGraphRows:
         self._verified_close_steps: set[int] = set()
         self._models: dict[_SnapshotModelKey, BaseModel] = {}
         self._normalized: dict[int, dict[str, Any]] = {}
+        self._normalized_metadata: dict[int, dict[str, Any]] = {}
 
     def publication_lineage(self) -> list[tuple[int, str]]:
         """Reuse the checked event order across pins in this read snapshot."""
@@ -270,6 +271,7 @@ class _SnapshotGraphRows:
         result = _decode_native_graph_rows(payload, graph_schema, validate_rows=validate)
         self._models = models
         self._normalized = normalized
+        self._normalized_metadata.clear()
         return result
 
     def normalize(self, model: BaseModel) -> dict[str, Any]:
@@ -277,9 +279,22 @@ class _SnapshotGraphRows:
         # cached. Only models reused by exact interval retain their rows.
         model_id = id(model)
         row = self._normalized.get(model_id)
-        if row is None:
+        if row is not None:
+            return row
+        if isinstance(model, (Assertion, AssertionV2)):
+            # The decoded pin owns these shared, validated metadata models.
+            # Reuse only their serialized values within this read.
+            metadata_id = id(model.metadata)
+            metadata = self._normalized_metadata.get(metadata_id)
+            if metadata is None:
+                row = _normalize_graph_model(model)
+                self._normalized_metadata[metadata_id] = row["metadata"]
+            else:
+                row = model.model_dump(mode="json", exclude={"metadata"})
+                row["metadata"] = metadata
+        else:
             row = _normalize_graph_model(model)
-            self._normalized[model_id] = row
+        self._normalized[model_id] = row
         return row
 
 

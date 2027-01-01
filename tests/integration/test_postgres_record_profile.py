@@ -128,22 +128,32 @@ def test_append_profile_and_followup_admission_preserve_pins(
         return decoded
 
     normalized = []
+    metadata_skips = []
     encode = record_import.encode_native_graph_payload
-    normalize = record_import._normalize_graph_model
+    dump = BaseModel.model_dump
 
     def observe_normalization(**kwargs):
-        calls = 0
+        calls = skipped = 0
 
-        def count(model):
-            nonlocal calls
+        def count(model, *args, **options):
+            nonlocal calls, skipped
             calls += 1
-            return normalize(model)
+            skipped += options.get("exclude") == {"metadata"}
+            return dump(model, *args, **options)
 
         with monkeypatch.context() as encoder:
-            encoder.setattr(record_import, "_normalize_graph_model", count)
+            encoder.setattr(BaseModel, "model_dump", count)
             graph = encode(**kwargs)
         normalized.append((sum(map(len, graph.values())), calls))
+        metadata_skips.append(skipped)
         return graph
+
+    with monkeypatch.context() as reference:
+        reference.setattr(
+            record_import._SnapshotGraphRows, "normalize",
+            lambda _, model: model.model_dump(mode="json"),
+        )
+        expected_export = _export(db, newer)
 
     def unexpected_decode(_stored):
         pytest.fail("export decoded an already verified canonical Graph")
@@ -195,6 +205,7 @@ def test_append_profile_and_followup_admission_preserve_pins(
         export.setattr(record_import, "canonical_json", observe_profile_json)
         export.setattr(vnext_knowledge, "canonical_json", observe_profile_json)
         verified = PostgresNativeSourceEvidenceRepository(db)._read_record_graph(SPACE, newer)
+        assert verified._payload_json.encode() == expected_export
         assert profile_encodings == 1
         assert lineage_reads == 1
         assert receipt_reads == [3]
@@ -205,6 +216,8 @@ def test_append_profile_and_followup_admission_preserve_pins(
         assert validated == expected_work
         assert normalized == expected_work
         assert reused_metadata == expected_metadata
+        assert metadata_skips == expected_metadata
+        metadata_skips.clear()
         transferred.clear()
         validated.clear()
         reused_metadata.clear()
@@ -220,6 +233,7 @@ def test_append_profile_and_followup_admission_preserve_pins(
         assert validated == expected_work
         assert normalized == expected_work
         assert reused_metadata == expected_metadata
+        assert metadata_skips == expected_metadata
 
         # The latest source append opens one interval. Its verified body must
         # not be fetched a second time when reading the current Graph.
