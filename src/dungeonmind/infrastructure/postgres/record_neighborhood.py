@@ -298,8 +298,11 @@ def _admit_rows(
         domain_policy=domain_policy,
         source_reader=view,
     )
-    admitted, provenance = context.evaluate_candidates(tuple(facts.assertions))
-    if capture_provenance is not None:
+    candidates = tuple(facts.assertions)
+    if capture_provenance is None:
+        admitted = context.admit_candidates(candidates)
+    else:
+        admitted, provenance = context.evaluate_candidates(candidates)
         capture_provenance(provenance)
     evidence = dict(admitted.independent_evidence)
     return tuple(
