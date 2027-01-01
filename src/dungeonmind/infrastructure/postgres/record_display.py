@@ -2,18 +2,26 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from json import loads
 from typing import Any
 
 from psycopg import Connection
+from pydantic import TypeAdapter
 
 from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy, DomainAdmissionPolicy
+from dungeonmind.application.vnext.builder import _parse_assertion_metadata
+from dungeonmind.application.vnext.frozen_json import canonical_json_text
 from dungeonmind.application.vnext.provenance import KnowledgeProvenanceSnapshot
 from dungeonmind.application.vnext.records import (
+    ParsedAssertion,
+    ParsedAssertionMetadata,
+    ParsedAssertionValue,
     ParsedEntityRefValue,
     ParsedLiteralValue,
     ParsedTermRefValue,
 )
+from dungeonmind.contracts.vnext.common import NonBlankId, QualifiedTerm
 from dungeonmind.contracts.vnext.domain import (
     AssertionMetadata,
     AssertionMetadataV2,
@@ -34,6 +42,8 @@ from .record_neighborhood import (
 from .vnext_sources import NativeSourceReadProjection
 
 _Projection = ProjectionRequest | ProjectionRequestV2
+_ID: TypeAdapter[str] = TypeAdapter(NonBlankId)
+_TERM: TypeAdapter[str] = TypeAdapter(QualifiedTerm)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,10 +117,29 @@ def _display_assertions(
         """,
         (name_predicate, space),
     ).fetchall()
+    _parse_display_rows(rows, audience=audience)
+    return rows
+
+
+def _parse_display_rows(rows: list[dict[str, Any]], *, audience: bool) -> None:
     metadata_model = AssertionMetadataV2 if audience else AssertionMetadata
-    # PostgreSQL emits stable JSONB text. Decode and validate exact repeats once
-    # in this snapshot, then let the assertion parser share the immutable result.
-    metadata_by_text: dict[str, AssertionMetadata | AssertionMetadataV2] = {}
+    schema_version = "dm_assertion_v2" if audience else "dm_assertion_v1"
+    metadata_by_text: dict[str, ParsedAssertionMetadata] = {}
+
+    @cache
+    def entity(value: str) -> ParsedEntityRefValue:
+        return ParsedEntityRefValue(entity_id=_ID.validate_python(value))
+
+    @cache
+    def term(value: str) -> ParsedTermRefValue:
+        return ParsedTermRefValue(term=_TERM.validate_python(value))
+
+    @cache
+    def literal(label: str | None) -> ParsedLiteralValue:
+        if label is not None and type(label) is not str:
+            raise ValueError("expected a text display label")
+        return ParsedLiteralValue(value=label, canonical_json_text=canonical_json_text(label))
+
     for row in rows:
         fact = row.pop("projection")
         label = row.pop("label")
@@ -118,11 +147,26 @@ def _display_assertions(
         if fact is None:
             continue
         try:
-            # Supply the canonical validator with the admission fields and the
-            # display label. Values erased here have no meaning on this path.
-            fact["assertion_id"] = row["record_id"]
-            if fact["value"]["kind"] == "literal":
-                fact["value"]["value"] = label
+            if (
+                fact.keys() != {"schema_version", "subject_entity_id", "predicate", "value"}
+                or fact["schema_version"] != schema_version
+            ):
+                raise ValueError("unexpected display assertion schema")
+            assertion_id = _ID.validate_python(row["record_id"])
+            subject = entity(fact["subject_entity_id"]).entity_id
+            predicate = term(fact["predicate"]).term
+            value = fact["value"]
+            kind = value["kind"]
+            parsed_value: ParsedAssertionValue
+            if kind == "entity_ref" and value.keys() == {"kind", "entity_id"}:
+                parsed_value = entity(value["entity_id"])
+            elif kind == "term_ref" and value.keys() == {"kind", "term"}:
+                parsed_value = term(value["term"])
+            elif kind == "literal" and value.keys() == {"kind"}:
+                parsed_value = literal(label)
+            else:
+                raise ValueError("unexpected display assertion value")
+
             metadata = metadata_by_text.get(metadata_text)
             if metadata is None:
                 body = loads(metadata_text)
@@ -131,13 +175,14 @@ def _display_assertions(
                 temporal = body["temporal_scope"]
                 if temporal["kind"] == "domain_ref":
                     temporal["payload"] = None
-                metadata = metadata_model.model_validate(body)
+                metadata = _parse_assertion_metadata(
+                    metadata_model.model_validate(body), assertion_id=assertion_id
+                )
                 metadata_by_text[metadata_text] = metadata
-            fact["metadata"] = metadata
         except (KeyError, TypeError, AttributeError, ValueError) as exc:
             raise PersistenceIntegrityError("malformed assertion display projection") from exc
-        row["body"] = fact
-    return rows
+        # Candidate admission still checks current entity, evidence, and source records.
+        row["body"] = ParsedAssertion(assertion_id, subject, predicate, parsed_value, metadata)
 
 
 def read_visible_record_display(

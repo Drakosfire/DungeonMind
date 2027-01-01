@@ -9,6 +9,7 @@ from dungeonmind.infrastructure.postgres import (
     PostgresNativeSourceEvidenceRepository,
     record_display,
     record_display_backfill,
+    record_neighborhood,
 )
 from tests.integration.test_postgres_record_add import admitted
 from tests.integration.test_postgres_record_append import isolated
@@ -39,7 +40,15 @@ def test_backfill_preserves_display_and_checks_withdrawal(admitted, edge, monkey
             selected.append(str(query))
         return normal_execute(conn, query, params, **kwargs)
 
+    canonical_rows = []
+    parse_canonical = record_neighborhood._parse_assertion_rows
+
+    def observe_canonical(rows, *args, **kwargs):
+        canonical_rows.append(len(rows))
+        return parse_canonical(rows, *args, **kwargs)
+
     monkeypatch.setattr(Connection, "execute", observe)
+    monkeypatch.setattr(record_neighborhood, "_parse_assertion_rows", observe_canonical)
     assert read() == before
     first = record_display_backfill.backfill_display_batch(db, space=SPACE, limit=1)
     assert first.inserted == 1 and first.last_selected is not None
@@ -73,10 +82,12 @@ def test_backfill_preserves_display_and_checks_withdrawal(admitted, edge, monkey
     monkeypatch.setattr(record_display, "loads", observe_decode)
     assert read() == before
     assert len(decoded) == counts["metadata_values"]
+    assert canonical_rows == [counts["rows"], counts["rows"] - 1, 0]
     assert len(selected) == 3
 
     ordinary_policy = ExcludeByAssertionIdPolicy("lab.always", frozenset())
     assert read(domain_policy=ordinary_policy) == before
+    assert canonical_rows[-1] == counts["rows"]
     assert len(selected) == 3
 
     PostgresNativeSourceEvidenceRepository(db).withdraw_native_source(
@@ -92,6 +103,37 @@ def test_backfill_preserves_display_and_checks_withdrawal(admitted, edge, monkey
     assert after.names == before.names
     result = _migrate(db, "downgrade", "0053_direct_record_retirement")
     assert result.returncode == 0, result.stderr
+
+
+def test_malformed_compact_display_assertion_fails_closed(admitted, edge):
+    db, _, _ = admitted
+    _, _, original, _ = edge
+    read = _reader(db, original().child_revision_id)
+    before = read()
+    result = _migrate(db, "upgrade", "0057_record_display_projection")
+    assert result.returncode == 0, result.stderr
+
+    try:
+        batch = record_display_backfill.backfill_display_batch(db, space=SPACE, limit=20)
+        assert batch.inserted > 0
+        with db.transaction() as conn:
+            updated = conn.execute(
+                """UPDATE dungeonmind.knowledge_assertion_display_versions
+                   SET projection = jsonb_set(
+                       projection, '{predicate}', to_jsonb('malformed'::text)
+                   )
+                   WHERE space_id=%s""",
+                (SPACE,),
+            )
+            assert updated.rowcount == batch.inserted
+        with pytest.raises(
+            PersistenceIntegrityError, match="malformed assertion display projection"
+        ):
+            read()
+        assert read(domain_policy=ExcludeByAssertionIdPolicy("lab.always", frozenset())) == before
+    finally:
+        result = _migrate(db, "downgrade", "0053_direct_record_retirement")
+        assert result.returncode == 0, result.stderr
 
 
 def test_backfill_validation_failure_leaves_the_batch_empty(admitted, monkeypatch):

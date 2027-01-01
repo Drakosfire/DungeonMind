@@ -177,6 +177,7 @@ def _candidate_facts(
     parsed = _parse_assertion_rows(claims, present, evidence, audience_schema=audience)
     if assertion_cache is not None:
         assertion_cache.remember(parsed)
+    if reused:
         parsed.update(reused)
         parsed = {row["record_id"]: parsed[row["record_id"]] for row in rows}
     return _Facts(
