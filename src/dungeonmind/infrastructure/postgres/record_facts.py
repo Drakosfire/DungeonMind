@@ -10,6 +10,7 @@ from dungeonmind.application.vnext.admission import DomainAdmissionPolicy
 from dungeonmind.application.vnext.records import ParsedAssertion, ParsedEntityRefValue
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor, SemanticProfileDescriptorV2
 from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
+from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase
 from .record_head import RecordHead
@@ -17,6 +18,7 @@ from .record_neighborhood import _admit_rows, _candidate_snapshot, _read_snapsho
 from .vnext_sources import NativeSourceReadProjection
 
 _Projection = ProjectionRequest | ProjectionRequestV2
+_MAX_RECENT_RELATIONSHIP_DETAILS = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,3 +159,94 @@ def read_visible_record_facts(
             )
         claims = {a.assertion_id: a for a in (*roots, *details)}
         return VisibleRecordFacts(head, tuple(claims[k] for k in sorted(claims)), frozenset(scopes))
+
+
+@dataclass(frozen=True, slots=True)
+class RecentRecordRelationshipQuery:
+    candidate_limit: int
+    detail_predicates: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class VisibleRecentRecordRelationships:
+    head: RecordHead
+    relationships: tuple[ParsedAssertion, ...]
+    details: tuple[ParsedAssertion, ...]
+
+
+def read_visible_recent_record_relationships(
+    database: PostgresDatabase,
+    *,
+    query: RecentRecordRelationshipQuery,
+    request: _Projection,
+    domain_contract: DomainContractDescriptor,
+    semantic_profile: SemanticProfileDescriptorV2,
+    domain_policy: DomainAdmissionPolicy,
+    source_projection: NativeSourceReadProjection,
+    authorize: Callable[[Connection[Any], RecentRecordRelationshipQuery, _Projection], bool],
+) -> VisibleRecentRecordRelationships | None:
+    """Admit a bounded sample of recently published relationships at the current pin.
+
+    The newest 256 active assertion intervals supply at most 24 relationship
+    candidates. Omitted or inadmissible rows confer no visibility. Fetch the
+    requested endpoint details only for admitted links. Return None if complete
+    endpoint details exceed the budget so callers never label from an arbitrary
+    prefix of names or classifications.
+    """
+    if (
+        type(query) is not RecentRecordRelationshipQuery
+        or type(query.candidate_limit) is not int
+        or not 1 <= query.candidate_limit <= 24
+        or type(query.detail_predicates) is not frozenset
+        or not 1 <= len(query.detail_predicates) <= 8
+        or any(type(value) is not str or not value.strip() for value in query.detail_predicates)
+    ):
+        raise ValueError("expected bounded relationship and detail selectors")
+    with _candidate_snapshot(
+        _read_snapshot(database),
+        authorize=lambda conn, selected: authorize(conn, query, selected),
+        request=request,
+        domain_policy=domain_policy,
+        source_projection=source_projection,
+    ) as (conn, head, projection):
+
+        def admit(rows: list[dict[str, Any]]) -> tuple[ParsedAssertion, ...]:
+            return _admit_rows(
+                conn, head, rows, projection, domain_contract, semantic_profile,
+                domain_policy, source_projection,
+            )
+
+        candidates = conn.execute(
+            """WITH recent AS MATERIALIZED (
+                SELECT record_id, body, start_at FROM dungeonmind.knowledge_record_versions
+                WHERE space_id=%s AND kind='assertions' AND end_at IS NULL
+                ORDER BY start_at DESC, record_id LIMIT 256
+            )
+            SELECT record_id, body FROM recent
+            WHERE body#>>'{value,kind}'='entity_ref'
+            ORDER BY start_at DESC, record_id LIMIT %s""",
+            (head.space_id, query.candidate_limit),
+        ).fetchall()
+        admitted = {claim.assertion_id: claim for claim in admit(candidates)}
+        ids = (row["record_id"] for row in candidates)
+        relationships = tuple(admitted[key] for key in ids if key in admitted)
+        if not relationships:
+            return VisibleRecentRecordRelationships(head, (), ())
+
+        endpoints: set[str] = set()
+        for claim in relationships:
+            if not isinstance(claim.value, ParsedEntityRefValue):
+                raise PersistenceIntegrityError("selected relationship lacks an entity endpoint")
+            endpoints.update((claim.subject_entity_id, claim.value.entity_id))
+        details = conn.execute(
+            """SELECT record_id, body FROM dungeonmind.knowledge_record_versions
+            WHERE space_id=%s AND kind='assertions' AND end_at IS NULL
+              AND (body->>'subject_entity_id') COLLATE "C"=ANY(%s::text[])
+              AND (body->>'predicate') COLLATE "C"=ANY(%s::text[])
+            LIMIT %s""",
+            (head.space_id, sorted(endpoints), sorted(query.detail_predicates),
+             _MAX_RECENT_RELATIONSHIP_DETAILS + 1),
+        ).fetchall()
+        if len(details) > _MAX_RECENT_RELATIONSHIP_DETAILS:
+            return None
+        return VisibleRecentRecordRelationships(head, relationships, admit(details))
