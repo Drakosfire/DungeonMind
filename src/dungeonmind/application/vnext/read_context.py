@@ -254,46 +254,61 @@ class KnowledgeReadContext(Generic[_ReadFactsT]):
         policy_evaluations = 0
         uses_custom_policy = type(self.domain_policy) is not AlwaysAdmitPolicy
 
+        # The candidates retain their immutable metadata throughout this evaluation.
+        # Only reuse gates whose inputs are fixed by this request and provenance.
+        metadata_exclusions: dict[int, str | None] = {}
+        predicate_exclusions: dict[tuple[str, str], str | None] = {}
+        evidence_results: dict[int, tuple[str | None, tuple[str, ...] | None]] = {}
+
         for assertion_id in evaluation_order:
             assertion = candidates[assertion_id]
+            metadata_key = id(assertion.metadata)
+            if metadata_key not in metadata_exclusions:
+                if standing_selector is None:
+                    reason = None if assertion.metadata.lifecycle == "active" else "lifecycle"
+                else:
+                    reason = standing_passes(assertion, standing_selector=standing_selector)
+                if reason is None:
+                    reason = scope_passes(
+                        assertion,
+                        request=request,
+                        declared_axes=declared_axes,
+                    )
+                if reason is None:
+                    reason = domain_declaration_passes(
+                        assertion,
+                        domain_contract=domain_contract,
+                    )
+                if reason is None:
+                    reason = assertion_visibility_passes(
+                        assertion,
+                        audience=audience,
+                        declared_labels=declared_labels,
+                    )
+                metadata_exclusions[metadata_key] = reason
+            reason = metadata_exclusions[metadata_key]
 
-            if standing_selector is None:
-                reason = None if assertion.metadata.lifecycle == "active" else "lifecycle"
-            else:
-                reason = standing_passes(assertion, standing_selector=standing_selector)
             if reason is None:
-                reason = scope_passes(
-                    assertion,
-                    request=request,
-                    declared_axes=declared_axes,
-                )
-            if reason is None:
-                reason = domain_declaration_passes(
-                    assertion,
-                    domain_contract=domain_contract,
-                )
-            if reason is None:
-                reason = assertion_visibility_passes(
-                    assertion,
-                    audience=audience,
-                    declared_labels=declared_labels,
-                )
-            if reason is None:
-                reason = semantic_profile_passes(
-                    assertion,
-                    semantic_profile=semantic_profile,
-                )
+                predicate_key = assertion.predicate, assertion.value.kind
+                if predicate_key not in predicate_exclusions:
+                    predicate_exclusions[predicate_key] = semantic_profile_passes(
+                        assertion,
+                        semantic_profile=semantic_profile,
+                    )
+                reason = predicate_exclusions[predicate_key]
             usable_evidence = None
             if reason is None:
-                reason, usable_evidence = assess_assertion_evidence(
-                    assertion,
-                    parsed=self.parsed,
-                    provenance=provenance,
-                    audience=audience,
-                    declared_labels=declared_labels,
-                    domain_contract=domain_contract,
-                    memo=self._evidence_memo.store,
-                )
+                if metadata_key not in evidence_results:
+                    evidence_results[metadata_key] = assess_assertion_evidence(
+                        assertion,
+                        parsed=self.parsed,
+                        provenance=provenance,
+                        audience=audience,
+                        declared_labels=declared_labels,
+                        domain_contract=domain_contract,
+                        memo=self._evidence_memo.store,
+                    )
+                reason, usable_evidence = evidence_results[metadata_key]
             if reason is None:
                 policy_evaluations += 1
                 # The exact built-in policy never inspects or mutates callback inputs.
