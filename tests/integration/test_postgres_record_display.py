@@ -9,7 +9,10 @@ from dungeonmind.application.vnext import EntityReadService, open_native_graph_o
 from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
-from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import (
+    PostgresNativeSourceEvidenceRepository,
+    record_display_backfill,
+)
 from dungeonmind.infrastructure.postgres.record_display import (
     RecordDisplayText,
     read_visible_record_display,
@@ -21,6 +24,7 @@ from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_export import _publish
 from tests.integration.test_postgres_record_link_undo import edge
 from tests.integration.test_postgres_record_object import _audience_creation, _projection
+from tests.integration.test_postgres_record_only_storage import _migrate
 from tests.unit.test_vnext_cas_publication import SPACE
 from tests.unit.test_vnext_governed_materialization import _lab_descriptors
 
@@ -180,3 +184,14 @@ def test_current_display_witnesses_follow_the_requested_audience(isolated, restr
     assert visible.entity_ids == (visible.names[0].entity_id,)
     assert visible.names[0].value == "Scout"
     assert visible.admitted_assertion_count == 1
+
+    result = _migrate(isolated, "upgrade", "0057_record_display_projection")
+    assert result.returncode == 0, result.stderr
+    try:
+        batch = record_display_backfill.backfill_display_batch(isolated, space=SPACE, limit=20)
+        assert batch.inserted > 0
+        assert display() == hidden
+        assert display("lab:hidden") == visible
+    finally:
+        result = _migrate(isolated, "downgrade", "0053_direct_record_retirement")
+        assert result.returncode == 0, result.stderr
