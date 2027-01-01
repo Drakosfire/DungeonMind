@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from json import loads
 from typing import Any
 
 from psycopg import Connection
@@ -13,7 +14,12 @@ from dungeonmind.application.vnext.records import (
     ParsedLiteralValue,
     ParsedTermRefValue,
 )
-from dungeonmind.contracts.vnext.domain import DomainContractDescriptor, SemanticProfileDescriptorV2
+from dungeonmind.contracts.vnext.domain import (
+    AssertionMetadata,
+    AssertionMetadataV2,
+    DomainContractDescriptor,
+    SemanticProfileDescriptorV2,
+)
 from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
@@ -65,7 +71,12 @@ def _current_assertions(conn: Connection[Any], space: str) -> list[dict[str, Any
 
 
 def _display_assertions(
-    conn: Connection[Any], space: str, name_predicate: str, policy: DomainAdmissionPolicy
+    conn: Connection[Any],
+    space: str,
+    name_predicate: str,
+    policy: DomainAdmissionPolicy,
+    *,
+    audience: bool,
 ) -> list[dict[str, Any]]:
     # The compact facts omit arbitrary payloads. Only the exact default policy
     # is known not to inspect them. Other policies keep the full record path.
@@ -83,7 +94,8 @@ def _display_assertions(
         """
         SELECT record.record_id,
                CASE WHEN display.record_id IS NULL THEN record.body END AS body,
-               display.projection,
+               display.projection - 'metadata' AS projection,
+               display.projection->>'metadata' AS metadata_text,
                CASE WHEN display.projection->>'predicate'=%s THEN display.literal_text END AS label
           FROM dungeonmind.knowledge_record_versions AS record
           LEFT JOIN dungeonmind.knowledge_assertion_display_versions AS display
@@ -95,9 +107,14 @@ def _display_assertions(
         """,
         (name_predicate, space),
     ).fetchall()
+    metadata_model = AssertionMetadataV2 if audience else AssertionMetadata
+    # PostgreSQL emits stable JSONB text. Decode and validate exact repeats once
+    # in this snapshot, then let the assertion parser share the immutable result.
+    metadata_by_text: dict[str, AssertionMetadata | AssertionMetadataV2] = {}
     for row in rows:
         fact = row.pop("projection")
         label = row.pop("label")
+        metadata_text = row.pop("metadata_text")
         if fact is None:
             continue
         try:
@@ -106,13 +123,18 @@ def _display_assertions(
             fact["assertion_id"] = row["record_id"]
             if fact["value"]["kind"] == "literal":
                 fact["value"]["value"] = label
-            metadata = fact["metadata"]
-            for entry in metadata["domain_metadata"]:
-                entry.setdefault("payload", None)
-            temporal = metadata["temporal_scope"]
-            if temporal["kind"] == "domain_ref":
-                temporal["payload"] = None
-        except (KeyError, TypeError, AttributeError) as exc:
+            metadata = metadata_by_text.get(metadata_text)
+            if metadata is None:
+                body = loads(metadata_text)
+                for entry in body["domain_metadata"]:
+                    entry.setdefault("payload", None)
+                temporal = body["temporal_scope"]
+                if temporal["kind"] == "domain_ref":
+                    temporal["payload"] = None
+                metadata = metadata_model.model_validate(body)
+                metadata_by_text[metadata_text] = metadata
+            fact["metadata"] = metadata
+        except (KeyError, TypeError, AttributeError, ValueError) as exc:
             raise PersistenceIntegrityError("malformed assertion display projection") from exc
         row["body"] = fact
     return rows
@@ -154,7 +176,13 @@ def read_visible_record_display(
         claims = _admit_rows(
             conn,
             head,
-            _display_assertions(conn, head.space_id, name_predicate, domain_policy),
+            _display_assertions(
+                conn,
+                head.space_id,
+                name_predicate,
+                domain_policy,
+                audience=isinstance(projection, ProjectionRequestV2),
+            ),
             projection,
             domain_contract,
             semantic_profile,

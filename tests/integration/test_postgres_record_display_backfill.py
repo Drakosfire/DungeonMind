@@ -7,6 +7,7 @@ from dungeonmind.application.vnext.admission import ExcludeByAssertionIdPolicy
 from dungeonmind.domain.errors import PersistenceIntegrityError
 from dungeonmind.infrastructure.postgres import (
     PostgresNativeSourceEvidenceRepository,
+    record_display,
     record_display_backfill,
 )
 from tests.integration.test_postgres_record_add import admitted
@@ -45,12 +46,33 @@ def test_backfill_preserves_display_and_checks_withdrawal(admitted, edge, monkey
     assert read() == before
 
     rest = record_display_backfill.backfill_display_batch(
-        db, space=SPACE, limit=20, after=first.last_selected,
+        db,
+        space=SPACE,
+        limit=20,
+        after=first.last_selected,
     )
     assert rest.inserted > 0
     empty = record_display_backfill.backfill_display_batch(db, space=SPACE, limit=20)
     assert empty == record_display_backfill.DisplayBackfillBatch(0, None)
+    with db.transaction() as conn:
+        counts = conn.execute(
+            """SELECT count(*) AS rows,
+                      count(DISTINCT projection->>'metadata') AS metadata_values
+               FROM dungeonmind.knowledge_assertion_display_versions WHERE space_id=%s""",
+            (SPACE,),
+        ).fetchone()
+    assert counts["rows"] > counts["metadata_values"]
+
+    decoded = []
+    original_loads = record_display.loads
+
+    def observe_decode(text):
+        decoded.append(text)
+        return original_loads(text)
+
+    monkeypatch.setattr(record_display, "loads", observe_decode)
     assert read() == before
+    assert len(decoded) == counts["metadata_values"]
     assert len(selected) == 3
 
     ordinary_policy = ExcludeByAssertionIdPolicy("lab.always", frozenset())
