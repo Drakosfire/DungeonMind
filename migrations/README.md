@@ -577,3 +577,15 @@ access with the owner unless an explicit policy makes it available. The
 trigger functions run as the migration owner and are confined to inserts
 and deletions on the record table. The migration adds no application
 grants. Downgrade removes the derived table, its triggers and functions.
+
+After deploying the reader, an operator using the database owner can fill
+the current assertions for one Core space in bounded transactions:
+
+    python -m dungeonmind.infrastructure.postgres.record_display_backfill --space SPACE_ID --batch-size 500 --max-batches 20
+
+The command uses the configured Core database URL and can be repeated for
+the same space. It validates the full assertion contract before deriving a
+projection. Previously filled intervals and newly published intervals are
+skipped. Completion means a run selects no missing current intervals.
+Readers use the existing body for a missing projection and always resolve
+current access and provenance before showing results.

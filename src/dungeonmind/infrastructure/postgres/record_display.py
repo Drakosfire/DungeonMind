@@ -6,7 +6,7 @@ from typing import Any
 
 from psycopg import Connection
 
-from dungeonmind.application.vnext.admission import DomainAdmissionPolicy
+from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy, DomainAdmissionPolicy
 from dungeonmind.application.vnext.provenance import KnowledgeProvenanceSnapshot
 from dungeonmind.application.vnext.records import (
     ParsedEntityRefValue,
@@ -15,6 +15,7 @@ from dungeonmind.application.vnext.records import (
 )
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor, SemanticProfileDescriptorV2
 from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
+from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase
 from .record_head import RecordHead
@@ -63,6 +64,60 @@ def _current_assertions(conn: Connection[Any], space: str) -> list[dict[str, Any
     ).fetchall()
 
 
+def _display_assertions(
+    conn: Connection[Any], space: str, name_predicate: str, policy: DomainAdmissionPolicy
+) -> list[dict[str, Any]]:
+    # The compact facts omit arbitrary payloads. Only the exact default policy
+    # is known not to inspect them. Other policies keep the full record path.
+    if type(policy) is not AlwaysAdmitPolicy:
+        return _current_assertions(conn, space)
+    available = conn.execute(
+        """SELECT has_table_privilege(
+               to_regclass('dungeonmind.knowledge_assertion_display_versions'), 'SELECT'
+           ) AS readable"""
+    ).fetchone()
+    if not available or not available["readable"]:
+        return _current_assertions(conn, space)
+
+    rows = conn.execute(
+        """
+        SELECT record.record_id,
+               CASE WHEN display.record_id IS NULL THEN record.body END AS body,
+               display.projection,
+               CASE WHEN display.projection->>'predicate'=%s THEN display.literal_text END AS label
+          FROM dungeonmind.knowledge_record_versions AS record
+          LEFT JOIN dungeonmind.knowledge_assertion_display_versions AS display
+            ON display.space_id=record.space_id AND display.kind=record.kind
+           AND display.record_id=record.record_id AND display.start_at=record.start_at
+           AND display.projection_version=1
+         WHERE record.space_id=%s AND record.kind='assertions' AND record.end_at IS NULL
+         ORDER BY record.record_id
+        """,
+        (name_predicate, space),
+    ).fetchall()
+    for row in rows:
+        fact = row.pop("projection")
+        label = row.pop("label")
+        if fact is None:
+            continue
+        try:
+            # Supply the canonical validator with the admission fields and the
+            # display label. Values erased here have no meaning on this path.
+            fact["assertion_id"] = row["record_id"]
+            if fact["value"]["kind"] == "literal":
+                fact["value"]["value"] = label
+            metadata = fact["metadata"]
+            for entry in metadata["domain_metadata"]:
+                entry.setdefault("payload", None)
+            temporal = metadata["temporal_scope"]
+            if temporal["kind"] == "domain_ref":
+                temporal["payload"] = None
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise PersistenceIntegrityError("malformed assertion display projection") from exc
+        row["body"] = fact
+    return rows
+
+
 def read_visible_record_display(
     database: PostgresDatabase,
     *,
@@ -99,7 +154,7 @@ def read_visible_record_display(
         claims = _admit_rows(
             conn,
             head,
-            _current_assertions(conn, head.space_id),
+            _display_assertions(conn, head.space_id, name_predicate, domain_policy),
             projection,
             domain_contract,
             semantic_profile,
