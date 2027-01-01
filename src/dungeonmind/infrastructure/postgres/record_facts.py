@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from psycopg import Connection
 
@@ -27,6 +27,7 @@ class RecordFactQuery:
     details: frozenset[str]
     subjects: frozenset[str]
     scope_axis: str
+    scope_output: Literal["inventory", "multiple_scope_details"] = "inventory"
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,11 +53,16 @@ def read_visible_record_facts(
     Roots match any requested predicate or an exact predicate/term pair. Only
     admitted roots expand the authorized subjects. Scope discovery includes
     even scopes with no visible roots, without returning unrelated details.
+    The multiple-scope detail mode returns admitted details with more than
+    one scope binding, even for an unselected subject, instead of discovering
+    scope values. A catalog can check whether it can represent all applicable
+    detail scopes without materializing every unrelated detail.
     """
     groups = (query.predicates, query.terms, query.details, query.subjects)
     if (
         type(query) is not RecordFactQuery
         or any(type(group) is not frozenset for group in groups)
+        or query.scope_output not in ("inventory", "multiple_scope_details")
         or any(
             type(value) is not str or not value.strip()
             for value in (query.term_predicate, query.scope_axis, *set().union(*groups))
@@ -83,14 +89,15 @@ def read_visible_record_facts(
                 domain_policy,
                 source_projection,
             )
-            for claim in admitted:
-                scope = claim.metadata.scope
-                if (
-                    claim.metadata.lifecycle != "retracted"
-                    and len(scope) == 1
-                    and scope[0].axis == query.scope_axis
-                ):
-                    scopes.add(scope[0].value)
+            if query.scope_output == "inventory":
+                for claim in admitted:
+                    scope = claim.metadata.scope
+                    if (
+                        claim.metadata.lifecycle != "retracted"
+                        and len(scope) == 1
+                        and scope[0].axis == query.scope_axis
+                    ):
+                        scopes.add(scope[0].value)
             return admitted
 
         roots = admit(
@@ -122,19 +129,31 @@ def read_visible_record_facts(
                 (head.space_id, sorted(subjects), sorted(query.details)),
             ).fetchall()
         )
-        # The scope selector must agree with a full admitted listing, even
-        # for a scope whose only visible claim is an unrelated label.
-        predicates = query.predicates | query.details | {query.term_predicate}
-        admit(
-            conn.execute(
-                """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
-               WHERE space_id=%s AND kind='assertions' AND end_at IS NULL
-                 AND (body->>'predicate') COLLATE "C"=ANY(%s::text[])
-                 AND (body#>>'{metadata,scope,0,axis}') COLLATE "C"=%s
-                 AND (body#>>'{metadata,scope,0,value}') COLLATE "C"<>ALL(%s::text[])
-                 AND jsonb_array_length(body#>'{metadata,scope}')=1""",
-                (head.space_id, sorted(predicates), query.scope_axis, sorted(scopes)),
-            ).fetchall()
-        )
+        if query.scope_output == "inventory":
+            # The scope selector must agree with a full admitted listing, even
+            # for a scope whose only visible claim is an unrelated label.
+            predicates = query.predicates | query.details | {query.term_predicate}
+            admit(
+                conn.execute(
+                    """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+                   WHERE space_id=%s AND kind='assertions' AND end_at IS NULL
+                     AND (body->>'predicate') COLLATE "C"=ANY(%s::text[])
+                     AND (body#>>'{metadata,scope,0,axis}') COLLATE "C"=%s
+                     AND (body#>>'{metadata,scope,0,value}') COLLATE "C"<>ALL(%s::text[])
+                     AND jsonb_array_length(body#>'{metadata,scope}')=1""",
+                    (head.space_id, sorted(predicates), query.scope_axis, sorted(scopes)),
+                ).fetchall()
+            )
+        elif query.details:
+            details += admit(
+                conn.execute(
+                    """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+                   WHERE space_id=%s AND kind='assertions' AND end_at IS NULL
+                     AND (body->>'subject_entity_id') COLLATE "C"<>ALL(%s::text[])
+                     AND (body->>'predicate') COLLATE "C"=ANY(%s::text[])
+                     AND jsonb_array_length(body#>'{metadata,scope}')>1""",
+                    (head.space_id, sorted(subjects), sorted(query.details)),
+                ).fetchall()
+            )
         claims = {a.assertion_id: a for a in (*roots, *details)}
         return VisibleRecordFacts(head, tuple(claims[k] for k in sorted(claims)), frozenset(scopes))
