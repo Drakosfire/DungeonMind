@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from dungeonmind.application.vnext import read_context
 from dungeonmind.application.vnext.admission import (
     AlwaysAdmitPolicy,
     CandidateExclusion,
@@ -566,6 +567,60 @@ def _mini_context_for_assertions(
         domain_policy=AlwaysAdmitPolicy(policy_id=domain_contract.admission_policy_id),
         source_reader=reader,
     )
+
+
+def test_shared_metadata_reuses_gates_but_checks_predicate_and_value_kind(monkeypatch):
+    metadata = _default_metadata()
+    allowed = _assertion_with_metadata("asrt:allowed", metadata)
+    same_kind = allowed.model_copy(update={"assertion_id": "asrt:repeat"})
+    wrong_kind = allowed.model_copy(
+        update={
+            "assertion_id": "asrt:wrong-kind",
+            "value": LiteralValue(value="research team"),
+        }
+    )
+    wrong_predicate = allowed.model_copy(
+        update={
+            "assertion_id": "asrt:wrong-predicate",
+            "predicate": "organization:title",
+        }
+    )
+    candidates = [allowed, same_kind, wrong_kind, wrong_predicate]
+    context = _mini_context_for_assertions(
+        candidates,
+        ProjectionRequest(
+            space_id="space:org-memory",
+            scope_selector=ScopeSelector(include_unscoped=True),
+            standing_selector=[KnowledgeStanding.ESTABLISHED],
+        ),
+    )
+    parsed = context.parsed.get_assertion(allowed.assertion_id)
+    assert parsed is not None
+    get_assertion = type(context.parsed).get_assertion
+
+    def shared_metadata(facts, assertion_id):
+        assertion = get_assertion(facts, assertion_id)
+        return replace(assertion, metadata=parsed.metadata) if assertion is not None else None
+
+    monkeypatch.setattr(type(context.parsed), "get_assertion", shared_metadata)
+    assess = read_context.assess_assertion_evidence
+    assessed = []
+
+    def count_evidence(assertion, **kwargs):
+        assessed.append(assertion.assertion_id)
+        return assess(assertion, **kwargs)
+
+    monkeypatch.setattr(read_context, "assess_assertion_evidence", count_evidence)
+    ids = [assertion.assertion_id for assertion in candidates]
+    result = context.admit_candidates(ids)
+    assert result.admitted_assertion_ids == ("asrt:allowed", "asrt:repeat")
+    assert result.excluded == (
+        CandidateExclusion(assertion_id="asrt:wrong-kind", reason="semantic_profile"),
+        CandidateExclusion(assertion_id="asrt:wrong-predicate", reason="semantic_profile"),
+    )
+    assert assessed == ["asrt:allowed"]
+    assert context.admit_candidates(ids) == result
+    assert assessed == ["asrt:allowed", "asrt:allowed"]
 
 
 @pytest.mark.parametrize("role", ["context", "contradiction"])
