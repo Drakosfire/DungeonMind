@@ -11,6 +11,7 @@ from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.application.vnext.initialization import initialize_empty_knowledge_space
 from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
+from dungeonmind.contracts.vnext.common import ScopeBinding
 from dungeonmind.contracts.vnext.domain import LiteralValue, SemanticProfilePredicate, TermRefValue
 from dungeonmind.contracts.vnext.prospective import ProspectiveKnowledgeContributionV2
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
@@ -46,7 +47,9 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(params=[False, True])
 def matches(isolated, request):
     db = isolated
-    audience = request.param
+    audience, multi_scope_detail = (
+        request.param if isinstance(request.param, tuple) else (request.param, False)
+    )
     with db.transaction() as conn:
         conn.execute(TRUNCATE_SQL)
     repo = PostgresNativeSourceEvidenceRepository(db)
@@ -83,9 +86,12 @@ def matches(isolated, request):
             ("detail", LiteralValue(value=label)),
         ):
             item = _assertion(item_id=key, client_op_id=key, predicate="lab:" + key, value=value)
-            items.append(
-                item.model_copy(update={"metadata": _meta(receipt.bindings[0].evidence_ref_id)})
-            )
+            metadata = _meta(receipt.bindings[0].evidence_ref_id)
+            if multi_scope_detail and label == "other" and key == "detail":
+                metadata = metadata.model_copy(update={
+                    "scope": [*metadata.scope, ScopeBinding(axis="lab:scope", value="two")]
+                })
+            items.append(item.model_copy(update={"metadata": metadata}))
         contribution = _contribution(items)
         if audience:
             data = contribution.model_dump(mode="json")
@@ -241,6 +247,46 @@ def test_projected_facts_and_scope_witnesses(matches):
         ],
     )
     assert not withdrawn.scopes and not withdrawn.assertions
+
+
+@pytest.mark.parametrize("matches", [(False, True), (True, True)], indirect=True)
+def test_multiple_scope_details_preserve_admission_without_scope_inventory(matches, monkeypatch):
+    match, ids, _, _ = matches
+    query = RecordFactQuery(
+        frozenset(), "lab:class", frozenset(), frozenset({"lab:detail"}),
+        frozenset({ids["first"]}), "lab:scope", scope_output="multiple_scope_details",
+    )
+    options = dict(match.keywords)
+    del options["detail_subjects"]
+    options.update(query=query, authorize=lambda _, q, p: q == query and p == options["request"])
+    read = partial(read_visible_record_facts, *match.args, **options)
+    executed = []
+    execute = Connection.execute
+
+    def capture(conn, sql, *args, **kwargs):
+        if "knowledge_record_versions" in str(sql):
+            executed.append(str(sql))
+        return execute(conn, sql, *args, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", capture)
+    result = read()
+    assert not result.scopes
+    assert {row.subject_entity_id for row in result.assertions} == {ids["first"], ids["other"]}
+    exceptional, = [row for row in result.assertions if row.subject_entity_id == ids["other"]]
+    assert {binding.value for binding in exceptional.metadata.scope} == {"one", "two"}
+    assert not any("scope,0,value" in sql for sql in executed)
+    assert sum("jsonb_array_length" in sql for sql in executed) == 1
+
+    hidden = read(domain_policy=ExcludeByAssertionIdPolicy(
+        "lab.always", frozenset({exceptional.assertion_id}),
+    ))
+    assert {row.subject_entity_id for row in hidden.assertions} == {ids["first"]}
+    withdrawn = read(source_projection=lambda _, rows: [
+        row[0].model_copy(update={"status": "retracted"}) for row in rows
+    ])
+    assert not withdrawn.assertions
+    with pytest.raises(PermissionError):
+        read(query=replace(query, scope_output="inventory"))
 
 
 def test_empty_selection_still_checks_contract(matches):
