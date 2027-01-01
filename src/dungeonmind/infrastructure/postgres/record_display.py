@@ -7,6 +7,7 @@ from typing import Any
 from psycopg import Connection
 
 from dungeonmind.application.vnext.admission import DomainAdmissionPolicy
+from dungeonmind.application.vnext.provenance import KnowledgeProvenanceSnapshot
 from dungeonmind.application.vnext.records import (
     ParsedEntityRefValue,
     ParsedLiteralValue,
@@ -17,7 +18,12 @@ from dungeonmind.contracts.vnext.projection import ProjectionRequest, Projection
 
 from .database import PostgresDatabase
 from .record_head import RecordHead
-from .record_neighborhood import DirectedRecordLink, _admitted_candidates, _read_snapshot
+from .record_neighborhood import (
+    DirectedRecordLink,
+    _admit_rows,
+    _candidate_snapshot,
+    _read_snapshot,
+)
 from .vnext_sources import NativeSourceReadProjection
 
 _Projection = ProjectionRequest | ProjectionRequestV2
@@ -31,6 +37,13 @@ class RecordDisplayText:
 
 
 @dataclass(frozen=True, slots=True)
+class RecordDisplayProvenance:
+    artifact_ids: tuple[str, ...]
+    revision_ids: tuple[str, ...]
+    fingerprint: str
+
+
+@dataclass(frozen=True, slots=True)
 class VisibleRecordDisplay:
     head: RecordHead
     entity_ids: tuple[str, ...]
@@ -38,6 +51,7 @@ class VisibleRecordDisplay:
     names: tuple[RecordDisplayText, ...]
     classifications: tuple[RecordDisplayText, ...]
     relationships: tuple[DirectedRecordLink, ...]
+    provenance: RecordDisplayProvenance
 
 
 def _current_assertions(conn: Connection[Any], space: str) -> list[dict[str, Any]]:
@@ -74,16 +88,26 @@ def read_visible_record_display(
     if name_predicate == classification_predicate:
         raise ValueError("expected distinct display predicates")
 
-    head, claims = _admitted_candidates(
+    provenance: list[KnowledgeProvenanceSnapshot] = []
+    with _candidate_snapshot(
         _read_snapshot(database),
-        select=_current_assertions,
         request=request,
         authorize=authorize,
-        domain_contract=domain_contract,
-        semantic_profile=semantic_profile,
         domain_policy=domain_policy,
         source_projection=source_projection,
-    )
+    ) as (conn, head, projection):
+        claims = _admit_rows(
+            conn,
+            head,
+            _current_assertions(conn, head.space_id),
+            projection,
+            domain_contract,
+            semantic_profile,
+            domain_policy,
+            source_projection,
+            capture_provenance=provenance.append,
+        )
+    (snapshot,) = provenance
     entities: set[str] = set()
     names: list[RecordDisplayText] = []
     classifications: list[RecordDisplayText] = []
@@ -112,4 +136,9 @@ def read_visible_record_display(
         tuple(names),
         tuple(classifications),
         tuple(links),
+        RecordDisplayProvenance(
+            snapshot.requested_artifact_ids,
+            snapshot.requested_revision_ids,
+            snapshot.fingerprint,
+        ),
     )

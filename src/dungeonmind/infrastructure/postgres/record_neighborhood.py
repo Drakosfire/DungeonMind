@@ -22,6 +22,7 @@ from dungeonmind.application.vnext.builder import (
     _parse_evidence,
 )
 from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
+from dungeonmind.application.vnext.provenance import KnowledgeProvenanceSnapshot
 from dungeonmind.application.vnext.read_context import KnowledgeReadContext
 from dungeonmind.application.vnext.record_add import AddLookup, RecordAdd, RecordLinkAdmissionDenied
 from dungeonmind.application.vnext.records import ParsedAssertion, ParsedEntityRefValue
@@ -280,6 +281,8 @@ def _admit_rows(
     semantic_profile: SemanticProfileDescriptorV2,
     domain_policy: DomainAdmissionPolicy,
     source_projection: NativeSourceReadProjection,
+    *,
+    capture_provenance: Callable[[KnowledgeProvenanceSnapshot], None] | None = None,
 ) -> tuple[ParsedAssertion, ...]:
     """The caller owns the authorized snapshot and checks policy locality."""
     audience = isinstance(projection, ProjectionRequestV2)
@@ -295,7 +298,9 @@ def _admit_rows(
         domain_policy=domain_policy,
         source_reader=view,
     )
-    admitted = context.admit_candidates(tuple(facts.assertions))
+    admitted, provenance = context.evaluate_candidates(tuple(facts.assertions))
+    if capture_provenance is not None:
+        capture_provenance(provenance)
     evidence = dict(admitted.independent_evidence)
     return tuple(
         project_assertion_evidence(facts.assertions[key], evidence)

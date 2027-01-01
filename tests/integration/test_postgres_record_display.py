@@ -96,6 +96,15 @@ def test_current_display_matches_ordinary_read_without_export(admitted, edge, mo
     assert all("end_at IS NULL" in query for query in record_queries)
     assert actual.head.revision_id == revision
     assert actual.head.source_epoch == context.source_view.epoch
+    proof = actual.provenance
+    assert proof.artifact_ids and proof.revision_ids
+    assert (
+        proof.fingerprint
+        == context.source_view.get_provenance_snapshot(
+            artifact_ids=proof.artifact_ids,
+            revision_ids=proof.revision_ids,
+        ).fingerprint
+    )
     assert actual.entity_ids == tuple(entity.entity_id for entity in expected.entities)
     assert actual.admitted_assertion_count == len(expected.admitted_assertion_ids)
     assert actual.names == tuple(
@@ -124,6 +133,7 @@ def test_withdrawal_removes_the_link_and_its_exclusive_endpoint(admitted, edge):
     after = read()
     assert after.head.revision_id == before.head.revision_id
     assert after.head.source_epoch > before.head.source_epoch
+    assert after.provenance.fingerprint != before.provenance.fingerprint
     assert after.names == before.names
     assert after.relationships == ()
     assert after.admitted_assertion_count == before.admitted_assertion_count - 1
