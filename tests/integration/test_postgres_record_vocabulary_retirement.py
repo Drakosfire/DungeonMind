@@ -31,7 +31,7 @@ def test_replacement_survives_retirement_audit_and_world_purge(isolated, monkeyp
         payload=args["graph"],
     )
     convert_fixture(isolated, args["parent"])
-    result = _migrate(isolated, "upgrade", "0055_record_vocabulary")
+    result = _migrate(isolated, "upgrade", "0057_record_display_projection")
     assert result.returncode == 0, result.stderr
     pins = dict(domain=args["domain"], profile=args["profile"])
     plan = prepare_vocabulary(isolated, request=req, **pins)
@@ -40,7 +40,8 @@ def test_replacement_survives_retirement_audit_and_world_purge(isolated, monkeyp
     from dungeonmind.infrastructure.postgres import record_vocabulary
 
     pg = SimpleNamespace(database=isolated)
-    for kind, target in (("assertion", "a"), ("entity", "ent:bob"), ("world", req.space_id)):
+    targets = (("assertion", "a", 1), ("entity", "ent:bob", 0), ("world", req.space_id, 0))
+    for kind, target, remaining_projections in targets:
         host = Host(pg)
         if kind == "entity":
             # The previous assertion deletion removed one pair. A second
@@ -54,6 +55,12 @@ def test_replacement_survives_retirement_audit_and_world_purge(isolated, monkeyp
         fence = host.fence(host.api.preview(request=host.request(kind, target)))
         saved = host.api.confirm(**fence, confirmed=True)
         assert host.api.confirm(**fence, confirmed=True) == saved
+        with isolated.transaction() as conn:
+            remaining = conn.execute(
+                "SELECT count(*) AS count FROM dungeonmind.knowledge_assertion_display_versions"
+                " WHERE space_id=%s", (req.space_id,),
+            ).fetchone()
+            assert remaining["count"] == remaining_projections
         if kind != "world":
             assert (
                 export_record_graph(

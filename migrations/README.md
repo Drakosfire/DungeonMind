@@ -554,3 +554,26 @@ owner-preserving restore at `0053_direct_record_retirement`. Follow the
 [history procedure](../Docs/Runbooks/RUNBOOK-relational-history-rehearsal.md)
 before upgrading that copy to 0054. Downgrading to 0053 restores its old
 registration default and selector without converting existing Graph contents.
+
+## Assertion display projections in 0057
+
+The migration creates a logged derived table and an after-insert trigger on
+the assertion records. The trigger stores a version 1 projection at the same
+space, assertion ID and opening event as the canonical body. String
+literals use a separate column so a read can request only display labels.
+Publication rollback also rolls back the projection. Closing an interval
+leaves its projection attached to the original version. Before deletion,
+a trigger removes only the projection for that exact canonical interval.
+
+The migration takes a short lock on the version table to install the
+triggers. It does not rewrite or backfill existing records. Allow the
+configured lock timeout to fail the transaction if the table is busy.
+The existing reader works with or without this migration. A reader that uses
+the derived data must still verify the current head and source authority,
+and handle preexisting intervals without projections.
+
+The projected rows contain private World data. Row-level security leaves
+access with the owner unless an explicit policy makes it available. The
+trigger functions run as the migration owner and are confined to inserts
+and deletions on the record table. The migration adds no application
+grants. Downgrade removes the derived table, its triggers and functions.
