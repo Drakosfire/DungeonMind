@@ -180,10 +180,7 @@ def read_visible_record_facts(
     root_subjects = query.root_subjects
     if root_subjects is not None and (
         type(root_subjects) is not frozenset
-        or any(
-            type(subject) is not str or not subject or subject != subject.strip()
-            for subject in root_subjects
-        )
+        or any(type(subject) is not str or not subject.strip() for subject in root_subjects)
     ):
         raise ValueError("expected exact root subjects")
     with _candidate_snapshot(

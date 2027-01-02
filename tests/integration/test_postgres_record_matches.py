@@ -358,6 +358,11 @@ def test_fact_root_subjects_constrain_roots_and_keep_details(matches, monkeypatc
     assert {(a.subject_entity_id, a.predicate) for a in no_roots.assertions} == {
         (ids["other"], "lab:detail"),
     }
+    query = replace(query, root_subjects=frozenset({f" {ids['first']} "}))
+    assert read(query=query) == no_roots
+    with pytest.raises(ValueError, match="expected exact root subjects"):
+        read(query=replace(query, root_subjects=frozenset({"   "})))
+
     query = replace(query, details=frozenset(), scope_output="inventory")
     inventory = read(query=query)
     assert not inventory.assertions and inventory.scopes == {"one"}
