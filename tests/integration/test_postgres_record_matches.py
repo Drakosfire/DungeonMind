@@ -11,10 +11,18 @@ from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.application.vnext.initialization import initialize_empty_knowledge_space
 from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
-from dungeonmind.contracts.vnext.common import DomainMetadataEntry, ScopeBinding
+from dungeonmind.application.vnext.records import ParsedLiteralValue
+from dungeonmind.contracts.vnext.common import (
+    DomainMetadataEntry,
+    DomainTemporalScope,
+    ScopeBinding,
+)
 from dungeonmind.contracts.vnext.domain import LiteralValue, SemanticProfilePredicate, TermRefValue
 from dungeonmind.contracts.vnext.prospective import ProspectiveKnowledgeContributionV2
-from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
+from dungeonmind.infrastructure.postgres import (
+    PostgresNativeSourceEvidenceRepository,
+    record_display_backfill,
+)
 from dungeonmind.infrastructure.postgres.record_add import RecordAddCommand
 from dungeonmind.infrastructure.postgres.record_facts import (
     RecordFactQuery,
@@ -29,6 +37,7 @@ from tests.integration.conftest import TRUNCATE_SQL
 from tests.integration.record_conversion import convert_fixture
 from tests.integration.test_postgres_record_append import isolated
 from tests.integration.test_postgres_record_object import _projection, _reader
+from tests.integration.test_postgres_record_only_storage import _migrate
 from tests.unit.test_vnext_cas_publication import NOW, SPACE
 from tests.unit.test_vnext_governed_materialization import _lab_descriptors, _meta
 from tests.unit.test_vnext_native_source_admission import _request
@@ -55,6 +64,7 @@ def matches(isolated, request):
     repo = PostgresNativeSourceEvidenceRepository(db)
     domain, profile = _lab_descriptors()
     domain.domain_metadata_schemas.extend(("lab:fact_root", "lab:other_metadata"))
+    domain.temporal_extension_schemas.append("lab:time")
     profile.predicates.extend(
         [
             SemanticProfilePredicate(term="lab:class", allowed_value_kinds=["term_ref"]),
@@ -84,7 +94,7 @@ def matches(isolated, request):
         for key, value in (
             ("title", LiteralValue(value=name)),
             ("class", TermRefValue(term="lab:person")),
-            ("detail", LiteralValue(value=label)),
+            ("detail", LiteralValue(value={"detail": label} if label == "other" else label)),
         ):
             item = _assertion(item_id=key, client_op_id=key, predicate="lab:" + key, value=value)
             metadata = _meta(receipt.bindings[0].evidence_ref_id)
@@ -93,6 +103,10 @@ def matches(isolated, request):
                 metadata = metadata.model_copy(update={"domain_metadata": [
                     DomainMetadataEntry(schema=term, payload={"schema": "lab:fact_root"})
                 ]})
+            if label == "first" and key == "title":
+                metadata = metadata.model_copy(update={
+                    "temporal_scope": DomainTemporalScope(schema="lab:time", payload={"day": 1}),
+                })
             if multi_scope_detail and label == "other" and key == "detail":
                 metadata = metadata.model_copy(update={
                     "scope": [*metadata.scope, ScopeBinding(axis="lab:scope", value="two")]
@@ -299,6 +313,85 @@ def test_fact_metadata_filters_roots_before_admission(matches, monkeypatch):
     after = read(query=query)
     assert after.head.source_epoch > result.head.source_epoch
     assert not after.assertions
+
+
+def test_fact_literal_projection_preserves_metadata_and_authority(matches, monkeypatch):
+    from dungeonmind.infrastructure.postgres import record_facts
+
+    match, ids, repo, receipt = matches
+    db, = match.args
+    query = RecordFactQuery(
+        frozenset({"lab:title", "lab:detail", "lab:class"}), "lab:class", frozenset(),
+        frozenset(), frozenset(), "lab:scope", scope_output="multiple_scope_details",
+    )
+    options = dict(match.keywords)
+    del options["detail_subjects"]
+    options.update(query=query, authorize=lambda _, q, p: q == query and p == options["request"])
+    read = partial(read_visible_record_facts, db, **options)
+    ordinary = read()
+
+    query = replace(query, literal_text_predicates=frozenset({"lab:title"}))
+    fallback = read(query=query)
+    assert fallback.assertions == tuple(
+        replace(a, value=ParsedLiteralValue(value=None, canonical_json_text="null"))
+        if a.predicate == "lab:detail" else a
+        for a in ordinary.assertions
+    )
+    wider = replace(query, literal_text_predicates=frozenset({"lab:title", "lab:detail"}))
+    query = wider
+    wide_fallback = read(query=query)
+    assert wider.literal_text_predicates == {"lab:title", "lab:detail"}
+    without_object_value = [
+        a for a in wide_fallback.assertions if a.predicate == "lab:detail"
+        and isinstance(a.value, ParsedLiteralValue) and a.value.value is None
+    ]
+    assert [a.subject_entity_id for a in without_object_value] == [ids["other"]]
+    query = replace(query, literal_text_predicates=frozenset({"lab:title"}))
+
+    parse = record_facts._parse_display_rows
+    projected_counts = []
+
+    def count(rows, *, audience):
+        projected_counts.append(sum(row["projection"] is not None for row in rows))
+        return parse(rows, audience=audience)
+
+    monkeypatch.setattr(record_facts, "_parse_display_rows", count)
+    upgrade = _migrate(db, "upgrade", "0057_record_display_projection")
+    assert upgrade.returncode == 0, upgrade.stderr
+    try:
+        assert read(query=query) == fallback
+        assert projected_counts == [0]
+        batch = record_display_backfill.backfill_display_batch(db, space=SPACE, limit=1)
+        assert batch.inserted == 1
+        assert read(query=query) == fallback
+        assert projected_counts[-1] == 1
+        batch = record_display_backfill.backfill_display_batch(db, space=SPACE, limit=50)
+        assert batch.inserted == 8
+        assert read(query=query) == fallback
+        assert projected_counts[-1] == 9
+
+        query = wider
+        assert read(query=query) == wide_fallback
+        count_before_policy = len(projected_counts)
+        hidden = read(
+            query=query,
+            domain_policy=ExcludeByAssertionIdPolicy("lab.always", frozenset({ids["first_title"]})),
+        )
+        assert hidden.assertions == tuple(
+            a for a in wide_fallback.assertions if a.assertion_id != ids["first_title"]
+        )
+        assert len(projected_counts) == count_before_policy
+
+        repo.withdraw_native_source(
+            space_id=SPACE, source_artifact_id=receipt.source_artifact_id,
+            source_revision_id=receipt.source_revision_id,
+        )
+        result = read(query=query)
+        assert result.head.source_epoch > fallback.head.source_epoch
+        assert not result.assertions
+    finally:
+        downgrade = _migrate(db, "downgrade", "0053_direct_record_retirement")
+        assert downgrade.returncode == 0, downgrade.stderr
 
 
 @pytest.mark.parametrize("matches", [(False, True), (True, True)], indirect=True)

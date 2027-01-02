@@ -80,6 +80,15 @@ def _current_assertions(conn: Connection[Any], space: str) -> list[dict[str, Any
     ).fetchall()
 
 
+def _display_projection_readable(conn: Connection[Any]) -> bool:
+    available = conn.execute(
+        """SELECT has_table_privilege(
+               to_regclass('dungeonmind.knowledge_assertion_display_versions'), 'SELECT'
+           ) AS readable"""
+    ).fetchone()
+    return bool(available and available["readable"])
+
+
 def _display_assertions(
     conn: Connection[Any],
     space: str,
@@ -92,12 +101,7 @@ def _display_assertions(
     # is known not to inspect them. Other policies keep the full record path.
     if type(policy) is not AlwaysAdmitPolicy:
         return _current_assertions(conn, space)
-    available = conn.execute(
-        """SELECT has_table_privilege(
-               to_regclass('dungeonmind.knowledge_assertion_display_versions'), 'SELECT'
-           ) AS readable"""
-    ).fetchone()
-    if not available or not available["readable"]:
+    if not _display_projection_readable(conn):
         return _current_assertions(conn, space)
 
     rows = conn.execute(
@@ -174,7 +178,7 @@ def _parse_display_rows(rows: list[dict[str, Any]], *, audience: bool) -> None:
                     entry.setdefault("payload", None)
                 temporal = body["temporal_scope"]
                 if temporal["kind"] == "domain_ref":
-                    temporal["payload"] = None
+                    temporal.setdefault("payload", None)
                 metadata = _parse_assertion_metadata(
                     metadata_model.model_validate(body), assertion_id=assertion_id
                 )

@@ -1,34 +1,56 @@
 """Pinned fact selection for projections over typed roots and their endpoints."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
-from dungeonmind.application.vnext.admission import DomainAdmissionPolicy
-from dungeonmind.application.vnext.records import ParsedAssertion, ParsedEntityRefValue
+from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy, DomainAdmissionPolicy
+from dungeonmind.application.vnext.records import (
+    ParsedAssertion,
+    ParsedEntityRefValue,
+    ParsedLiteralValue,
+)
 from dungeonmind.contracts.vnext.domain import DomainContractDescriptor, SemanticProfileDescriptorV2
 from dungeonmind.contracts.vnext.projection import ProjectionRequest, ProjectionRequestV2
 from dungeonmind.domain.errors import PersistenceIntegrityError
 
 from .database import PostgresDatabase
+from .record_display import _display_projection_readable, _parse_display_rows
 from .record_head import RecordHead
 from .record_neighborhood import _admit_rows, _candidate_snapshot, _read_snapshot
 from .vnext_sources import NativeSourceReadProjection
 
 _Projection = ProjectionRequest | ProjectionRequestV2
 _MAX_RECENT_RELATIONSHIP_DETAILS = 256
-_ROOT_FACT_ROWS = """
-    SELECT record_id,body FROM dungeonmind.knowledge_record_versions
-    WHERE space_id=%(space)s AND kind='assertions' AND end_at IS NULL
-      AND ((body->>'predicate') COLLATE "C"=ANY(%(predicates)s::text[])
-        OR ((body->>'predicate') COLLATE "C"=%(term_predicate)s
-            AND body#>>'{value,kind}'='term_ref'
-            AND (body#>>'{value,term}') COLLATE "C"=ANY(%(terms)s::text[])))
+_ROOT_FACT_FILTER = """
+    WHERE record.space_id=%(space)s AND record.kind='assertions' AND record.end_at IS NULL
+      AND ((record.body->>'predicate') COLLATE "C"=ANY(%(predicates)s::text[])
+        OR ((record.body->>'predicate') COLLATE "C"=%(term_predicate)s
+            AND record.body#>>'{value,kind}'='term_ref'
+            AND (record.body#>>'{value,term}') COLLATE "C"=ANY(%(terms)s::text[])))
 """
-_ROOT_METADATA_FILTER = " AND body#>'{metadata,domain_metadata}' @> %(metadata)s::jsonb"
+_ROOT_METADATA_FILTER = " AND record.body#>'{metadata,domain_metadata}' @> %(metadata)s::jsonb"
+_ROOT_FACT_ROWS = """
+    SELECT record.record_id, record.body FROM dungeonmind.knowledge_record_versions AS record
+"""
+_ROOT_FACT_TEXT_ROWS = """
+    SELECT record.record_id,
+           CASE WHEN display.record_id IS NULL THEN record.body END AS body,
+           display.projection - 'metadata' AS projection,
+           CASE WHEN display.record_id IS NOT NULL
+             THEN record.body->>'metadata' END AS metadata_text,
+           CASE WHEN display.projection->>'predicate'=ANY(%(text_predicates)s::text[])
+             THEN display.literal_text END AS label
+      FROM dungeonmind.knowledge_record_versions AS record
+      LEFT JOIN dungeonmind.knowledge_assertion_display_versions AS display
+        ON display.space_id=record.space_id AND display.kind=record.kind
+       AND display.record_id=record.record_id AND display.start_at=record.start_at
+       AND display.projection_version=1
+"""
+_OMITTED_LITERAL = ParsedLiteralValue(value=None, canonical_json_text="null")
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +63,7 @@ class RecordFactQuery:
     scope_axis: str
     scope_output: Literal["inventory", "multiple_scope_details"] = "inventory"
     root_metadata_schema: str | None = None
+    literal_text_predicates: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +71,51 @@ class VisibleRecordFacts:
     head: RecordHead
     assertions: tuple[ParsedAssertion, ...]
     scopes: frozenset[str]
+
+
+def _fact_root_rows(
+    conn: Connection[Any],
+    head: RecordHead,
+    query: RecordFactQuery,
+    policy: DomainAdmissionPolicy,
+    *,
+    audience: bool,
+) -> list[dict[str, Any]]:
+    parameters: dict[str, Any] = {
+        "space": head.space_id,
+        "predicates": sorted(query.predicates),
+        "term_predicate": query.term_predicate,
+        "terms": sorted(query.terms),
+    }
+    where = _ROOT_FACT_FILTER
+    if query.root_metadata_schema is not None:
+        # Canonical records serialize DomainMetadataEntry.schema_term as "schema".
+        parameters["metadata"] = Jsonb([{"schema": query.root_metadata_schema}])
+        where += _ROOT_METADATA_FILTER
+    if (
+        query.literal_text_predicates is None
+        or type(policy) is not AlwaysAdmitPolicy
+        or not _display_projection_readable(conn)
+    ):
+        return conn.execute(_ROOT_FACT_ROWS + where, parameters).fetchall()
+    parameters["text_predicates"] = sorted(query.literal_text_predicates)
+    rows = conn.execute(_ROOT_FACT_TEXT_ROWS + where, parameters).fetchall()
+    # The projection narrows only the value. Keep exact canonical metadata for fact consumers.
+    _parse_display_rows(rows, audience=audience)
+    return rows
+
+
+def _project_fact_text(
+    claims: tuple[ParsedAssertion, ...], predicates: frozenset[str]
+) -> tuple[ParsedAssertion, ...]:
+    # Canonical fallbacks and details pass full values through admission before projection.
+    return tuple(
+        replace(claim, value=_OMITTED_LITERAL)
+        if isinstance(claim.value, ParsedLiteralValue) and claim.value.value is not None
+        and (claim.predicate not in predicates or not isinstance(claim.value.value, str))
+        else claim
+        for claim in claims
+    )
 
 
 def read_visible_record_facts(
@@ -71,6 +139,9 @@ def read_visible_record_facts(
     one scope binding, even for an unselected subject, instead of discovering
     scope values. A catalog can check whether it can represent all applicable
     detail scopes without materializing every unrelated detail.
+    An explicit literal text selection retains strings for those predicates.
+    Other literals retain their kind with a null value. Metadata, entity and
+    term references are complete. The default returns all literal values.
     """
     groups = (query.predicates, query.terms, query.details, query.subjects)
     if (
@@ -83,6 +154,14 @@ def read_visible_record_facts(
         )
     ):
         raise ValueError("expected exact fact selectors")
+    text_predicates = query.literal_text_predicates
+    if text_predicates is not None and (
+        type(text_predicates) is not frozenset
+        or any(
+            type(term) is not str or not term or term != term.strip() for term in text_predicates
+        )
+    ):
+        raise ValueError("expected exact literal text predicates")
     root_schema = query.root_metadata_schema
     if root_schema is not None and (
         type(root_schema) is not str or not root_schema or root_schema != root_schema.strip()
@@ -119,22 +198,9 @@ def read_visible_record_facts(
                         scopes.add(scope[0].value)
             return admitted
 
-        root_parameters = {
-            "space": head.space_id,
-            "predicates": sorted(query.predicates),
-            "term_predicate": query.term_predicate,
-            "terms": sorted(query.terms),
-        }
-        if root_schema is None:
-            root_rows = conn.execute(_ROOT_FACT_ROWS, root_parameters).fetchall()
-        else:
-            # Canonical records serialize DomainMetadataEntry.schema_term as "schema".
-            root_rows = conn.execute(
-                _ROOT_FACT_ROWS + _ROOT_METADATA_FILTER,
-                {**root_parameters, "metadata": Jsonb([{"schema": root_schema}])},
-            ).fetchall()
-
-        roots = admit(root_rows)
+        roots = admit(_fact_root_rows(
+            conn, head, query, domain_policy, audience=isinstance(projection, ProjectionRequestV2),
+        ))
         subjects = set(query.subjects)
         details: tuple[ParsedAssertion, ...] = ()
         if query.details:
@@ -178,7 +244,10 @@ def read_visible_record_facts(
                 ).fetchall()
             )
         claims = {a.assertion_id: a for a in (*roots, *details)}
-        return VisibleRecordFacts(head, tuple(claims[k] for k in sorted(claims)), frozenset(scopes))
+        ordered = tuple(claims[k] for k in sorted(claims))
+        if text_predicates is not None:
+            ordered = _project_fact_text(ordered, text_predicates)
+        return VisibleRecordFacts(head, ordered, frozenset(scopes))
 
 
 @dataclass(frozen=True, slots=True)
