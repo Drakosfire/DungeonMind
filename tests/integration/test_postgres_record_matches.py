@@ -11,7 +11,7 @@ from dungeonmind.application.vnext.builder import NATIVE_AUDIENCE_GRAPH_SCHEMA
 from dungeonmind.application.vnext.errors import KnowledgeStaleParentRevisionError
 from dungeonmind.application.vnext.initialization import initialize_empty_knowledge_space
 from dungeonmind.application.vnext.materialization import NATIVE_VNEXT_GRAPH_SCHEMA
-from dungeonmind.contracts.vnext.common import ScopeBinding
+from dungeonmind.contracts.vnext.common import DomainMetadataEntry, ScopeBinding
 from dungeonmind.contracts.vnext.domain import LiteralValue, SemanticProfilePredicate, TermRefValue
 from dungeonmind.contracts.vnext.prospective import ProspectiveKnowledgeContributionV2
 from dungeonmind.infrastructure.postgres import PostgresNativeSourceEvidenceRepository
@@ -54,6 +54,7 @@ def matches(isolated, request):
         conn.execute(TRUNCATE_SQL)
     repo = PostgresNativeSourceEvidenceRepository(db)
     domain, profile = _lab_descriptors()
+    domain.domain_metadata_schemas.extend(("lab:fact_root", "lab:other_metadata"))
     profile.predicates.extend(
         [
             SemanticProfilePredicate(term="lab:class", allowed_value_kinds=["term_ref"]),
@@ -87,6 +88,11 @@ def matches(isolated, request):
         ):
             item = _assertion(item_id=key, client_op_id=key, predicate="lab:" + key, value=value)
             metadata = _meta(receipt.bindings[0].evidence_ref_id)
+            if key in {"title", "class"} and label in {"first", "second"}:
+                term = "lab:fact_root" if label == "first" else "lab:other_metadata"
+                metadata = metadata.model_copy(update={"domain_metadata": [
+                    DomainMetadataEntry(schema=term, payload={"schema": "lab:fact_root"})
+                ]})
             if multi_scope_detail and label == "other" and key == "detail":
                 metadata = metadata.model_copy(update={
                     "scope": [*metadata.scope, ScopeBinding(axis="lab:scope", value="two")]
@@ -247,6 +253,52 @@ def test_projected_facts_and_scope_witnesses(matches):
         ],
     )
     assert not withdrawn.scopes and not withdrawn.assertions
+
+
+def test_fact_metadata_filters_roots_before_admission(matches, monkeypatch):
+    from dungeonmind.infrastructure.postgres import record_facts
+
+    match, ids, repo, receipt = matches
+    query = RecordFactQuery(
+        frozenset({"lab:title"}), "lab:class", frozenset({"lab:person"}),
+        frozenset({"lab:detail"}), frozenset(), "lab:scope",
+        scope_output="multiple_scope_details", root_metadata_schema="lab:fact_root",
+    )
+    options = dict(match.keywords)
+    del options["detail_subjects"]
+    options.update(query=query, authorize=lambda _, q, p: q == query and p == options["request"])
+    read = partial(read_visible_record_facts, *match.args, **options)
+    candidate_counts = []
+    admit = record_facts._admit_rows
+
+    def count(conn, head, rows, *args, **kwargs):
+        candidate_counts.append(len(rows))
+        return admit(conn, head, rows, *args, **kwargs)
+
+    monkeypatch.setattr(record_facts, "_admit_rows", count)
+    result = read()
+    assert candidate_counts == [2, 1, 0]
+    assert {claim.subject_entity_id for claim in result.assertions} == {ids["first"]}
+    predicates = {claim.predicate for claim in result.assertions}
+    assert predicates == {"lab:title", "lab:class", "lab:detail"}
+    assert not result.scopes
+
+    query = replace(query, root_metadata_schema=None, details=frozenset())
+    candidate_counts.clear()
+    control = read(query=query)
+    assert candidate_counts == [6]
+    assert [a for a in control.assertions if a.subject_entity_id == ids["first"]] == [
+        a for a in result.assertions if a.predicate != "lab:detail"
+    ]
+
+    query = replace(query, root_metadata_schema="lab:fact_root")
+    repo.withdraw_native_source(
+        space_id=SPACE, source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    after = read(query=query)
+    assert after.head.source_epoch > result.head.source_epoch
+    assert not after.assertions
 
 
 @pytest.mark.parametrize("matches", [(False, True), (True, True)], indirect=True)

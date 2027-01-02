@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from psycopg import Connection
+from psycopg.types.json import Jsonb
 
 from dungeonmind.application.vnext.admission import DomainAdmissionPolicy
 from dungeonmind.application.vnext.records import ParsedAssertion, ParsedEntityRefValue
@@ -19,6 +20,15 @@ from .vnext_sources import NativeSourceReadProjection
 
 _Projection = ProjectionRequest | ProjectionRequestV2
 _MAX_RECENT_RELATIONSHIP_DETAILS = 256
+_ROOT_FACT_ROWS = """
+    SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+    WHERE space_id=%(space)s AND kind='assertions' AND end_at IS NULL
+      AND ((body->>'predicate') COLLATE "C"=ANY(%(predicates)s::text[])
+        OR ((body->>'predicate') COLLATE "C"=%(term_predicate)s
+            AND body#>>'{value,kind}'='term_ref'
+            AND (body#>>'{value,term}') COLLATE "C"=ANY(%(terms)s::text[])))
+"""
+_ROOT_METADATA_FILTER = " AND body#>'{metadata,domain_metadata}' @> %(metadata)s::jsonb"
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +40,7 @@ class RecordFactQuery:
     subjects: frozenset[str]
     scope_axis: str
     scope_output: Literal["inventory", "multiple_scope_details"] = "inventory"
+    root_metadata_schema: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +63,8 @@ def read_visible_record_facts(
 ) -> VisibleRecordFacts:
     """Return all visible roots, direct details and active single-axis scope values.
 
-    Roots match any requested predicate or an exact predicate/term pair. Only
+    Roots match any requested predicate or an exact predicate/term pair. An
+    optional metadata schema limits those roots before admission. Only
     admitted roots expand the authorized subjects. Scope discovery includes
     even scopes with no visible roots, without returning unrelated details.
     The multiple-scope detail mode returns admitted details with more than
@@ -71,6 +83,11 @@ def read_visible_record_facts(
         )
     ):
         raise ValueError("expected exact fact selectors")
+    root_schema = query.root_metadata_schema
+    if root_schema is not None and (
+        type(root_schema) is not str or not root_schema or root_schema != root_schema.strip()
+    ):
+        raise ValueError("expected an exact root metadata schema")
     with _candidate_snapshot(
         _read_snapshot(database),
         authorize=lambda conn, selected: authorize(conn, query, selected),
@@ -102,35 +119,38 @@ def read_visible_record_facts(
                         scopes.add(scope[0].value)
             return admitted
 
-        roots = admit(
-            conn.execute(
-                """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
-               WHERE space_id=%s AND kind='assertions' AND end_at IS NULL
-               AND ((body->>'predicate') COLLATE "C"=ANY(%s::text[])
-                 OR ((body->>'predicate') COLLATE "C"=%s AND body#>>'{value,kind}'='term_ref'
-                     AND (body#>>'{value,term}') COLLATE "C"=ANY(%s::text[])))""",
-                (
-                    head.space_id,
-                    sorted(query.predicates),
-                    query.term_predicate,
-                    sorted(query.terms),
-                ),
+        root_parameters = {
+            "space": head.space_id,
+            "predicates": sorted(query.predicates),
+            "term_predicate": query.term_predicate,
+            "terms": sorted(query.terms),
+        }
+        if root_schema is None:
+            root_rows = conn.execute(_ROOT_FACT_ROWS, root_parameters).fetchall()
+        else:
+            # Canonical records serialize DomainMetadataEntry.schema_term as "schema".
+            root_rows = conn.execute(
+                _ROOT_FACT_ROWS + _ROOT_METADATA_FILTER,
+                {**root_parameters, "metadata": Jsonb([{"schema": root_schema}])},
             ).fetchall()
-        )
+
+        roots = admit(root_rows)
         subjects = set(query.subjects)
-        for claim in roots:
-            subjects.add(claim.subject_entity_id)
-            if isinstance(claim.value, ParsedEntityRefValue):
-                subjects.add(claim.value.entity_id)
-        details = admit(
-            conn.execute(
-                """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
-               WHERE space_id=%s AND kind='assertions' AND end_at IS NULL
-                 AND (body->>'subject_entity_id') COLLATE "C"=ANY(%s::text[])
-                 AND (body->>'predicate') COLLATE "C"=ANY(%s::text[])""",
-                (head.space_id, sorted(subjects), sorted(query.details)),
-            ).fetchall()
-        )
+        details: tuple[ParsedAssertion, ...] = ()
+        if query.details:
+            for claim in roots:
+                subjects.add(claim.subject_entity_id)
+                if isinstance(claim.value, ParsedEntityRefValue):
+                    subjects.add(claim.value.entity_id)
+            details = admit(
+                conn.execute(
+                    """SELECT record_id,body FROM dungeonmind.knowledge_record_versions
+                       WHERE space_id=%s AND kind='assertions' AND end_at IS NULL
+                         AND (body->>'subject_entity_id') COLLATE "C"=ANY(%s::text[])
+                         AND (body->>'predicate') COLLATE "C"=ANY(%s::text[])""",
+                    (head.space_id, sorted(subjects), sorted(query.details)),
+                ).fetchall()
+            )
         if query.scope_output == "inventory":
             # The scope selector must agree with a full admitted listing, even
             # for a scope whose only visible claim is an unrelated label.
