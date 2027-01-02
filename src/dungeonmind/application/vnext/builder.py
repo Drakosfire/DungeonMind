@@ -42,6 +42,7 @@ from .errors import RevisionStructuralIntegrityError
 from .frozen_json import (
     FrozenDict,
     _deferred_frozen_dict,
+    _freeze_validated_json_for_read,
     _frozen_dense_index,
     canonical_json_text,
     freeze_json_value,
@@ -670,7 +671,9 @@ def _parse_assertion_metadata(
     meta: AssertionMetadata | AssertionMetadataV2,
     *,
     assertion_id: str,
+    defer_payload_hash: bool = False,
 ) -> ParsedAssertionMetadata:
+    freeze_payload = _freeze_validated_json_for_read if defer_payload_hash else freeze_json_value
     parsed_scope = tuple(
         sorted(
             (ParsedScopeBinding(axis=str(sb.axis), value=str(sb.value)) for sb in meta.scope),
@@ -690,7 +693,7 @@ def _parse_assertion_metadata(
     elif isinstance(temporal, DomainTemporalScope):
         parsed_temporal = ParsedDomainTemporalScope(
             schema_term=str(temporal.schema_term),
-            payload=freeze_json_value(temporal.payload),
+            payload=freeze_payload(temporal.payload),
         )
     elif isinstance(temporal, UnknownTemporalScope):
         parsed_temporal = ParsedUnknownTemporalScope()
@@ -707,7 +710,7 @@ def _parse_assertion_metadata(
             (
                 ParsedDomainMetadataEntry(
                     schema_term=str(dm.schema_term),
-                    payload=freeze_json_value(dm.payload),
+                    payload=freeze_payload(dm.payload),
                 )
                 for dm in meta.domain_metadata
             ),

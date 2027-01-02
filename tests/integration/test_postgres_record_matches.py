@@ -351,9 +351,10 @@ def test_fact_literal_projection_preserves_metadata_and_authority(matches, monke
     parse = record_facts._parse_display_rows
     projected_counts = []
 
-    def count(rows, *, audience):
+    def count(rows, *, audience, defer_payload_hash):
+        assert defer_payload_hash is True
         projected_counts.append(sum(row["projection"] is not None for row in rows))
-        return parse(rows, audience=audience)
+        return parse(rows, audience=audience, defer_payload_hash=defer_payload_hash)
 
     monkeypatch.setattr(record_facts, "_parse_display_rows", count)
     upgrade = _migrate(db, "upgrade", "0057_record_display_projection")

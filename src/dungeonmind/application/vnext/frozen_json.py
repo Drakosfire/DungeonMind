@@ -11,6 +11,8 @@ from collections.abc import Collection, ItemsView, Iterator, KeysView, Mapping, 
 from types import MappingProxyType
 from typing import Any, TypeVar, overload
 
+from pydantic import JsonValue
+
 KT = TypeVar("KT")
 VT = TypeVar("VT")
 T = TypeVar("T")
@@ -201,6 +203,16 @@ def freeze_json_value(val: Any) -> FrozenJsonValue:
     if hasattr(val, "model_dump"):
         return freeze_json_value(val.model_dump(mode="json"))
     raise TypeError(f"Cannot freeze non-JSON value of type {type(val)}: {val!r}")
+
+
+def _freeze_validated_json_for_read(value: JsonValue) -> FrozenJsonValue:
+    """Own already validated JSON without hashing its mappings on display reads."""
+    if isinstance(value, dict):
+        owned = {key: _freeze_validated_json_for_read(child) for key, child in value.items()}
+        return _freeze_owned_sorted_dict(dict(sorted(owned.items())))
+    if isinstance(value, list):
+        return tuple(_freeze_validated_json_for_read(child) for child in value)
+    return value
 
 
 def thaw_json_value(val: Any) -> Any:

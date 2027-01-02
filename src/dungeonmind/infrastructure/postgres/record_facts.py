@@ -101,7 +101,7 @@ def _fact_root_rows(
     parameters["text_predicates"] = sorted(query.literal_text_predicates)
     rows = conn.execute(_ROOT_FACT_TEXT_ROWS + where, parameters).fetchall()
     # The projection narrows only the value. Keep exact canonical metadata for fact consumers.
-    _parse_display_rows(rows, audience=audience)
+    _parse_display_rows(rows, audience=audience, defer_payload_hash=True)
     return rows
 
 
