@@ -125,7 +125,12 @@ def _display_assertions(
     return rows
 
 
-def _parse_display_rows(rows: list[dict[str, Any]], *, audience: bool) -> None:
+def _parse_display_rows(
+    rows: list[dict[str, Any]],
+    *,
+    audience: bool,
+    defer_payload_hash: bool = False,
+) -> None:
     metadata_model = AssertionMetadataV2 if audience else AssertionMetadata
     schema_version = "dm_assertion_v2" if audience else "dm_assertion_v1"
     metadata_by_text: dict[str, ParsedAssertionMetadata] = {}
@@ -180,7 +185,9 @@ def _parse_display_rows(rows: list[dict[str, Any]], *, audience: bool) -> None:
                 if temporal["kind"] == "domain_ref":
                     temporal.setdefault("payload", None)
                 metadata = _parse_assertion_metadata(
-                    metadata_model.model_validate(body), assertion_id=assertion_id
+                    metadata_model.model_validate(body),
+                    assertion_id=assertion_id,
+                    defer_payload_hash=defer_payload_hash,
                 )
                 metadata_by_text[metadata_text] = metadata
         except (KeyError, TypeError, AttributeError, ValueError) as exc:

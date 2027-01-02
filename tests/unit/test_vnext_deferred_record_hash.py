@@ -12,7 +12,12 @@ import pytest
 
 from dungeonmind.application.vnext._read_artifact import decode_read_artifact
 from dungeonmind.application.vnext._source_wire import encode_source_wire
-from dungeonmind.application.vnext.frozen_json import FrozenDict, _deferred_frozen_dict
+from dungeonmind.application.vnext.frozen_json import (
+    FrozenDict,
+    _deferred_frozen_dict,
+    _freeze_validated_json_for_read,
+    canonical_json_bytes,
+)
 from dungeonmind.application.vnext.records import ParsedAssertion, ParsedAssertionMetadata
 from tests.unit.test_vnext_source_wire import _parsed, _payload, _source
 
@@ -24,6 +29,33 @@ class CountedHash:
     def __hash__(self):
         self.calls += 1
         return 37
+
+
+def test_json_freeze_defers_all_nested_hashes():
+    class CountedString(str):
+        calls = 0
+
+        def __hash__(self) -> int:
+            self.calls += 1
+            return super().__hash__()
+
+    leaf = CountedString("payload")
+    entry = {"x": leaf}
+    original = {"z": [entry], "a": False}
+    frozen = _freeze_validated_json_for_read(original)
+    assert isinstance(frozen, FrozenDict)
+    entry["x"] = "changed"
+    original["z"].clear()
+    assert list(frozen) == ["a", "z"]
+    assert canonical_json_bytes(frozen) == b'{"a":false,"z":[{"x":"payload"}]}'
+    assert leaf.calls == 0
+
+    expected = FrozenDict({"a": False, "z": (FrozenDict({"x": "payload"}),)})
+    assert frozen == expected
+    assert hash(frozen) == hash(expected)
+    assert leaf.calls == 1
+    assert hash(frozen) == hash(expected)
+    assert leaf.calls == 1
 
 
 def test_public_construction_keeps_eager_hash_behavior():
