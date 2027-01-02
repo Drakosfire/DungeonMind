@@ -7,7 +7,7 @@ from json import loads
 from typing import Any
 
 from psycopg import Connection
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from dungeonmind.application.vnext.admission import AlwaysAdmitPolicy, DomainAdmissionPolicy
 from dungeonmind.application.vnext.builder import _parse_assertion_metadata
@@ -125,6 +125,33 @@ def _display_assertions(
     return rows
 
 
+def _validate_display_metadata(
+    metadata_text: str,
+    metadata_model: type[AssertionMetadata] | type[AssertionMetadataV2],
+    *,
+    prefer_json: bool,
+) -> AssertionMetadata | AssertionMetadataV2:
+    if prefer_json:
+        try:
+            metadata = metadata_model.model_validate_json(metadata_text)
+        except ValidationError:
+            # Older rows can omit null extension payloads. Apply the same
+            # normalization as the ordinary display reader.
+            pass
+        else:
+            if "domain_metadata" not in metadata.model_fields_set:
+                raise ValueError("missing display domain metadata")
+            return metadata
+
+    body = loads(metadata_text)
+    for entry in body["domain_metadata"]:
+        entry.setdefault("payload", None)
+    temporal = body["temporal_scope"]
+    if temporal["kind"] == "domain_ref":
+        temporal.setdefault("payload", None)
+    return metadata_model.model_validate(body)
+
+
 def _parse_display_rows(
     rows: list[dict[str, Any]],
     *,
@@ -178,14 +205,10 @@ def _parse_display_rows(
 
             metadata = metadata_by_text.get(metadata_text)
             if metadata is None:
-                body = loads(metadata_text)
-                for entry in body["domain_metadata"]:
-                    entry.setdefault("payload", None)
-                temporal = body["temporal_scope"]
-                if temporal["kind"] == "domain_ref":
-                    temporal.setdefault("payload", None)
                 metadata = _parse_assertion_metadata(
-                    metadata_model.model_validate(body),
+                    _validate_display_metadata(
+                        metadata_text, metadata_model, prefer_json=defer_payload_hash,
+                    ),
                     assertion_id=assertion_id,
                     defer_payload_hash=defer_payload_hash,
                 )
