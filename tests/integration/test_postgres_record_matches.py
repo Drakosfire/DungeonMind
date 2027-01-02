@@ -315,6 +315,68 @@ def test_fact_metadata_filters_roots_before_admission(matches, monkeypatch):
     assert not after.assertions
 
 
+@pytest.mark.parametrize("text_projection", [False, True])
+def test_fact_root_subjects_constrain_roots_and_keep_details(matches, monkeypatch, text_projection):
+    from dungeonmind.infrastructure.postgres import record_facts
+
+    match, ids, repo, receipt = matches
+    query = RecordFactQuery(
+        frozenset({"lab:title"}), "lab:class", frozenset({"lab:person"}),
+        frozenset({"lab:detail"}), frozenset({ids["other"]}), "lab:scope",
+        scope_output="multiple_scope_details",
+        root_subjects=frozenset({ids["first"]}),
+        literal_text_predicates=frozenset({"lab:title"}) if text_projection else None,
+    )
+    options = dict(match.keywords)
+    del options["detail_subjects"]
+    options.update(query=query, authorize=lambda _, q, p: q == query and p == options["request"])
+    read = partial(read_visible_record_facts, *match.args, **options)
+    roots_sent = []
+    select = record_facts._fact_root_rows
+
+    def count(*args, **kwargs):
+        rows = select(*args, **kwargs)
+        roots_sent.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(record_facts, "_fact_root_rows", count)
+    scoped = read()
+    assert roots_sent == [2]
+    assert {(a.subject_entity_id, a.predicate) for a in scoped.assertions} == {
+        (ids["first"], "lab:title"),
+        (ids["first"], "lab:class"),
+        (ids["first"], "lab:detail"),
+        (ids["other"], "lab:detail"),
+    }
+    assert next(a.value.value for a in scoped.assertions if a.predicate == "lab:title") == "Straße"
+    with pytest.raises(PermissionError):
+        read(query=replace(query, root_subjects=frozenset({ids["second"]})))
+
+    query = replace(query, root_subjects=frozenset())
+    no_roots = read(query=query)
+    assert roots_sent == [2, 0]
+    assert {(a.subject_entity_id, a.predicate) for a in no_roots.assertions} == {
+        (ids["other"], "lab:detail"),
+    }
+    query = replace(query, root_subjects=frozenset({f" {ids['first']} "}))
+    assert read(query=query) == no_roots
+    with pytest.raises(ValueError, match="expected exact root subjects"):
+        read(query=replace(query, root_subjects=frozenset({"   "})))
+
+    query = replace(query, details=frozenset(), scope_output="inventory")
+    inventory = read(query=query)
+    assert not inventory.assertions and inventory.scopes == {"one"}
+
+    query = replace(query, root_subjects=frozenset({ids["first"]}))
+    repo.withdraw_native_source(
+        space_id=SPACE, source_artifact_id=receipt.source_artifact_id,
+        source_revision_id=receipt.source_revision_id,
+    )
+    withdrawn = read(query=query)
+    assert withdrawn.head.source_epoch > scoped.head.source_epoch
+    assert not withdrawn.assertions and not withdrawn.scopes
+
+
 def test_fact_literal_projection_preserves_metadata_and_authority(matches, monkeypatch):
     from dungeonmind.infrastructure.postgres import record_facts
 

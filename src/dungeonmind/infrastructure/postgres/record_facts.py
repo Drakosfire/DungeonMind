@@ -64,6 +64,7 @@ class RecordFactQuery:
     scope_output: Literal["inventory", "multiple_scope_details"] = "inventory"
     root_metadata_schema: str | None = None
     literal_text_predicates: frozenset[str] | None = None
+    root_subjects: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +89,13 @@ def _fact_root_rows(
         "terms": sorted(query.terms),
     }
     where = _ROOT_FACT_FILTER
+    if query.root_subjects is not None:
+        if not query.root_subjects:
+            return []
+        parameters["root_subjects"] = sorted(query.root_subjects)
+        where += """
+          AND (record.body->>'subject_entity_id') COLLATE "C"=ANY(%(root_subjects)s::text[])
+        """
     if query.root_metadata_schema is not None:
         # Canonical records serialize DomainMetadataEntry.schema_term as "schema".
         parameters["metadata"] = Jsonb([{"schema": query.root_metadata_schema}])
@@ -132,7 +140,9 @@ def read_visible_record_facts(
     """Return all visible roots, direct details and active single-axis scope values.
 
     Roots match any requested predicate or an exact predicate/term pair. An
-    optional metadata schema limits those roots before admission. Only
+    optional metadata schema and exact subject set limit roots before
+    admission. An empty root subject set selects no roots. The separate
+    detail selector and scope discovery keep their existing behavior. Only
     admitted roots expand the authorized subjects. Scope discovery includes
     even scopes with no visible roots, without returning unrelated details.
     The multiple-scope detail mode returns admitted details with more than
@@ -167,6 +177,12 @@ def read_visible_record_facts(
         type(root_schema) is not str or not root_schema or root_schema != root_schema.strip()
     ):
         raise ValueError("expected an exact root metadata schema")
+    root_subjects = query.root_subjects
+    if root_subjects is not None and (
+        type(root_subjects) is not frozenset
+        or any(type(subject) is not str or not subject.strip() for subject in root_subjects)
+    ):
+        raise ValueError("expected exact root subjects")
     with _candidate_snapshot(
         _read_snapshot(database),
         authorize=lambda conn, selected: authorize(conn, query, selected),
